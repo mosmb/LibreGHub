@@ -5,12 +5,13 @@ use domain::{ConnectionMode, DeviceKind, DomainError, UsbId};
 use hid_windows::{
     candidate_device_indices, classify_usb_device, collection_matches_hidpp, decode_input_report,
     deduplicate_hidpp_collections, encode_padded_output_report, exchange_with_retries,
-    filter_hidpp_collections, is_hidpp_report_len, is_hidpp_usage_page, is_matching_response,
-    is_receiver_usb_id, is_retryable_hidpp_error, is_shared_receiver_usb_id,
-    physical_interface_group_key, preferred_report_id_for_caps, probe_responsive_indices,
-    redact_sensitive_text, sanitize_device_label, sanitize_interface_label, HidCollectionInfo,
-    HidReportCaps, WindowsHidTransport, DIRECT_DEVICE_INDEX, RETRY_BACKOFF_MS,
-    USAGE_PAGE_GENERIC_DESKTOP, USAGE_PAGE_HIDPP_SHORT_LONG, USAGE_PAGE_HIDPP_VENDOR,
+    exchange_with_retry_policy, filter_hidpp_collections, is_busy_hidpp_error, is_hidpp_report_len,
+    is_hidpp_usage_page, is_matching_response, is_receiver_usb_id, is_retryable_hidpp_error,
+    is_shared_receiver_usb_id, is_verified_shared_receiver_usb_id, physical_interface_group_key,
+    preferred_report_id_for_caps, probe_responsive_indices, redact_sensitive_text,
+    sanitize_device_label, sanitize_interface_label, HidCollectionInfo, HidReportCaps,
+    WindowsHidTransport, DIRECT_DEVICE_INDEX, RETRY_BACKOFF_MS, USAGE_PAGE_GENERIC_DESKTOP,
+    USAGE_PAGE_HIDPP_SHORT_LONG, USAGE_PAGE_HIDPP_VENDOR,
 };
 use hidpp::packet::{DEFAULT_SOFTWARE_ID, HIDPP10_ERROR_INDEX, HIDPP_ERROR_INDEX};
 use hidpp::{HidppPacket, ProtocolVersion, ReportId};
@@ -32,6 +33,30 @@ fn collection(
     label: &str,
 ) -> HidCollectionInfo {
     HidCollectionInfo::new(path.into(), usb_id, report_caps, label.into())
+}
+
+fn short_error(feature_marker: u8, offending_feature: u8, code: u8) -> HidppPacket {
+    HidppPacket::new(
+        ReportId::Short,
+        0x01,
+        feature_marker,
+        0x00,
+        offending_feature,
+        &[0x1A, code, 0x00],
+    )
+    .expect("valid error packet")
+}
+
+fn sample_ok_reply() -> HidppPacket {
+    HidppPacket::new(
+        ReportId::Long,
+        0x01,
+        0x04,
+        0x01,
+        DEFAULT_SOFTWARE_ID,
+        &[0x04, 0x05, 0x5A],
+    )
+    .expect("ok reply")
 }
 
 #[test]
@@ -170,7 +195,39 @@ fn keeps_two_physical_dongles_of_same_pid_distinct() {
 }
 
 #[test]
-fn prefers_ff00_long_over_ff43_and_applies_length_fallbacks() {
+fn group_key_handles_ble_hogp_non_composite_usb_distinct_mi_and_short_paths() {
+    let ble_col01 = r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&02046d_pid&b023_rev&0010_abcdef123456&col01#9&1234&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    let ble_col02 = r"\\?\HID#{00001812-0000-1000-8000-00805f9b34fb}_DEV_VID&02046D_PID&B023_REV&0010_ABCDEF123456&COL02#9&1234&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    assert_eq!(
+        physical_interface_group_key(ble_col01),
+        physical_interface_group_key(ble_col02)
+    );
+
+    let usb_col01 =
+        r"\\?\hid#vid_046d&pid_c094&col01#7&abcd&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    let usb_col02 =
+        r"\\?\hid#vid_046d&pid_c094&col02#7&abcd&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    assert_eq!(
+        physical_interface_group_key(usb_col01),
+        physical_interface_group_key(usb_col02)
+    );
+
+    let mi_01 = r"\\?\hid#vid_046d&pid_c547&mi_01&col01#8&1234&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    let mi_02 = r"\\?\hid#vid_046d&pid_c547&mi_02&col01#8&1234&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    assert_ne!(
+        physical_interface_group_key(mi_01),
+        physical_interface_group_key(mi_02)
+    );
+
+    assert_eq!(physical_interface_group_key("ONLY#TWO"), "only#two");
+    assert_eq!(
+        physical_interface_group_key("SyntheticPath"),
+        "syntheticpath"
+    );
+}
+
+#[test]
+fn prefers_ff00_long_over_ff43_long() {
     let rx = UsbId::logitech(0xC54D);
     let col_ff43 = r"\\?\hid#vid_046d&pid_c54d&mi_02&col01#7&abcd&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
     let col_ff00 = r"\\?\hid#vid_046d&pid_c54d&mi_02&col02#7&abcd&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
@@ -192,55 +249,132 @@ fn prefers_ff00_long_over_ff43_and_applies_length_fallbacks() {
     assert_eq!(chosen.len(), 1);
     assert_eq!(chosen[0].path, col_ff00);
     assert_eq!(chosen[0].sibling_short_path, None);
+}
 
-    // 20B on 0xFF43 beats 7B on 0xFF00, and attaches the 7B sibling.
-    let prefer_20_over_7 = deduplicate_hidpp_collections(vec![
+#[test]
+fn prefers_ff43_long_over_ff00_short_and_attaches_short_sibling() {
+    let rx = UsbId::logitech(0xC54D);
+    let col_short = r"\\?\hid#vid_046d&pid_c54d&mi_02&col01#7&abcd&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    let col_long = r"\\?\hid#vid_046d&pid_c54d&mi_02&col02#7&abcd&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+
+    let deduped = deduplicate_hidpp_collections(vec![
         collection(
-            col_ff00,
+            col_short,
             rx,
             caps(USAGE_PAGE_HIDPP_SHORT_LONG, 0x0001, 7, 7),
             "7b",
         ),
         collection(
-            col_ff43,
+            col_long,
             rx,
             caps(USAGE_PAGE_HIDPP_VENDOR, 0x0002, 20, 20),
             "20b-ff43",
         ),
     ]);
-    assert_eq!(prefer_20_over_7[0].path, col_ff43);
-    assert_eq!(
-        prefer_20_over_7[0].sibling_short_path.as_deref(),
-        Some(col_ff00)
-    );
+    assert_eq!(deduped[0].path, col_long);
+    assert_eq!(deduped[0].sibling_short_path.as_deref(), Some(col_short));
+}
 
-    // When no 20B exists, prefer 64B over 7B (still attaching 7B sibling).
+#[test]
+fn falls_back_to_64b_then_7b_when_no_20b_exists() {
+    let rx = UsbId::logitech(0xC54D);
+    let col_short = r"\\?\hid#vid_046d&pid_c54d&mi_02&col01#7&abcd&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    let col_64 = r"\\?\hid#vid_046d&pid_c54d&mi_02&col02#7&abcd&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+
     let fallback_64 = deduplicate_hidpp_collections(vec![
         collection(
-            col_ff00,
+            col_short,
             rx,
             caps(USAGE_PAGE_HIDPP_SHORT_LONG, 0x0001, 7, 7),
             "7b",
         ),
         collection(
-            col_ff43,
+            col_64,
             rx,
             caps(USAGE_PAGE_HIDPP_VENDOR, 0x0004, 64, 64),
             "64b",
         ),
     ]);
-    assert_eq!(fallback_64[0].path, col_ff43);
-    assert_eq!(fallback_64[0].sibling_short_path.as_deref(), Some(col_ff00));
+    assert_eq!(fallback_64[0].path, col_64);
+    assert_eq!(
+        fallback_64[0].sibling_short_path.as_deref(),
+        Some(col_short)
+    );
 
-    // When only 7B exists, select 7B with no self-attached sibling.
     let fallback_7 = deduplicate_hidpp_collections(vec![collection(
-        col_ff00,
+        col_short,
         rx,
         caps(USAGE_PAGE_HIDPP_SHORT_LONG, 0x0001, 7, 7),
         "7b",
     )]);
-    assert_eq!(fallback_7[0].path, col_ff00);
+    assert_eq!(fallback_7[0].path, col_short);
     assert_eq!(fallback_7[0].sibling_short_path, None);
+}
+
+#[test]
+fn breaks_short_sibling_ties_and_prefers_symmetric_over_asymmetric_caps() {
+    let rx = UsbId::logitech(0xC547);
+    let col_long = r"\\?\hid#vid_046d&pid_c547&mi_02&col01#8&beef&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    let col_asym = r"\\?\hid#vid_046d&pid_c547&mi_02&col02#8&beef&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    let col_s_ff43 = r"\\?\hid#vid_046d&pid_c547&mi_02&col03#8&beef&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    let col_s_ff00_u2 = r"\\?\hid#vid_046d&pid_c547&mi_02&col04#8&beef&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+    let col_s_ff00_u1 = r"\\?\hid#vid_046d&pid_c547&mi_02&col05#8&beef&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+
+    let deduped = deduplicate_hidpp_collections(vec![
+        collection(
+            col_asym,
+            rx,
+            caps(USAGE_PAGE_HIDPP_SHORT_LONG, 0x0002, 20, 64),
+            "asym-20-64",
+        ),
+        collection(
+            col_s_ff43,
+            rx,
+            caps(USAGE_PAGE_HIDPP_VENDOR, 0x0001, 7, 7),
+            "short-ff43",
+        ),
+        collection(
+            col_s_ff00_u2,
+            rx,
+            caps(USAGE_PAGE_HIDPP_SHORT_LONG, 0x0002, 7, 7),
+            "short-ff00-u2",
+        ),
+        collection(
+            col_s_ff00_u1,
+            rx,
+            caps(USAGE_PAGE_HIDPP_SHORT_LONG, 0x0001, 7, 7),
+            "short-ff00-u1",
+        ),
+        collection(
+            col_long,
+            rx,
+            caps(USAGE_PAGE_HIDPP_SHORT_LONG, 0x0002, 20, 20),
+            "sym-20-20",
+        ),
+    ]);
+    assert_eq!(deduped.len(), 1);
+    assert_eq!(deduped[0].path, col_long);
+    assert_eq!(
+        deduped[0].sibling_short_path.as_deref(),
+        Some(col_s_ff00_u1)
+    );
+
+    let asym_only = deduplicate_hidpp_collections(vec![
+        collection(
+            col_s_ff43,
+            rx,
+            caps(USAGE_PAGE_HIDPP_SHORT_LONG, 0x0001, 7, 20),
+            "asym-7-20",
+        ),
+        collection(
+            col_asym,
+            rx,
+            caps(USAGE_PAGE_HIDPP_SHORT_LONG, 0x0002, 20, 64),
+            "asym-20-64",
+        ),
+    ]);
+    assert_eq!(asym_only.len(), 1);
+    assert_eq!(asym_only[0].path, col_asym);
 }
 
 #[test]
@@ -311,20 +445,18 @@ fn pads_output_reports_and_slices_input_reports() {
         very_long
     );
 
-    let too_small = encode_padded_output_report(&very_long, 20);
     assert!(matches!(
-        too_small,
+        encode_padded_output_report(&very_long, 20),
         Err(DomainError::InvalidPacketLength { .. })
     ));
-
-    let wrong_len = decode_input_report(&padded_20[..10], 20);
     assert!(matches!(
-        wrong_len,
+        decode_input_report(&padded_20[..10], 20),
         Err(DomainError::InvalidPacketLength { .. })
     ));
-
-    let bad_cap = encode_padded_output_report(&short_req, 15);
-    assert!(matches!(bad_cap, Err(DomainError::InvalidPacket(_))));
+    assert!(matches!(
+        encode_padded_output_report(&short_req, 15),
+        Err(DomainError::InvalidPacket(_))
+    ));
 }
 
 #[test]
@@ -378,6 +510,17 @@ fn matches_replies_and_error_frames_while_ignoring_notifications() {
     .expect("hidpp 2.0 error");
     assert!(is_matching_response(&request, &hidpp20_err));
 
+    let hidpp20_long_err = HidppPacket::new(
+        ReportId::Long,
+        0x02,
+        HIDPP_ERROR_INDEX,
+        0x00,
+        0x04,
+        &[req_fn_sw, 0x08, 0x00],
+    )
+    .expect("hidpp 2.0 long error");
+    assert!(is_matching_response(&request, &hidpp20_long_err));
+
     let hidpp10_err = HidppPacket::new(
         ReportId::Short,
         0x02,
@@ -389,7 +532,6 @@ fn matches_replies_and_error_frames_while_ignoring_notifications() {
     .expect("hidpp 1.0 error");
     assert!(is_matching_response(&request, &hidpp10_err));
 
-    // A 7-byte Short 0x8F error received on sibling &col01 matches a promoted 20-byte Long request.
     let promoted_long_req = HidppPacket::new(
         ReportId::Long,
         0x02,
@@ -416,60 +558,31 @@ fn matches_replies_and_error_frames_while_ignoring_notifications() {
 }
 
 #[test]
-fn classifies_and_retries_transient_hidpp_errors_deterministically() {
-    let busy_20 = HidppPacket::new(
-        ReportId::Short,
-        0x01,
-        HIDPP_ERROR_INDEX,
-        0x00,
-        0x04,
-        &[0x1A, 0x08, 0x00],
-    )
-    .expect("hidpp 2.0 busy");
-    let busy_10 = HidppPacket::new(
-        ReportId::Short,
-        0x01,
-        HIDPP10_ERROR_INDEX,
-        0x00,
-        0x04,
-        &[0x1A, 0x07, 0x00],
-    )
-    .expect("hidpp 1.0 busy");
-    let resource_10 = HidppPacket::new(
-        ReportId::Short,
-        0x01,
-        HIDPP10_ERROR_INDEX,
-        0x00,
-        0x04,
-        &[0x1A, 0x09, 0x00],
-    )
-    .expect("hidpp 1.0 resource error");
-    let unsupported_20 = HidppPacket::new(
-        ReportId::Short,
-        0x01,
-        HIDPP_ERROR_INDEX,
-        0x00,
-        0x04,
-        &[0x1A, 0x09, 0x00],
-    )
-    .expect("hidpp 2.0 unsupported");
-    let ok_reply = HidppPacket::new(
-        ReportId::Long,
-        0x01,
-        0x04,
-        0x01,
-        DEFAULT_SOFTWARE_ID,
-        &[0x04, 0x05, 0x5A],
-    )
-    .expect("ok reply");
+fn retry_classifiers_separate_busy_errors_from_resource_errors() {
+    let busy_20 = short_error(HIDPP_ERROR_INDEX, 0x04, 0x08);
+    let busy_10 = short_error(HIDPP10_ERROR_INDEX, 0x04, 0x07);
+    let resource_10 = short_error(HIDPP10_ERROR_INDEX, 0x04, 0x09);
+    let unsupported_20 = short_error(HIDPP_ERROR_INDEX, 0x04, 0x09);
+    let ok_reply = sample_ok_reply();
+
+    assert!(is_busy_hidpp_error(&busy_20));
+    assert!(is_busy_hidpp_error(&busy_10));
+    assert!(!is_busy_hidpp_error(&resource_10));
+    assert!(!is_busy_hidpp_error(&unsupported_20));
+    assert!(!is_busy_hidpp_error(&ok_reply));
 
     assert!(is_retryable_hidpp_error(&busy_20));
     assert!(is_retryable_hidpp_error(&busy_10));
     assert!(is_retryable_hidpp_error(&resource_10));
     assert!(!is_retryable_hidpp_error(&unsupported_20));
     assert!(!is_retryable_hidpp_error(&ok_reply));
+}
 
-    // Immediate success: 1 attempt, no sleeps.
+#[test]
+fn exchange_with_retries_returns_immediately_on_success_or_non_retryable_error() {
+    let ok_reply = sample_ok_reply();
+    let unsupported_20 = short_error(HIDPP_ERROR_INDEX, 0x04, 0x09);
+
     let mut sleeps = Vec::new();
     let mut calls = 0;
     let res = exchange_with_retries(
@@ -485,9 +598,31 @@ fn classifies_and_retries_transient_hidpp_errors_deterministically() {
     assert_eq!(calls, 1);
     assert!(sleeps.is_empty());
 
-    // Busy twice then succeeds on attempt 3 with [40, 80] ms backoff.
     let mut sleeps = Vec::new();
-    let mut seq = vec![busy_20.clone(), resource_10.clone(), ok_reply.clone()].into_iter();
+    let mut calls = 0;
+    let res = exchange_with_retries(
+        &RETRY_BACKOFF_MS,
+        || {
+            calls += 1;
+            Ok(unsupported_20.clone())
+        },
+        |ms| sleeps.push(ms),
+    )
+    .expect("non-retryable returned directly");
+    assert_eq!(res, unsupported_20);
+    assert_eq!(calls, 1);
+    assert!(sleeps.is_empty());
+}
+
+#[test]
+fn exchange_with_retries_backs_off_recovers_and_stops_after_budget() {
+    let busy_20 = short_error(HIDPP_ERROR_INDEX, 0x04, 0x08);
+    let busy_10 = short_error(HIDPP10_ERROR_INDEX, 0x04, 0x07);
+    let resource_10 = short_error(HIDPP10_ERROR_INDEX, 0x04, 0x09);
+    let ok_reply = sample_ok_reply();
+
+    let mut sleeps = Vec::new();
+    let mut seq = vec![busy_20, resource_10, ok_reply.clone()].into_iter();
     let res = exchange_with_retries(
         &RETRY_BACKOFF_MS,
         || Ok(seq.next().expect("queued response")),
@@ -497,7 +632,6 @@ fn classifies_and_retries_transient_hidpp_errors_deterministically() {
     assert_eq!(res, ok_reply);
     assert_eq!(sleeps, vec![40, 80]);
 
-    // Exhausts retries after 3 attempts and returns final transient error without extra sleep.
     let mut sleeps = Vec::new();
     let mut calls = 0;
     let res = exchange_with_retries(
@@ -513,23 +647,6 @@ fn classifies_and_retries_transient_hidpp_errors_deterministically() {
     assert_eq!(calls, 3);
     assert_eq!(sleeps, vec![40, 80]);
 
-    // Non-retryable error returns immediately without sleeping.
-    let mut sleeps = Vec::new();
-    let mut calls = 0;
-    let res = exchange_with_retries(
-        &RETRY_BACKOFF_MS,
-        || {
-            calls += 1;
-            Ok(unsupported_20.clone())
-        },
-        |ms| sleeps.push(ms),
-    )
-    .expect("non-retryable returned directly");
-    assert_eq!(res, unsupported_20);
-    assert_eq!(calls, 1);
-    assert!(sleeps.is_empty());
-
-    // Transport errors propagate immediately without retrying.
     let mut sleeps = Vec::new();
     let mut calls = 0;
     let err = exchange_with_retries(
@@ -544,6 +661,41 @@ fn classifies_and_retries_transient_hidpp_errors_deterministically() {
     assert!(matches!(err, DomainError::Transport(_)));
     assert_eq!(calls, 1);
     assert!(sleeps.is_empty());
+}
+
+#[test]
+fn probe_retry_policy_skips_offline_resource_error_without_sleeping() {
+    let resource_10 = short_error(HIDPP10_ERROR_INDEX, 0x00, 0x09);
+    let busy_10 = short_error(HIDPP10_ERROR_INDEX, 0x00, 0x07);
+    let ok_reply = sample_ok_reply();
+
+    let mut sleeps = Vec::new();
+    let mut calls = 0;
+    let offline = exchange_with_retry_policy(
+        &RETRY_BACKOFF_MS,
+        || {
+            calls += 1;
+            Ok(resource_10.clone())
+        },
+        is_busy_hidpp_error,
+        |ms| sleeps.push(ms),
+    )
+    .expect("returns offline frame immediately");
+    assert_eq!(offline, resource_10);
+    assert_eq!(calls, 1);
+    assert!(sleeps.is_empty());
+
+    let mut sleeps = Vec::new();
+    let mut seq = vec![busy_10, ok_reply.clone()].into_iter();
+    let recovered = exchange_with_retry_policy(
+        &RETRY_BACKOFF_MS,
+        || Ok(seq.next().expect("queued response")),
+        is_busy_hidpp_error,
+        |ms| sleeps.push(ms),
+    )
+    .expect("still retries busy during probe");
+    assert_eq!(recovered, ok_reply);
+    assert_eq!(sleeps, vec![40]);
 }
 
 #[test]
@@ -594,13 +746,26 @@ fn probes_direct_receiver_and_headset_dongle_indices_without_aborting() {
 }
 
 #[test]
-fn classifies_shared_receivers_neutrally_and_known_direct_devices_safely() {
-    for pid in [0xC539, 0xC545, 0xC547, 0xC548, 0xC54B, 0xC54D] {
-        let rx = classify_usb_device(UsbId::logitech(pid));
+fn classifies_verified_and_uncataloged_receivers_and_direct_devices_safely() {
+    for pid in [0xC539, 0xC545, 0xC547, 0xC54B, 0xC54D] {
+        let id = UsbId::logitech(pid);
+        assert!(is_verified_shared_receiver_usb_id(id));
+        let rx = classify_usb_device(id);
         assert_eq!(rx.id, format!("logitech-rx-{pid:04x}"));
         assert!(rx.capabilities.is_empty());
         assert_eq!(rx.connection_mode, ConnectionMode::Lightspeed);
         assert!(rx.read_only_reason.is_none());
+    }
+
+    for pid in [0xC52B, 0xC548, 0xC54F] {
+        let id = UsbId::logitech(pid);
+        assert!(is_shared_receiver_usb_id(id));
+        assert!(!is_verified_shared_receiver_usb_id(id));
+        let rx = classify_usb_device(id);
+        assert_eq!(rx.id, format!("logitech-rx-{pid:04x}"));
+        assert!(rx.capabilities.is_empty());
+        assert_eq!(rx.connection_mode, ConnectionMode::Lightspeed);
+        assert!(rx.read_only_reason.is_some());
     }
 
     let direct_mouse = classify_usb_device(UsbId::logitech(0xC094));

@@ -103,6 +103,13 @@ pub const fn is_shared_receiver_usb_id(usb_id: UsbId) -> bool {
         && usb_id.pid <= SHARED_RECEIVER_PID_END
 }
 
+/// Returns `true` when `usb_id` is a verified V1 shared LIGHTSPEED receiver PID whose paired
+/// peripherals are typed and hydrated dynamically from HID++ 2.0 discovery (`0x0005`).
+#[must_use]
+pub const fn is_verified_shared_receiver_usb_id(usb_id: UsbId) -> bool {
+    usb_id.is_logitech() && matches!(usb_id.pid, 0xC539 | 0xC545 | 0xC547 | 0xC54B | 0xC54D)
+}
+
 /// Returns the matching [`ReportId`] for an exact HID++ frame byte length, if valid.
 #[must_use]
 pub const fn report_id_for_len(len: usize) -> Option<ReportId> {
@@ -300,8 +307,14 @@ fn normalize_instance_segment(instance: &str) -> String {
 #[must_use]
 pub fn classify_usb_device(usb_id: UsbId) -> DeviceInfo {
     if is_shared_receiver_usb_id(usb_id) {
-        // Shared receivers (e.g. 046d:C547, 046d:C54B) carry mice, keyboards, or other peripherals,
-        // so leave capabilities empty and defer device typing to HID++ 2.0 discovery (0x0005).
+        let read_only_reason = if is_verified_shared_receiver_usb_id(usb_id) {
+            None
+        } else {
+            Some(
+                "unrecognized Logitech receiver PID; staying read-only pending catalog verification"
+                    .to_string(),
+            )
+        };
         return DeviceInfo {
             id: format!("logitech-rx-{:04x}", usb_id.pid),
             name: format!("Logitech LIGHTSPEED Receiver ({usb_id})"),
@@ -311,7 +324,7 @@ pub fn classify_usb_device(usb_id: UsbId) -> DeviceInfo {
             connection_mode: ConnectionMode::Lightspeed,
             supported_connections: vec![ConnectionMode::Lightspeed],
             capabilities: Vec::new(),
-            read_only_reason: None,
+            read_only_reason,
         };
     }
     if let Some(info) = DeviceCatalog::find_by_usb_id(usb_id) {
