@@ -505,4 +505,289 @@ fn sqlite_schema_column_parser_handles_constraints_quotes_and_comments() {
     )"#;
     assert_eq!(parse_column_index(sql, "file").unwrap(), 2);
     assert!(parse_column_index("CREATE TABLE data (id INTEGER)", "FILE").is_err());
+
+    let inline_block = "CREATE TABLE data (id INTEGER, FILE/*comment*/ BLOB)";
+    assert_eq!(parse_column_index(inline_block, "FILE").unwrap(), 1);
+    let inline_line = "CREATE TABLE data (id INTEGER, FILE--comment\nBLOB)";
+    assert_eq!(parse_column_index(inline_line, "FILE").unwrap(), 1);
+}
+
+fn encode_varint(mut value: u64) -> Vec<u8> {
+    let mut rev = vec![(value & 0x7F) as u8];
+    value >>= 7;
+    while value > 0 {
+        rev.push(((value & 0x7F) as u8) | 0x80);
+        value >>= 7;
+    }
+    rev.reverse();
+    rev
+}
+
+fn decode_varint_test(buf: &[u8], offset: usize) -> (u64, usize) {
+    let mut value = 0u64;
+    for i in 0..9 {
+        let byte = buf[offset + i];
+        if i == 8 {
+            value = (value << 8) | u64::from(byte);
+            return (value, 9);
+        }
+        value = (value << 7) | u64::from(byte & 0x7F);
+        if (byte & 0x80) == 0 {
+            return (value, i + 1);
+        }
+    }
+    panic!("invalid varint in test fixture");
+}
+
+fn leaf_cell_overflow_ptr_offset(page: &[u8], usable: usize, cell_offset: usize) -> usize {
+    let (payload_len, len_sz) = decode_varint_test(page, cell_offset);
+    let (_rowid, rowid_sz) = decode_varint_test(page, cell_offset + len_sz);
+    let payload_start = cell_offset + len_sz + rowid_sz;
+    let max_local = usable - 35;
+    let min_local = ((usable - 12) * 32 / 255) - 23;
+    assert!(
+        payload_len > max_local as u64,
+        "expected cell at {cell_offset} to overflow"
+    );
+    let m = min_local as u64;
+    let k = m + ((payload_len - m) % (usable - 4) as u64);
+    let local = if k <= max_local as u64 {
+        k as usize
+    } else {
+        min_local
+    };
+    payload_start + local
+}
+
+#[test]
+fn rejects_crafted_tiny_db_declaring_huge_payload_before_allocation() {
+    let dir = unique_temp_dir("huge-payload");
+    let db_path = dir.join("huge.db");
+    run_sqlite(
+        &db_path,
+        "PRAGMA page_size = 512; \
+         CREATE TABLE DATA (FILE BLOB); \
+         INSERT INTO DATA (FILE) VALUES (X'010203');",
+    );
+    let mut bytes = fs::read(&db_path).expect("read db");
+    assert_eq!(bytes.len(), 1024);
+
+    // Rewrite page 2 cell pointer to offset 12 with declared payload length 64 MiB.
+    let page2 = &mut bytes[512..1024];
+    assert_eq!(page2[0], 0x0D);
+    let cell_off = 12usize;
+    page2[8..10].copy_from_slice(&(cell_off as u16).to_be_bytes());
+    let mut cell = encode_varint(64 * 1024 * 1024);
+    cell.extend_from_slice(&encode_varint(1)); // rowid = 1
+    cell.resize(cell.len() + 256 + 4, 0); // local bytes + overflow ptr
+    page2[cell_off..cell_off + cell.len()].copy_from_slice(&cell);
+    fs::write(&db_path, bytes).expect("write crafted db");
+
+    let err = import_settings_db(&db_path).expect_err("huge payload must be rejected");
+    assert!(
+        matches!(&err, DomainError::Storage(msg) if msg.contains("exceeds file length")),
+        "expected file-length rejection, got {err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_duplicate_cell_pointers_and_shared_overflow_pages() {
+    let dir = unique_temp_dir("dup-cell-and-shared-ovf");
+
+    // 1. Duplicate cell pointers on a leaf page (0x0D).
+    let dup_db = dir.join("dup.db");
+    run_sqlite(
+        &dup_db,
+        "PRAGMA page_size = 512; \
+         CREATE TABLE DATA (FILE TEXT); \
+         INSERT INTO DATA (FILE) VALUES ('{}');",
+    );
+    let mut dup_bytes = fs::read(&dup_db).expect("read dup db");
+    let page2 = &mut dup_bytes[512..1024];
+    assert_eq!(page2[0], 0x0D);
+    page2[3..5].copy_from_slice(&2u16.to_be_bytes());
+    let first_ptr = [page2[8], page2[9]];
+    page2[10..12].copy_from_slice(&first_ptr);
+    fs::write(&dup_db, dup_bytes).expect("write dup db");
+
+    let err = import_settings_db(&dup_db).expect_err("duplicate cell pointer must fail");
+    assert!(
+        matches!(&err, DomainError::Storage(msg) if msg.contains("duplicate")),
+        "expected duplicate cell offset error, got {err:?}"
+    );
+
+    // 2. Two cells sharing the same overflow page.
+    let shared_db = dir.join("shared_ovf.db");
+    let payload_a = format!(r#"{{"a":"{}"}}"#, "A".repeat(600));
+    let payload_b = format!(r#"{{"b":"{}"}}"#, "B".repeat(600));
+    run_sqlite(
+        &shared_db,
+        &format!(
+            "PRAGMA page_size = 512; \
+             CREATE TABLE DATA (FILE BLOB); \
+             INSERT INTO DATA (FILE) VALUES (X'{}'); \
+             INSERT INTO DATA (FILE) VALUES (X'{}');",
+            to_hex(payload_a.as_bytes()),
+            to_hex(payload_b.as_bytes())
+        ),
+    );
+    let mut shared_bytes = fs::read(&shared_db).expect("read shared db");
+    let usable = 512usize - usize::from(shared_bytes[20]);
+    let p2 = &mut shared_bytes[512..1024];
+    assert_eq!(p2[0], 0x0D);
+    assert_eq!(u16::from_be_bytes([p2[3], p2[4]]), 2);
+    let cell0_off = usize::from(u16::from_be_bytes([p2[8], p2[9]]));
+    let cell1_off = usize::from(u16::from_be_bytes([p2[10], p2[11]]));
+    let ovf0_pos = leaf_cell_overflow_ptr_offset(p2, usable, cell0_off);
+    let ovf1_pos = leaf_cell_overflow_ptr_offset(p2, usable, cell1_off);
+    let ovf0_page = [
+        p2[ovf0_pos],
+        p2[ovf0_pos + 1],
+        p2[ovf0_pos + 2],
+        p2[ovf0_pos + 3],
+    ];
+    assert_ne!(
+        ovf0_page,
+        [0, 0, 0, 0],
+        "cell 0 must have a non-zero overflow page pointer"
+    );
+    p2[ovf1_pos..ovf1_pos + 4].copy_from_slice(&ovf0_page);
+    fs::write(&shared_db, shared_bytes).expect("write shared overflow db");
+
+    let shared_err = import_settings_db(&shared_db).expect_err("shared overflow page must fail");
+    assert!(
+        matches!(&shared_err, DomainError::Storage(msg) if msg.contains("cyclic or shared")),
+        "expected cyclic or shared overflow error, got {shared_err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_without_rowid_data_table() {
+    let dir = unique_temp_dir("without-rowid");
+    let db_path = dir.join("without_rowid.db");
+    run_sqlite(
+        &db_path,
+        "CREATE TABLE DATA (k TEXT PRIMARY KEY, FILE BLOB) WITHOUT ROWID; \
+         INSERT INTO DATA (k, FILE) VALUES ('latest', X'7B7D');",
+    );
+
+    let err = import_settings_db(&db_path).expect_err("WITHOUT ROWID table must be rejected");
+    assert!(
+        matches!(&err, DomainError::Storage(msg) if msg.contains("unsupported SQLite B-tree page type")),
+        "expected unsupported page type error, got {err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_interior_page_cell_crossing_usable_size_with_reserved_bytes() {
+    let dir = unique_temp_dir("interior-reserved");
+    let db_path = dir.join("interior_reserved.db");
+
+    let mut sql = String::from(
+        "PRAGMA page_size = 512; \
+         CREATE TABLE DATA (_id INTEGER PRIMARY KEY, FILE TEXT);",
+    );
+    for rowid in 1..=24 {
+        let padding = "x".repeat(160);
+        let doc = format!(
+            r#"{{"profiles":[{{"id":"p-{rowid}","name":"Snap {rowid}","deviceModel":"pro_x_lightspeed"}}],"meta":"{padding}"}}"#
+        );
+        let escaped = doc.replace('\'', "''");
+        sql.push_str(&format!(
+            "INSERT INTO DATA (_id, FILE) VALUES ({rowid}, '{escaped}');"
+        ));
+    }
+    run_sqlite(&db_path, &sql);
+
+    let mut db_bytes = fs::read(&db_path).expect("read db");
+    assert_eq!(db_bytes[512], 0x05, "expected interior page 2");
+    // Reserve 32 bytes per page -> usable_size = 480.
+    db_bytes[20] = 32;
+    // Place interior cell pointer at 478 (< 480), so its 4-byte child page ptr crosses usable_size.
+    db_bytes[512 + 12..512 + 14].copy_from_slice(&478u16.to_be_bytes());
+    fs::write(&db_path, db_bytes).expect("write crafted db");
+
+    let err = import_settings_db(&db_path)
+        .expect_err("interior cell crossing usable_size must be rejected");
+    assert!(
+        matches!(err, DomainError::Storage(_)),
+        "expected DomainError::Storage, got {err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mapper_deduplicates_idless_cards_and_reports_invalid_zone_and_assignments() {
+    let report = import_settings_json(
+        r##"{
+            "profiles": [
+                {
+                    "id": "p1",
+                    "name": "Edge Cases",
+                    "deviceModel": "pro_x_superlight"
+                }
+            ],
+            "cards": [
+                {
+                    "profileId": "p1",
+                    "attribute": "BLUE_VOICE"
+                },
+                {
+                    "profileId": "p1",
+                    "attribute": "LIGHTING",
+                    "lightingSettings": {
+                        "zoneId": 300,
+                        "effect": "FIXED",
+                        "color": "#00B8FC"
+                    }
+                },
+                {
+                    "profileId": "p1",
+                    "attribute": "ASSIGNMENTS",
+                    "assignments": [
+                        { "action": "DPI_CYCLE" },
+                        { "slotId": "button_4", "action": { "type": "KEY_COMBO", "modifiers": 1 } },
+                        { "slotId": "button_5", "action": { "type": "MOUSE_BUTTON" } },
+                        { "slotId": "button_3", "action": { "type": "MACRO" } }
+                    ]
+                },
+                {
+                    "profileId": "p1",
+                    "attribute": "ASSIGNMENTS",
+                    "slotId": "button_2"
+                }
+            ]
+        }"##,
+    )
+    .expect("import json");
+
+    assert_eq!(report.profiles.len(), 1);
+    assert!(report.profiles[0].profile.lighting.is_empty());
+    assert!(report.profiles[0].profile.button_mappings.is_empty());
+
+    // BLUE_VOICE must only be warned and skipped once (not twice).
+    let unsupported_count = report
+        .warnings
+        .iter()
+        .filter(|w| w.code == ImportWarningCode::UnsupportedFeatureCard)
+        .count();
+    assert_eq!(unsupported_count, 1);
+
+    // 1 unsupported card + 4 malformed list assignments + 1 malformed single-card assignment = 6.
+    assert_eq!(report.skipped_count, 6);
+
+    let invalid_field_count = report
+        .warnings
+        .iter()
+        .filter(|w| w.code == ImportWarningCode::InvalidProfileField)
+        .count();
+    // 1 out-of-range zoneId + 4 malformed list assignments + 1 malformed single-card assignment = 6.
+    assert_eq!(invalid_field_count, 6);
 }
