@@ -693,6 +693,7 @@ fn capability_label(cap: DeviceCapability) -> &'static str {
         DeviceCapability::OnboardProfiles => "onboard_profiles",
         DeviceCapability::ProgrammableControls => "programmable_controls",
         DeviceCapability::RgbLighting => "rgb_lighting",
+        DeviceCapability::PerKeyRgb => "per_key_rgb",
         DeviceCapability::BatteryStatus => "battery_status",
         DeviceCapability::HeadsetSidetone => "headset_sidetone",
     }
