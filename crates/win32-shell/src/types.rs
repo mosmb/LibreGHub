@@ -119,6 +119,8 @@ pub struct TextDrawCmd {
     pub align: TextAlign,
     /// Whether to word-wrap inside `rect` instead of vertically centering a single line.
     pub wrap: bool,
+    /// Whether to disable `DT_END_ELLIPSIS` so numeric readouts are never truncated with `...`.
+    pub no_ellipsis: bool,
 }
 
 /// Top-down 32-bit straight-alpha RGBA framebuffer.

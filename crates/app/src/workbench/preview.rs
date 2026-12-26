@@ -40,7 +40,6 @@ pub fn render_all_previews(output_dir: &Path) -> Result<Vec<PathBuf>, String> {
         dpi_scale: 1.0,
     };
 
-    // 1. mouse.png (dirty state showcasing `Revert` + `Backup & Write Onboard` commit bar)
     let mut mouse = WorkbenchController::new_mock();
     mouse.draw_caption_buttons = true;
     if let Some(dev) = mouse.active_device_mut() {
@@ -49,41 +48,35 @@ pub fn render_all_previews(output_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let (frame, _) = render_main_window(&mouse, 1040, 680, base_metrics);
     written.push(flush_preview(output_dir, "mouse.png", frame)?);
 
-    // 2. keyboard.png (G915 X LIGHTSPEED TKL with live LIGHTSYNC RGB + custom bind dots)
     let mut kb = WorkbenchController::new_mock();
     kb.draw_caption_buttons = true;
     kb.select_device("g915-x-lightspeed-tkl");
     let (frame, _) = render_main_window(&kb, 1040, 680, base_metrics);
     written.push(flush_preview(output_dir, "keyboard.png", frame)?);
 
-    // 3. headset.png (G PRO X acoustic sidetone waves + V2 notice card)
     let mut hs = WorkbenchController::new_mock();
     hs.draw_caption_buttons = true;
     hs.select_device("g-pro-x-headset");
     let (frame, _) = render_main_window(&hs, 1040, 680, base_metrics);
     written.push(flush_preview(output_dir, "headset.png", frame)?);
 
-    // 4. readonly.png (fail-closed amber read-only safety lock active)
     let mut ro = WorkbenchController::new_mock();
     ro.draw_caption_buttons = true;
     ro.lock_active_read_only("unrecognized feature 0x8100 schema version");
     let (frame, _) = render_main_window(&ro, 1040, 680, base_metrics);
     written.push(flush_preview(output_dir, "readonly.png", frame)?);
 
-    // 5. import-modal.png (G HUB settings.db import modal with WAL warning & checklist)
     let mut imp = WorkbenchController::new_mock();
     imp.draw_caption_buttons = true;
     imp.open_import_modal();
     let (frame, _) = render_main_window(&imp, 1040, 680, base_metrics);
     written.push(flush_preview(output_dir, "import-modal.png", frame)?);
 
-    // 6. tray-popover.png (`352 px` compact taskbar-anchored System Tray popover)
     let tray = WorkbenchController::new_mock();
     let pop_h = 330u32;
     let (frame, _) = render_tray_popover(&tray, TRAY_POPOVER_WIDTH as u32, pop_h, base_metrics);
     written.push(flush_preview(output_dir, "tray-popover.png", frame)?);
 
-    // 7. mouse-200dpi.png (`200%` DPI scale stacked single-column layout)
     let mut hi_dpi = WorkbenchController::new_mock();
     hi_dpi.draw_caption_buttons = true;
     let hi_metrics = HostMetrics {

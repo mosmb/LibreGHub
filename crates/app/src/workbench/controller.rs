@@ -16,15 +16,15 @@ use domain::{
 use hid_windows::WindowsHidTransport;
 use hidpp::{codec::onboard_profiles, DeviceSession, FeatureId, MockTransport};
 use ui::{
-    AppViewState, ControlPanelState, DeviceSummaryView, ImportModalPhase, ImportModalState,
-    TrayPopoverView,
+    AppViewState, BannerSeverity, ControlPanelState, DeviceSummaryView, ImportModalPhase,
+    ImportModalState, SafetyBanner, TrayPopoverView,
 };
 use win32_shell::{
     HostMetrics, RenderedFrame, ShellAction, ShellCallbacks, ShellEvent, WindowKind,
 };
 
 use crate::workbench::layout::{
-    default_tkl_key_index, hit_test, HitRegion, HitTarget, MouseZone, TKL_KEYS,
+    default_tkl_key_index, hit_test, HitRegion, HitTarget, MouseZone, DPI_SLIDER_MAX, TKL_KEYS,
 };
 use crate::workbench::renderer;
 
@@ -189,7 +189,6 @@ impl WorkbenchController {
     pub fn load_mock_devices(&mut self) {
         self.devices.clear();
 
-        // 1. Logitech G PRO X LIGHTSPEED (mouse)
         let mut mouse_session = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
         let _ = mouse_session.discover();
         let mouse_battery = mouse_session.read_battery().ok();
@@ -222,7 +221,6 @@ impl WorkbenchController {
             backend: DeviceBackend::Mock(mouse_session),
         });
 
-        // 2. Logitech G915 X LIGHTSPEED TKL (keyboard)
         let mut kb_session = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
         let _ = kb_session.discover();
         let kb_battery = kb_session.read_battery().ok();
@@ -274,7 +272,6 @@ impl WorkbenchController {
             backend: DeviceBackend::Mock(kb_session),
         });
 
-        // 3. Logitech G PRO X (headset)
         let mut hs_session = DeviceSession::new(MockTransport::g_pro_x_headset());
         let _ = hs_session.discover();
         let hs_sidetone = hs_session
@@ -348,6 +345,7 @@ impl WorkbenchController {
                 } else {
                     "HID++ 2.0 packet length checked".to_string()
                 };
+                let is_read_only = ro_reason.is_some();
                 let panel = ControlPanelState::from_device(
                     &info,
                     slots,
@@ -356,13 +354,9 @@ impl WorkbenchController {
                     ro_reason,
                     &self.theme,
                 );
-                let summary = DeviceSummaryView::from_device(
-                    &info,
-                    battery,
-                    session.is_read_only(),
-                    &self.theme,
-                )
-                .with_sidetone(sidetone);
+                let summary =
+                    DeviceSummaryView::from_device(&info, battery, is_read_only, &self.theme)
+                        .with_sidetone(sidetone);
                 self.devices.push(ManagedDevice {
                     summary,
                     panel,
@@ -433,7 +427,7 @@ impl WorkbenchController {
             dev.summary.is_read_only = true;
             dev.summary.metric_label = "Read-only".to_string();
             dev.summary.status_color = theme.colors.read_only;
-            dev.protocol_guard_label = "Fail-closed (0x8100 unverified)".to_string();
+            dev.protocol_guard_label = format!("Fail-closed ({reason})");
         }
     }
 
@@ -543,7 +537,6 @@ impl WorkbenchController {
         let ts = now_epoch_secs();
         let mut last_backup = format!("import-ts-{ts}.json");
 
-        // Pre-import backup MUST succeed before mutating any device profile state.
         for &idx in &indices {
             let Some(imported) = report.profiles.get(idx) else {
                 continue;
@@ -588,7 +581,6 @@ impl WorkbenchController {
             last_backup = format!("slot-{}-ts-{ts}.json", imported.profile.slot);
         }
 
-        // Apply imported profiles locally (marking dirty so user reviews before flashing onboard).
         let mut applied = 0usize;
         for &idx in &indices {
             let Some(imported) = report.profiles.get(idx) else {
@@ -848,6 +840,7 @@ impl WorkbenchController {
                 ShellAction::Redraw
             }
             HitTarget::TrayToggleRgb { device_id } => {
+                let theme = self.theme;
                 if let Some(dev) = self.devices.iter_mut().find(|d| d.summary.id == device_id) {
                     if dev
                         .panel
@@ -855,7 +848,21 @@ impl WorkbenchController {
                         .is_ok()
                     {
                         if let Some(cfg) = dev.panel.lighting.first().copied() {
-                            let _ = dev.backend.set_lighting(&cfg);
+                            match dev.backend.set_lighting(&cfg) {
+                                Ok(()) => {
+                                    if !dev.panel.is_read_only {
+                                        dev.panel.safety_banner = None;
+                                    }
+                                }
+                                Err(err) => {
+                                    dev.panel.safety_banner = Some(SafetyBanner {
+                                        severity: BannerSeverity::Error,
+                                        title: "Lighting update failed".to_string(),
+                                        detail: err.to_string(),
+                                        accent_color: theme.colors.danger,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -882,8 +889,11 @@ impl WorkbenchController {
         let ratio = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
         match drag {
             ActiveDrag::Dpi { .. } => {
-                let raw = 100.0 + ratio * (3200.0 - 100.0);
-                let stepped = ((raw / 50.0).round() as u16 * 50).clamp(DpiStage::MIN_DPI, 3200);
+                let min = f32::from(DpiStage::MIN_DPI);
+                let max = f32::from(DPI_SLIDER_MAX);
+                let raw = min + ratio * (max - min);
+                let stepped =
+                    ((raw / 50.0).round() as u16 * 50).clamp(DpiStage::MIN_DPI, DPI_SLIDER_MAX);
                 if let Some(dev) = self.active_device_mut() {
                     if let Some(mut dpi) = dev.panel.dpi.clone() {
                         let active = dpi.active_stage;
@@ -911,13 +921,30 @@ impl WorkbenchController {
                 }
             }
             ActiveDrag::Sidetone { .. } => {
+                let theme = self.theme;
                 let pct = ((ratio * 20.0).round() as u8 * 5).min(100);
                 if let Ok(level) = SidetoneLevel::new(pct) {
                     if let Some(dev) = self.active_device_mut() {
                         if dev.panel.set_sidetone(level).is_ok() {
-                            let _ = dev.backend.set_sidetone(level);
-                            if dev.summary.battery_label.is_none() && !dev.summary.is_read_only {
-                                dev.summary.metric_label = format!("Sidetone {pct}%");
+                            match dev.backend.set_sidetone(level) {
+                                Ok(()) => {
+                                    if !dev.panel.is_read_only {
+                                        dev.panel.safety_banner = None;
+                                    }
+                                    if dev.summary.battery_label.is_none()
+                                        && !dev.summary.is_read_only
+                                    {
+                                        dev.summary.metric_label = format!("Sidetone {pct}%");
+                                    }
+                                }
+                                Err(err) => {
+                                    dev.panel.safety_banner = Some(SafetyBanner {
+                                        severity: BannerSeverity::Error,
+                                        title: "Sidetone update failed".to_string(),
+                                        detail: err.to_string(),
+                                        accent_color: theme.colors.danger,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1143,12 +1170,12 @@ fn build_mock_keyboard_slot(
     }
     profile.button_mappings = vec![
         ButtonMapping {
-            control_id: 0x0102, // F1
+            control_id: 0x0102,
             action: ButtonAction::MacroRef("Build".to_string()),
             diverted: false,
         },
         ButtonMapping {
-            control_id: 0x0124, // W
+            control_id: 0x0124,
             action: ButtonAction::KeyCombo {
                 modifiers: 0x01,
                 usage: 0x1A,

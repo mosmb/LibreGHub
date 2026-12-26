@@ -16,7 +16,6 @@ fn mock_controller_enforces_backup_before_write_and_revert() {
         Some("g-pro-x-lightspeed")
     );
 
-    // Mutate polling rate -> dirty state enables commit & revert.
     if let Some(dev) = controller.active_device_mut() {
         dev.panel
             .set_polling_rate(PollingRate::Hz2000)
@@ -26,14 +25,12 @@ fn mock_controller_enforces_backup_before_write_and_revert() {
         assert!(dev.panel.commit_bar.can_revert());
     }
 
-    // Revert restores clean state.
     if let Some(dev) = controller.active_device_mut() {
         dev.panel.revert();
         assert!(!dev.panel.is_dirty);
         assert_eq!(dev.panel.polling_rate, Some(PollingRate::Hz1000));
     }
 
-    // Modify again and commit -> pre-write backup succeeds and updates commit bar label.
     if let Some(dev) = controller.active_device_mut() {
         dev.panel
             .set_polling_rate(PollingRate::Hz4000)
@@ -63,15 +60,18 @@ fn read_only_safety_lock_disables_all_write_controls() {
     let frame = controller.render_main(1040, 680, metrics);
     assert_eq!(frame.framebuffer.width, 1040);
     assert_eq!(frame.framebuffer.height, 680);
+    assert!(controller
+        .active_device()
+        .expect("active device")
+        .protocol_guard_label
+        .contains("unrecognized feature 0x8100 schema version"));
 
-    // Every write action attempted while locked must fail closed.
     let dev = controller.active_device_mut().expect("active device");
     assert!(dev.panel.set_polling_rate(PollingRate::Hz2000).is_err());
     assert!(dev.panel.select_slot(1).is_err());
     assert!(!dev.panel.commit_bar.can_write());
     assert!(!dev.panel.commit_bar.can_revert());
 
-    // Opening import modal preserves read-only lock and blocks import CTA.
     controller.open_import_modal();
     let modal = controller.import_modal.as_ref().expect("import modal open");
     assert!(modal.is_read_only);
@@ -87,7 +87,6 @@ fn device_switching_and_tray_popover_render_cleanly() {
         dpi_scale: 1.0,
     };
 
-    // Switch through all 3 devices and verify render output dimensions.
     for id in [
         "g-pro-x-lightspeed",
         "g915-x-lightspeed-tkl",
@@ -101,23 +100,19 @@ fn device_switching_and_tray_popover_render_cleanly() {
         assert!(!frame.texts.is_empty());
     }
 
-    // Popover renders cleanly at 352 px wide.
     let pop_h = controller.desired_popover_height();
     let pop_frame = controller.render_popover(352, pop_h, metrics);
     assert_eq!(pop_frame.framebuffer.width, 352);
     assert_eq!(pop_frame.framebuffer.height, pop_h);
 
-    // Escape closes import modal cleanly.
     controller.open_import_modal();
     assert!(controller.import_modal.is_some());
     let _ = controller.handle_event(ShellEvent::KeyDown { vk: 0x1B });
     assert!(controller.import_modal.is_none());
 
-    // Window close quits cleanly.
     let action = controller.handle_event(ShellEvent::WindowClose);
     assert_eq!(action, win32_shell::ShellAction::Quit);
 
-    // Pointer event outside regions is harmless.
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: -10.0,
@@ -154,4 +149,81 @@ fn two_hundred_dpi_stacked_layout_renders_without_panic() {
     assert_eq!(frame.framebuffer.width, 1040);
     assert_eq!(frame.framebuffer.height, 1180);
     assert!(frame.texts.iter().any(|t| t.text.contains("Connected (3)")));
+}
+
+#[test]
+fn scrolled_controls_hits_are_clipped_to_controls_pane() {
+    let mut controller = WorkbenchController::new_mock();
+    controller.controls_scroll_y = 220.0;
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (_frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    let header_bottom = 40.0 + 52.0;
+    let commit_top = 680.0 - 48.0;
+    for region in hits {
+        match region.target {
+            app::workbench::HitTarget::SelectSlot(_)
+            | app::workbench::HitTarget::SelectDpiStage(_)
+            | app::workbench::HitTarget::DpiSlider { .. }
+            | app::workbench::HitTarget::SelectPollingRate(_)
+            | app::workbench::HitTarget::CycleMouseButtonAction => {
+                assert!(
+                    region.rect.y >= header_bottom - 0.5,
+                    "scrolled hit leaked into header: {:?}",
+                    region
+                );
+                assert!(
+                    region.rect.bottom() <= commit_top + 0.5,
+                    "scrolled hit leaked into commit bar: {:?}",
+                    region
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn dpi_slider_drag_supports_25600_dpi_and_numeric_readouts_disable_ellipsis() {
+    let mut controller = WorkbenchController::new_mock();
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    assert!(frame
+        .texts
+        .iter()
+        .any(|t| t.text.ends_with("DPI") && t.no_ellipsis));
+    assert!(frame
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Memory:") && t.no_ellipsis));
+
+    let slider_hit = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::DpiSlider { track } => Some(track),
+            _ => None,
+        })
+        .expect("dpi slider hit region");
+    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: slider_hit.right(),
+        y: slider_hit.y,
+    });
+    let active_dpi = controller
+        .active_device()
+        .and_then(|d| d.panel.dpi.as_ref())
+        .and_then(|dpi| dpi.current())
+        .map(|s| s.x)
+        .expect("active dpi stage");
+    assert_eq!(active_dpi, 25_600);
 }
