@@ -1,0 +1,525 @@
+//! Integration tests for the `libreghub-cli` argument parser, resolver, safety guards, and runner.
+
+use app::cli::{
+    execute_cli, parse_args, resolve_device_selector, run_cli_args, CliBackend, CliCommand,
+    LodLevel, MockCliBackend, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE,
+};
+use data::{parse_json, JsonValue};
+use domain::{LightingEffect, PollingRate, RgbColor, SidetoneLevel};
+use hidpp::{codec::onboard_profiles::OnboardMode, DeviceSession, FeatureId, MockTransport};
+
+fn parse_ok_json(stdout: &str) -> JsonValue {
+    let val = parse_json(stdout).unwrap_or_else(|e| panic!("invalid JSON: {e}\nraw: {stdout}"));
+    assert_eq!(
+        val.get("ok").and_then(JsonValue::as_bool),
+        Some(true),
+        "expected ok=true in {stdout}"
+    );
+    val
+}
+
+fn parse_err_json(stdout: &str) -> String {
+    let val = parse_json(stdout).unwrap_or_else(|e| panic!("invalid JSON: {e}\nraw: {stdout}"));
+    assert_eq!(
+        val.get("ok").and_then(JsonValue::as_bool),
+        Some(false),
+        "expected ok=false in {stdout}"
+    );
+    val.get("error")
+        .and_then(JsonValue::as_str)
+        .expect("missing error string")
+        .to_string()
+}
+
+fn count_onboard_flash_writes(requests: &[hidpp::HidppPacket], onboard_idx: u8) -> usize {
+    requests
+        .iter()
+        .filter(|pkt| {
+            pkt.feature_index() == onboard_idx && matches!(pkt.function_id(), 0x06..=0x08)
+        })
+        .count()
+}
+
+fn read_only_mock_mouse() -> MockTransport {
+    let mut t = MockTransport::g_pro_x_lightspeed();
+    t.state_mut().info.read_only_reason = Some("firmware safety lock SN: TEST999".to_string());
+    t
+}
+
+fn read_only_mock_keyboard() -> MockTransport {
+    let mut t = MockTransport::g915_x_lightspeed_tkl();
+    t.state_mut().info.read_only_reason = Some("read-only test lock".to_string());
+    t
+}
+
+fn read_only_mock_headset() -> MockTransport {
+    let mut t = MockTransport::g_pro_x_headset();
+    t.state_mut().info.read_only_reason = Some("read-only headset lock".to_string());
+    t
+}
+
+#[test]
+fn parses_global_flags_before_and_after_subcommand() {
+    let a = parse_args(&["--mock", "--json", "--device", "g915", "set-rgb", "off"]).unwrap();
+    assert!(a.mock);
+    assert!(a.json);
+    assert_eq!(a.device.as_deref(), Some("g915"));
+    assert_eq!(
+        a.command,
+        CliCommand::SetRgb {
+            effect: LightingEffect::Off,
+            brightness: None,
+            zone: None,
+        }
+    );
+
+    let b = parse_args(&[
+        "set-dpi",
+        "1600x1200",
+        "--lod=high",
+        "--device=mouse",
+        "--mock",
+        "--json",
+    ])
+    .unwrap();
+    assert!(b.mock);
+    assert!(b.json);
+    assert_eq!(b.device.as_deref(), Some("mouse"));
+    assert_eq!(
+        b.command,
+        CliCommand::SetDpi {
+            dpi_x: 1600,
+            dpi_y: 1200,
+            lod: Some(LodLevel::High),
+        }
+    );
+}
+
+#[test]
+fn parses_help_version_and_rgb_variants() {
+    assert_eq!(parse_args(&["-h"]).unwrap().command, CliCommand::Help);
+    assert_eq!(parse_args(&["--help"]).unwrap().command, CliCommand::Help);
+    assert_eq!(parse_args(&["-V"]).unwrap().command, CliCommand::Version);
+    assert_eq!(
+        parse_args(&["--version"]).unwrap().command,
+        CliCommand::Version
+    );
+
+    let shorthand = parse_args(&["set-rgb", "#FF00AA"]).unwrap();
+    assert_eq!(
+        shorthand.command,
+        CliCommand::SetRgb {
+            effect: LightingEffect::Static {
+                color: RgbColor::new(255, 0, 170),
+            },
+            brightness: None,
+            zone: None,
+        }
+    );
+
+    let breathing = parse_args(&[
+        "set-rgb",
+        "breathing",
+        "112233",
+        "--period",
+        "3200",
+        "--brightness",
+        "75",
+        "--zone",
+        "1",
+    ])
+    .unwrap();
+    assert_eq!(
+        breathing.command,
+        CliCommand::SetRgb {
+            effect: LightingEffect::Breathing {
+                color: RgbColor::new(0x11, 0x22, 0x33),
+                period_ms: 3200,
+            },
+            brightness: Some(75),
+            zone: Some(1),
+        }
+    );
+
+    let cycle = parse_args(&["set-rgb", "cycle", "--period=4500"]).unwrap();
+    assert_eq!(
+        cycle.command,
+        CliCommand::SetRgb {
+            effect: LightingEffect::ColorCycle { period_ms: 4500 },
+            brightness: None,
+            zone: None,
+        }
+    );
+}
+
+#[test]
+fn rejects_invalid_arguments_with_exit_code_2_and_json_envelope() {
+    let cases: &[&[&str]] = &[
+        &[],
+        &["bogus"],
+        &["--unknown-flag", "list"],
+        &["--device", "", "list"],
+        &["set-dpi", "49"],
+        &["set-dpi", "32001"],
+        &["set-dpi", "abc"],
+        &["set-dpi", "1600", "--lod", "ultra"],
+        &["set-polling", "333"],
+        &["set-polling", "1000", "--lod", "low"],
+        &["set-profile", "0"],
+        &["set-profile", "6"],
+        &["set-rgb", "static", "not-a-color"],
+        &["set-rgb", "static", "#FF00AA", "--period", "1000"],
+        &["set-rgb", "breathing", "#FF00AA", "--period", "10"],
+        &["set-rgb", "off", "--brightness", "101"],
+        &["set-sidetone", "101"],
+        &["set-sidetone", "-5"],
+    ];
+
+    for &argv in cases {
+        let out = run_cli_args(argv);
+        assert_eq!(
+            out.exit_code, EXIT_USAGE,
+            "expected exit 2 for {argv:?}, got {} (stdout={}, stderr={})",
+            out.exit_code, out.stdout, out.stderr
+        );
+        assert!(!out.stderr.is_empty(), "expected stderr for {argv:?}");
+
+        let mut json_argv = argv.to_vec();
+        json_argv.push("--json");
+        let jout = run_cli_args(&json_argv);
+        assert_eq!(
+            jout.exit_code, EXIT_USAGE,
+            "expected exit 2 for {json_argv:?}"
+        );
+        assert!(
+            jout.stderr.is_empty(),
+            "expected empty stderr for --json {json_argv:?}"
+        );
+        let msg = parse_err_json(&jout.stdout);
+        assert!(!msg.is_empty());
+    }
+}
+
+#[test]
+fn mock_list_and_battery_emit_expected_text_and_json() {
+    let list_json = run_cli_args(&["--mock", "--json", "list"]);
+    assert_eq!(list_json.exit_code, EXIT_OK);
+    let root = parse_ok_json(&list_json.stdout);
+    assert_eq!(
+        root.get("command").and_then(JsonValue::as_str),
+        Some("list")
+    );
+    assert_eq!(root.get("mode").and_then(JsonValue::as_str), Some("mock"));
+    let devices = root.get("devices").and_then(JsonValue::as_array).unwrap();
+    assert_eq!(devices.len(), 3);
+
+    let mouse = &devices[0];
+    assert_eq!(
+        mouse.get("id").and_then(JsonValue::as_str),
+        Some("g-pro-x-lightspeed")
+    );
+    assert_eq!(mouse.get("kind").and_then(JsonValue::as_str), Some("mouse"));
+    assert_eq!(
+        mouse.get("usb_id").and_then(JsonValue::as_str),
+        Some("046d:c094")
+    );
+    assert_eq!(
+        mouse.get("connection").and_then(JsonValue::as_str),
+        Some("LIGHTSPEED")
+    );
+    assert_eq!(
+        mouse.get("battery_percent").and_then(JsonValue::as_i64),
+        Some(87)
+    );
+    assert_eq!(
+        mouse.get("charging").and_then(JsonValue::as_str),
+        Some("discharging")
+    );
+    assert_eq!(mouse.get("dpi_x").and_then(JsonValue::as_i64), Some(800));
+    assert_eq!(mouse.get("dpi_y").and_then(JsonValue::as_i64), Some(800));
+    assert_eq!(
+        mouse.get("polling_hz").and_then(JsonValue::as_i64),
+        Some(1000)
+    );
+    assert_eq!(
+        mouse.get("read_only").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let caps = mouse
+        .get("capabilities")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert!(!caps.is_empty());
+
+    let list_text = run_cli_args(&["--mock", "list", "--device", "g915"]);
+    assert_eq!(list_text.exit_code, EXIT_OK);
+    assert!(list_text.stdout.contains("g915-x-lightspeed-tkl"));
+    assert!(!list_text.stdout.contains("g-pro-x-lightspeed"));
+
+    let bat_json = run_cli_args(&["--mock", "battery", "--json"]);
+    assert_eq!(bat_json.exit_code, EXIT_OK);
+    let bat_root = parse_ok_json(&bat_json.stdout);
+    let bat_devs = bat_root
+        .get("devices")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(bat_devs.len(), 3);
+    assert_eq!(
+        bat_devs[1]
+            .get("battery_percent")
+            .and_then(JsonValue::as_i64),
+        Some(62)
+    );
+
+    let bat_single = run_cli_args(&["--mock", "battery", "--device", "headset"]);
+    assert_eq!(bat_single.exit_code, EXIT_OK);
+    assert!(bat_single.stdout.contains("100%"));
+}
+
+#[test]
+fn device_resolution_handles_id_substring_kind_index_and_ambiguity() {
+    let backend = MockCliBackend::new_mock();
+    let devs = backend.list_devices();
+
+    assert_eq!(
+        resolve_device_selector(devs, "g-pro-x-lightspeed").unwrap(),
+        0
+    );
+    assert_eq!(resolve_device_selector(devs, "G915").unwrap(), 1);
+    assert_eq!(resolve_device_selector(devs, "headset").unwrap(), 2);
+    assert_eq!(resolve_device_selector(devs, "mouse").unwrap(), 0);
+    assert_eq!(resolve_device_selector(devs, "2").unwrap(), 1);
+    assert!(resolve_device_selector(devs, "4").is_err());
+    assert!(resolve_device_selector(devs, "0").is_err());
+
+    let ambig = resolve_device_selector(devs, "pro x").unwrap_err();
+    assert!(ambig.contains("g-pro-x-lightspeed"), "got: {ambig}");
+    assert!(ambig.contains("g-pro-x-headset"), "got: {ambig}");
+
+    let out = run_cli_args(&["--mock", "--json", "set-profile", "2"]);
+    assert_eq!(out.exit_code, EXIT_RUNTIME);
+    let err = parse_err_json(&out.stdout);
+    assert!(err.contains("g-pro-x-lightspeed"));
+    assert!(err.contains("g915-x-lightspeed-tkl"));
+
+    let mismatch = run_cli_args(&["--mock", "--json", "--device", "g915", "set-dpi", "800"]);
+    assert_eq!(mismatch.exit_code, EXIT_RUNTIME);
+    let mismatch_err = parse_err_json(&mismatch.stdout);
+    assert!(mismatch_err.contains("does not support"));
+
+    let two_mice = MockCliBackend::from_sessions(
+        "mock",
+        vec![
+            DeviceSession::new(MockTransport::g_pro_x_lightspeed()),
+            DeviceSession::new(MockTransport::g_pro_x_lightspeed()),
+        ],
+    );
+    let opts = parse_args(&["set-dpi", "1600", "--json"]).unwrap();
+    let mut two_mice = two_mice;
+    let ambig_dpi = execute_cli(&opts, &mut two_mice);
+    assert_eq!(ambig_dpi.exit_code, EXIT_RUNTIME);
+    let msg = parse_err_json(&ambig_dpi.stdout);
+    assert!(msg.contains("g-pro-x-lightspeed"));
+    assert!(msg.contains("g-pro-x-lightspeed-2"));
+}
+
+#[test]
+fn write_subcommands_apply_end_to_end_on_mock_devices() {
+    let mut backend = MockCliBackend::new_mock();
+
+    let dpi_opts = parse_args(&["set-dpi", "1600x1200", "--lod", "high", "--json"]).unwrap();
+    let dpi_out = execute_cli(&dpi_opts, &mut backend);
+    assert_eq!(dpi_out.exit_code, EXIT_OK);
+    let dpi_json = parse_ok_json(&dpi_out.stdout);
+    assert_eq!(
+        dpi_json.get("dpi_x").and_then(JsonValue::as_i64),
+        Some(1600)
+    );
+    assert_eq!(
+        dpi_json.get("dpi_y").and_then(JsonValue::as_i64),
+        Some(1200)
+    );
+    assert_eq!(
+        dpi_json.get("lod").and_then(JsonValue::as_str),
+        Some("high")
+    );
+    assert_eq!(backend.list_devices()[0].dpi.unwrap().x, 1600);
+    assert_eq!(backend.list_devices()[0].dpi.unwrap().y, 1200);
+
+    let poll_opts = parse_args(&["set-polling", "8000", "--json"]).unwrap();
+    let poll_out = execute_cli(&poll_opts, &mut backend);
+    assert_eq!(poll_out.exit_code, EXIT_OK);
+    let poll_json = parse_ok_json(&poll_out.stdout);
+    assert_eq!(
+        poll_json.get("polling_hz").and_then(JsonValue::as_i64),
+        Some(8000)
+    );
+    assert_eq!(
+        backend.list_devices()[0].polling_rate,
+        Some(PollingRate::Hz8000)
+    );
+
+    let rgb_opts = parse_args(&[
+        "set-rgb",
+        "breathing",
+        "#00FF88",
+        "--period",
+        "3000",
+        "--brightness",
+        "60",
+        "--zone",
+        "1",
+        "--json",
+    ])
+    .unwrap();
+    let rgb_out = execute_cli(&rgb_opts, &mut backend);
+    assert_eq!(rgb_out.exit_code, EXIT_OK);
+    let rgb_json = parse_ok_json(&rgb_out.stdout);
+    assert_eq!(
+        rgb_json.get("effect").and_then(JsonValue::as_str),
+        Some("breathing")
+    );
+    assert_eq!(
+        rgb_json.get("color").and_then(JsonValue::as_str),
+        Some("#00FF88")
+    );
+    assert_eq!(
+        rgb_json.get("period_ms").and_then(JsonValue::as_i64),
+        Some(3000)
+    );
+    assert_eq!(
+        rgb_json.get("brightness").and_then(JsonValue::as_i64),
+        Some(60)
+    );
+    assert_eq!(rgb_json.get("zone").and_then(JsonValue::as_i64), Some(1));
+
+    let side_opts = parse_args(&["set-sidetone", "65", "--json"]).unwrap();
+    let side_out = execute_cli(&side_opts, &mut backend);
+    assert_eq!(side_out.exit_code, EXIT_OK);
+    let side_json = parse_ok_json(&side_out.stdout);
+    assert_eq!(
+        side_json
+            .get("sidetone_percent")
+            .and_then(JsonValue::as_i64),
+        Some(65)
+    );
+    assert_eq!(
+        backend.list_devices()[2].sidetone,
+        SidetoneLevel::new(65).ok()
+    );
+}
+
+#[test]
+fn set_profile_switches_mode_and_slot_without_flash_writes() {
+    let mut mouse = MockTransport::g_pro_x_lightspeed();
+    mouse.state_mut().onboard_mode = OnboardMode::Host;
+    let kb = MockTransport::g915_x_lightspeed_tkl();
+    let onboard_idx_mouse = mouse
+        .state()
+        .features
+        .iter()
+        .position(|&f| f == FeatureId::ONBOARD_PROFILES)
+        .unwrap() as u8
+        + 1;
+    let onboard_idx_kb = kb
+        .state()
+        .features
+        .iter()
+        .position(|&f| f == FeatureId::ONBOARD_PROFILES)
+        .unwrap() as u8
+        + 1;
+
+    let mut backend = MockCliBackend::from_sessions(
+        "mock",
+        vec![DeviceSession::new(mouse), DeviceSession::new(kb)],
+    );
+    backend.clear_recorded_requests(0);
+    backend.clear_recorded_requests(1);
+
+    let mouse_opts = parse_args(&["--device", "mouse", "set-profile", "2", "--json"]).unwrap();
+    let out = execute_cli(&mouse_opts, &mut backend);
+    assert_eq!(out.exit_code, EXIT_OK);
+    assert_eq!(backend.list_devices()[0].active_profile_slot, Some(2));
+    let mouse_reqs = backend.recorded_requests(0).unwrap();
+    assert_eq!(count_onboard_flash_writes(mouse_reqs, onboard_idx_mouse), 0);
+    assert!(mouse_reqs
+        .iter()
+        .any(|p| p.feature_index() == onboard_idx_mouse && p.function_id() == 0x01));
+    assert!(mouse_reqs
+        .iter()
+        .any(|p| p.feature_index() == onboard_idx_mouse && p.function_id() == 0x03));
+
+    // Format 4 G915 keyboard: switch active slot without ever flashing sectors.
+    let kb_opts = parse_args(&["--device", "g915", "set-profile", "3", "--json"]).unwrap();
+    let kb_out = execute_cli(&kb_opts, &mut backend);
+    assert_eq!(kb_out.exit_code, EXIT_OK);
+    assert_eq!(backend.list_devices()[1].active_profile_slot, Some(3));
+    let kb_reqs = backend.recorded_requests(1).unwrap();
+    assert_eq!(count_onboard_flash_writes(kb_reqs, onboard_idx_kb), 0);
+
+    // Out-of-bounds slot for 3-profile G915 fails cleanly with zero writes.
+    backend.clear_recorded_requests(1);
+    let oob_opts = parse_args(&["--device", "g915", "set-profile", "4", "--json"]).unwrap();
+    let oob_out = execute_cli(&oob_opts, &mut backend);
+    assert_eq!(oob_out.exit_code, EXIT_RUNTIME);
+    let err = parse_err_json(&oob_out.stdout);
+    assert!(err.contains("exceeds device profile count"));
+    assert_eq!(
+        count_onboard_flash_writes(backend.recorded_requests(1).unwrap(), onboard_idx_kb),
+        0
+    );
+}
+
+#[test]
+fn read_only_devices_block_all_writes_with_zero_tx_and_redact_serials() {
+    let mut backend = MockCliBackend::from_sessions(
+        "mock",
+        vec![
+            DeviceSession::new(read_only_mock_mouse()),
+            DeviceSession::new(read_only_mock_keyboard()),
+            DeviceSession::new(read_only_mock_headset()),
+        ],
+    );
+    for idx in 0..3 {
+        assert!(backend.list_devices()[idx].read_only);
+        backend.clear_recorded_requests(idx);
+    }
+
+    let commands: &[(&[&str], usize)] = &[
+        (&["--device", "mouse", "set-dpi", "1600", "--json"], 0),
+        (
+            &[
+                "--device", "mouse", "set-dpi", "1600", "--lod", "low", "--json",
+            ],
+            0,
+        ),
+        (&["--device", "mouse", "set-polling", "500", "--json"], 0),
+        (&["--device", "mouse", "set-profile", "2", "--json"], 0),
+        (
+            &["--device", "g915", "set-rgb", "static", "#FF00AA", "--json"],
+            1,
+        ),
+        (&["--device", "headset", "set-sidetone", "50", "--json"], 2),
+    ];
+
+    for &(argv, dev_idx) in commands {
+        let opts = parse_args(argv).unwrap();
+        let out = execute_cli(&opts, &mut backend);
+        assert_eq!(out.exit_code, EXIT_RUNTIME, "expected exit 1 for {argv:?}");
+        let msg = parse_err_json(&out.stdout);
+        assert!(
+            !msg.contains("TEST999"),
+            "serial token leaked in error message: {msg}"
+        );
+        assert_eq!(
+            backend.recorded_requests(dev_idx).unwrap().len(),
+            0,
+            "expected 0 TX packets for read-only device on {argv:?}"
+        );
+    }
+
+    let list_opts = parse_args(&["list", "--json"]).unwrap();
+    let list_out = execute_cli(&list_opts, &mut backend);
+    assert_eq!(list_out.exit_code, EXIT_OK);
+    assert!(!list_out.stdout.contains("TEST999"));
+}
