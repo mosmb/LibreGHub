@@ -153,7 +153,14 @@ LibreGHub uses no GitHub Actions or paid CI minutes. Run all checks locally with
 ./scripts/pr-check.sh
 ```
 
-`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
+`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `libreghub-probe --self-test` (all 12 raw-wire virtual HID bus validation scenarios).
+
+To run the raw-wire self-test directly (with optional machine-readable JSON):
+
+```sh
+cargo run --quiet --bin libreghub-probe -- --self-test
+cargo run --quiet --bin libreghub-probe -- --self-test --json
+```
 
 ## Contributing and device support
 

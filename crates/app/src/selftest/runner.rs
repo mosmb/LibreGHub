@@ -1,0 +1,1181 @@
+//! End-to-end raw-wire self-validation suite across 11 Logitech G profiles and safety scenarios.
+
+use data::InMemoryBackupStore;
+use domain::{
+    DeviceKind, DomainError, DpiStage, LightingConfig, LightingEffect, OnboardProfile, PollingRate,
+    RgbColor, SidetoneLevel, UsbId,
+};
+use hid_windows::{
+    classify_usb_device, RawWireFrame, VirtualHidBus, VirtualHidTransport, VirtualUsbDevice,
+    WireChannel, DIRECT_DEVICE_INDEX,
+};
+use hidpp::codec::onboard_profiles::{verify_sector_crc, OnboardMode};
+use hidpp::codec::root;
+use hidpp::{DeviceSession, FeatureId, HidTransport, ReportId};
+
+use crate::selftest::profiles;
+use crate::selftest::virtual_firmware::{VirtualDeviceFirmware, VirtualReceiverFirmware};
+
+/// Outcome of a single end-to-end raw-wire self-test scenario.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfTestScenarioResult {
+    /// Stable kebab-case scenario identifier.
+    pub id: String,
+    /// Human-readable scenario title.
+    pub title: String,
+    /// Whether every assertion in the scenario succeeded.
+    pub passed: bool,
+    /// Total raw wire frames received across the scenario.
+    pub frames_exchanged: usize,
+    /// Number of discrete assertions passed.
+    pub checks_passed: usize,
+    /// Short summary or failure detail.
+    pub detail: String,
+}
+
+/// Aggregate result returned by [`run_wire_self_test`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfTestReport {
+    /// Ordered results for all 12 self-test scenarios.
+    pub scenarios: Vec<SelfTestScenarioResult>,
+}
+
+impl SelfTestReport {
+    /// Returns `true` when every scenario passed.
+    #[must_use]
+    pub fn all_passed(&self) -> bool {
+        !self.scenarios.is_empty() && self.scenarios.iter().all(|s| s.passed)
+    }
+
+    /// Returns the number of scenarios that passed.
+    #[must_use]
+    pub fn passed_count(&self) -> usize {
+        self.scenarios.iter().filter(|s| s.passed).count()
+    }
+
+    /// Returns the total raw wire frames exchanged across all scenarios.
+    #[must_use]
+    pub fn total_frames_exchanged(&self) -> usize {
+        self.scenarios.iter().map(|s| s.frames_exchanged).sum()
+    }
+
+    /// Returns the total number of checks passed across all scenarios.
+    #[must_use]
+    pub fn total_checks_passed(&self) -> usize {
+        self.scenarios.iter().map(|s| s.checks_passed).sum()
+    }
+}
+
+struct ScenarioCtx {
+    frames: usize,
+    checks: usize,
+}
+
+impl ScenarioCtx {
+    fn new() -> Self {
+        Self {
+            frames: 0,
+            checks: 0,
+        }
+    }
+
+    fn count_frames<R: hid_windows::VirtualHidResponder>(
+        &mut self,
+        transport: &VirtualHidTransport<R>,
+    ) {
+        self.frames += transport
+            .recorded_exchanges()
+            .iter()
+            .map(|ex| ex.rx_frames.len())
+            .sum::<usize>();
+    }
+
+    fn check(&mut self, cond: bool, msg: &str) -> Result<(), String> {
+        if cond {
+            self.checks += 1;
+            Ok(())
+        } else {
+            Err(msg.to_string())
+        }
+    }
+}
+
+type ScenarioFn = fn(&mut ScenarioCtx) -> Result<String, String>;
+
+struct ProbeOutcome {
+    found: Vec<(u8, hidpp::ProtocolVersion)>,
+    rx: VirtualReceiverFirmware,
+    sleeps: Vec<u32>,
+    frames: usize,
+}
+
+/// Runs all 12 deterministic raw-wire virtual HID bus self-validation scenarios.
+#[must_use]
+pub fn run_wire_self_test() -> SelfTestReport {
+    let entries: Vec<(&str, &str, ScenarioFn)> = vec![
+        (
+            "g-pro-x-superlight-wired-and-rx",
+            "G PRO X Superlight (0xC547 slot 0x01, 0x1001, 0x2201, 0x8060, 0x8100 fmt 3)",
+            scenario_g_pro_x_superlight,
+        ),
+        (
+            "g-pro-x-superlight-2-8khz",
+            "G PRO X Superlight 2 (0xC54D, 0x1004, 0x2202 ind Y + LOD, 0x8061 8 kHz)",
+            scenario_g_pro_x_superlight_2,
+        ),
+        (
+            "g502-hero-wired-8070",
+            "G502 HERO wired (0xC08B, 0x2201, 0x8060, 0x8070 ColorLeds, 0x8100 fmt 3)",
+            scenario_g502_hero_wired,
+        ),
+        (
+            "g502-x-plus-host-mode-rgb",
+            "G502 X PLUS (0xC547, 0x2202 dpiY=0, 0x8071 RGB, 0x8100 fmt 5 Host mode)",
+            scenario_g502_x_plus_host_mode,
+        ),
+        (
+            "g305-unwritten-sector-quirk",
+            "G305 LIGHTSPEED (0xC53F, 0x1000, unwritten 0x8100 fallback)",
+            scenario_g305_unwritten_sector,
+        ),
+        (
+            "dual-c547-mouse-and-g915x-tkl",
+            "Dual 0xC547 dongles (Superlight + G915 X TKL live 0x8071 zero flash)",
+            scenario_dual_c547_mouse_and_g915x_tkl,
+        ),
+        (
+            "multi-slot-c547-mouse-plus-g515",
+            "Multi-slot 0xC547 (Superlight + G515 + offline 0x8F/0x09 zero sleeps)",
+            scenario_multi_slot_c547_mouse_plus_g515,
+        ),
+        (
+            "g915-tkl-408e",
+            "G915 TKL (0xC545, 0x1001, 0x8071, 0x8100 fmt 4 fail-closed)",
+            scenario_g915_tkl_408e,
+        ),
+        (
+            "headsets-gprox-wireless-and-g733",
+            "Headsets: G PRO X Wireless (0x0ABA) and G733 (0x0AB5, 0x8070 RGB)",
+            scenario_headsets_gprox_and_g733,
+        ),
+        (
+            "headset-gprox2-centurion-fail-closed",
+            "G PRO X 2 Centurion-only (0x0AF7 fail-closed, 0 write frames)",
+            scenario_headset_gprox2_centurion,
+        ),
+        (
+            "chaos-sleep-wake-busy-and-broadcasts",
+            "Chaos: unsolicited sw_id=0, sleep-wake 0x8F/0x09, busy 0xFF/0x08 backoff",
+            scenario_chaos_fault_injection,
+        ),
+        (
+            "safety-corrupt-crc-dfu-bolt-and-probe-ro",
+            "Safety: corrupt CRC, forbidden feature IDs, Bolt 0xC548, full RO probe",
+            scenario_safety_guards_and_ro_probe,
+        ),
+    ];
+
+    let scenarios = entries
+        .into_iter()
+        .map(|(id, title, func)| {
+            let mut ctx = ScenarioCtx::new();
+            match func(&mut ctx) {
+                Ok(detail) => SelfTestScenarioResult {
+                    id: id.to_string(),
+                    title: title.to_string(),
+                    passed: true,
+                    frames_exchanged: ctx.frames,
+                    checks_passed: ctx.checks,
+                    detail,
+                },
+                Err(detail) => SelfTestScenarioResult {
+                    id: id.to_string(),
+                    title: title.to_string(),
+                    passed: false,
+                    frames_exchanged: ctx.frames,
+                    checks_passed: ctx.checks,
+                    detail,
+                },
+            }
+        })
+        .collect();
+
+    SelfTestReport { scenarios }
+}
+
+fn single_rx_iface(usb_id: UsbId, tag: u32) -> Result<hid_windows::HidCollectionInfo, String> {
+    let mut bus = VirtualHidBus::new();
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(usb_id, tag));
+    let ifaces = bus.enumerate_interfaces();
+    if ifaces.len() != 1 {
+        return Err(format!(
+            "expected 1 deduped interface, got {}",
+            ifaces.len()
+        ));
+    }
+    Ok(ifaces.into_iter().next().unwrap())
+}
+
+fn open_and_probe(
+    iface: &hid_windows::HidCollectionInfo,
+    rx: VirtualReceiverFirmware,
+) -> Result<ProbeOutcome, String> {
+    let mut probe_transport =
+        VirtualHidTransport::open(iface, 0xFF, rx).map_err(|e| format!("open failed: {e}"))?;
+    let found = probe_transport
+        .probe_device_indices()
+        .map_err(|e| format!("probe failed: {e}"))?;
+    let sleeps = probe_transport.total_sleeps_ms();
+    let frames = probe_transport
+        .recorded_exchanges()
+        .iter()
+        .map(|ex| ex.rx_frames.len())
+        .sum();
+    Ok(ProbeOutcome {
+        found,
+        rx: probe_transport.into_responder(),
+        sleeps,
+        frames,
+    })
+}
+
+fn scenario_g_pro_x_superlight(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC547), 0x1111_0001)?;
+    ctx.check(
+        iface.sibling_short_path.is_some(),
+        "missing sibling short path",
+    )?;
+
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(0x01, profiles::g_pro_x_superlight());
+
+    let ProbeOutcome {
+        found,
+        rx,
+        sleeps: probe_sleeps,
+        frames: probe_frames,
+    } = open_and_probe(&iface, rx)?;
+    ctx.frames += probe_frames;
+    ctx.check(
+        found.len() == 1 && found[0].0 == 0x01,
+        "expected slot 0x01 responsive",
+    )?;
+    ctx.check(probe_sleeps.is_empty(), "expected 0 probe sleeps")?;
+
+    let transport = VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?;
+    let mut session = DeviceSession::new(transport);
+    session.discover().map_err(|e| e.to_string())?;
+    let info = session.identify_device();
+    ctx.check(info.id == "g-pro-x-lightspeed", "wrong catalog id")?;
+    ctx.check(info.kind == DeviceKind::Mouse, "wrong device kind")?;
+
+    let (bat_fid, bat) = session
+        .read_battery_with_source()
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        bat_fid == FeatureId::BATTERY_VOLTAGE,
+        "expected 0x1001 battery",
+    )?;
+    ctx.check(
+        bat.percentage == 87,
+        &format!("expected 87%, got {}%", bat.percentage),
+    )?;
+
+    let dpi_before = session.read_dpi().map_err(|e| e.to_string())?;
+    ctx.check(
+        dpi_before.current().map(|s| s.x) == Some(800),
+        "expected 800 DPI",
+    )?;
+    session
+        .set_dpi(DpiStage::symmetric(0, 1600).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        session
+            .read_dpi()
+            .map_err(|e| e.to_string())?
+            .current()
+            .map(|s| s.x)
+            == Some(1600),
+        "DPI write did not persist",
+    )?;
+
+    let rate = session.read_polling_rate().map_err(|e| e.to_string())?;
+    ctx.check(rate == PollingRate::Hz1000, "expected 1000 Hz")?;
+    session
+        .set_polling_rate(PollingRate::Hz500)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        session.read_polling_rate().map_err(|e| e.to_string())? == PollingRate::Hz500,
+        "polling rate write did not persist",
+    )?;
+
+    let (raw_before, _profile) = session.read_onboard_profile(0).map_err(|e| e.to_string())?;
+    ctx.check(verify_sector_crc(&raw_before), "initial sector CRC invalid")?;
+
+    let mut target = OnboardProfile::new(0, "Competitive".to_string());
+    target.polling_rate = Some(PollingRate::Hz1000);
+    target.dpi = Some(
+        domain::DpiConfig::new(
+            1,
+            vec![
+                DpiStage::symmetric(0, 400).map_err(|e| e.to_string())?,
+                DpiStage::symmetric(1, 1600).map_err(|e| e.to_string())?,
+            ],
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    let mut backups = InMemoryBackupStore::new();
+    let backup = session
+        .write_onboard_profile(&target, &mut backups, 1_700_000_000)
+        .map_err(|e| e.to_string())?;
+    ctx.check(backups.all_backups().len() == 1, "missing pre-write backup")?;
+    ctx.check(!backup.raw_payload_hex.is_empty(), "empty backup payload")?;
+
+    let (raw_after, _) = session.read_onboard_profile(0).map_err(|e| e.to_string())?;
+    ctx.check(verify_sector_crc(&raw_after), "updated sector CRC invalid")?;
+    ctx.check(raw_after[1] == 1, "active DPI index not updated in sector")?;
+
+    ctx.count_frames(session.transport());
+    let rx_after = session.transport().responder();
+    ctx.check(
+        rx_after.malformed_requests_rejected == 0,
+        "malformed wire requests sent",
+    )?;
+    Ok(
+        "Superlight slot 0x01, 4043mV->87%, 0x2201, 0x8060, and 0x8100 fmt3 CRC write verified"
+            .into(),
+    )
+}
+
+fn scenario_g_pro_x_superlight_2(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC54D), 0x1111_0002)?;
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(0x01, profiles::g_pro_x_superlight_2());
+
+    let ProbeOutcome {
+        found,
+        rx,
+        frames: probe_frames,
+        ..
+    } = open_and_probe(&iface, rx)?;
+    ctx.frames += probe_frames;
+    ctx.check(found.len() == 1 && found[0].0 == 0x01, "expected slot 0x01")?;
+
+    let transport = VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?;
+    let mut session = DeviceSession::new(transport);
+    session.discover().map_err(|e| e.to_string())?;
+    let info = session.identify_device();
+    ctx.check(info.id == "g-pro-x-superlight-2", "wrong catalog id")?;
+
+    let (bat_fid, bat) = session
+        .read_battery_with_source()
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        bat_fid == FeatureId::UNIFIED_BATTERY && bat.percentage == 91,
+        "unexpected 0x1004 battery",
+    )?;
+
+    let caps = session.read_dpi_capabilities().map_err(|e| e.to_string())?;
+    ctx.check(
+        caps.supports_independent_y && caps.supports_lod,
+        "missing 0x2202 caps",
+    )?;
+    session
+        .set_dpi(DpiStage::new(0, 1600, 1200).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let dpi_payload = session
+        .transport()
+        .responder()
+        .slot(0x01)
+        .and_then(|s| s.last_dpi_write_payload.clone())
+        .ok_or("missing 0x2202 write payload")?;
+    ctx.check(dpi_payload[5] == 2, "LOD=2 byte not preserved on wire")?;
+    ctx.check(
+        u16::from_be_bytes([dpi_payload[1], dpi_payload[2]]) == 1600,
+        "wrong dpiX on wire",
+    )?;
+    ctx.check(
+        u16::from_be_bytes([dpi_payload[3], dpi_payload[4]]) == 1200,
+        "wrong dpiY on wire",
+    )?;
+
+    let rates = session
+        .read_supported_polling_rates()
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        rates.contains(&PollingRate::Hz8000),
+        "missing 8 kHz capability",
+    )?;
+    session
+        .set_polling_rate(PollingRate::Hz8000)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        session.read_polling_rate().map_err(|e| e.to_string())? == PollingRate::Hz8000,
+        "8 kHz write failed",
+    )?;
+
+    let mut target = OnboardProfile::new(0, "SL2".to_string());
+    target.polling_rate = Some(PollingRate::Hz8000);
+    let mut backups = InMemoryBackupStore::new();
+    session
+        .write_onboard_profile(&target, &mut backups, 1_700_000_001)
+        .map_err(|e| e.to_string())?;
+    ctx.check(backups.all_backups().len() == 1, "missing fmt5 backup")?;
+    let (raw_after, _) = session.read_onboard_profile(0).map_err(|e| e.to_string())?;
+    ctx.check(verify_sector_crc(&raw_after), "fmt5 sector CRC invalid")?;
+
+    ctx.count_frames(session.transport());
+    ctx.check(
+        session.transport().responder().malformed_requests_rejected == 0,
+        "malformed wire requests sent",
+    )?;
+    Ok("Superlight 2 0x1004=91%, 0x2202 1600x1200 LOD=2, 0x8061 8kHz, fmt5 CRC verified".into())
+}
+
+fn scenario_g502_hero_wired(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC08B), 0x1111_0003)?;
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(DIRECT_DEVICE_INDEX, profiles::g502_hero_wired());
+
+    let ProbeOutcome {
+        found,
+        rx,
+        frames: probe_frames,
+        ..
+    } = open_and_probe(&iface, rx)?;
+    ctx.frames += probe_frames;
+    ctx.check(
+        found.len() == 1 && found[0].0 == DIRECT_DEVICE_INDEX,
+        "expected 0xFF",
+    )?;
+
+    let transport =
+        VirtualHidTransport::open(&iface, DIRECT_DEVICE_INDEX, rx).map_err(|e| e.to_string())?;
+    let mut session = DeviceSession::new(transport);
+    session.discover().map_err(|e| e.to_string())?;
+    let info = session.identify_device();
+    ctx.check(info.id == "g502-hero", "wrong catalog id")?;
+    ctx.check(
+        session.read_battery().is_err(),
+        "wired mouse should have no battery",
+    )?;
+
+    let dpi_before = session.read_dpi().map_err(|e| e.to_string())?;
+    ctx.check(
+        dpi_before.current().map(|s| s.x) == Some(1200),
+        "expected 1200 DPI",
+    )?;
+    session
+        .set_dpi(DpiStage::symmetric(0, 1600).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let rate = session.read_polling_rate().map_err(|e| e.to_string())?;
+    ctx.check(rate == PollingRate::Hz1000, "expected 1000 Hz")?;
+    session
+        .set_polling_rate(PollingRate::Hz500)
+        .map_err(|e| e.to_string())?;
+
+    let zones = session
+        .discover_lighting_zones()
+        .map_err(|e| e.to_string())?;
+    ctx.check(zones.len() == 2, "expected 2 ColorLeds zones")?;
+    let cfg = LightingConfig::new(
+        0,
+        LightingEffect::Static {
+            color: RgbColor::new(0x00, 0xA8, 0xFF),
+        },
+        100,
+    )
+    .map_err(|e| e.to_string())?;
+    session.set_lighting(&cfg).map_err(|e| e.to_string())?;
+    let dev = session
+        .transport()
+        .responder()
+        .slot(DIRECT_DEVICE_INDEX)
+        .ok_or("missing slot")?;
+    ctx.check(
+        dev.lighting_sw_control_active,
+        "0x8070 setSwControl not sent",
+    )?;
+    ctx.check(
+        dev.last_lighting_write
+            .as_ref()
+            .is_some_and(|w| w.len() == 13 && w[12] == 0),
+        "expected 13B RAM-only 0x8070 setZoneEffect",
+    )?;
+
+    let mut target = OnboardProfile::new(0, "Hero".to_string());
+    target.polling_rate = Some(PollingRate::Hz500);
+    let mut backups = InMemoryBackupStore::new();
+    session
+        .write_onboard_profile(&target, &mut backups, 1_700_000_002)
+        .map_err(|e| e.to_string())?;
+    ctx.count_frames(session.transport());
+    ctx.check(
+        session.transport().responder().malformed_requests_rejected == 0,
+        "malformed wire requests sent",
+    )?;
+    Ok(
+        "G502 HERO 0xFF, no battery, 0x8070 dynamic zone/13B RAM effect, fmt3 write verified"
+            .into(),
+    )
+}
+
+fn scenario_g502_x_plus_host_mode(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC547), 0x1111_0004)?;
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(0x01, profiles::g502_x_plus_host_mode());
+
+    let transport = VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?;
+    let mut session = DeviceSession::new(transport);
+    session.discover().map_err(|e| e.to_string())?;
+    let info = session.identify_device();
+    ctx.check(info.id == "g502-x-plus", "wrong catalog id")?;
+    ctx.check(
+        session.get_onboard_mode().map_err(|e| e.to_string())? == OnboardMode::Host,
+        "expected Host mode",
+    )?;
+
+    let cfg = LightingConfig::new(
+        0,
+        LightingEffect::Static {
+            color: RgbColor::new(0xFF, 0x20, 0x80),
+        },
+        100,
+    )
+    .map_err(|e| e.to_string())?;
+    session.set_lighting(&cfg).map_err(|e| e.to_string())?;
+
+    session
+        .set_dpi(DpiStage::symmetric(0, 2400).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let dev = session
+        .transport()
+        .responder()
+        .slot(0x01)
+        .ok_or("missing slot")?;
+    let dpi_payload = dev
+        .last_dpi_write_payload
+        .as_ref()
+        .ok_or("missing 0x2202 payload")?;
+    ctx.check(
+        dpi_payload[3] == 0 && dpi_payload[4] == 0,
+        "dpiY must be [0,0] when !independent_y",
+    )?;
+    ctx.check(dpi_payload[5] == 2, "LOD=2 must be preserved")?;
+    ctx.check(
+        dev.lighting_sw_control_active,
+        "RGB sw control should remain active",
+    )?;
+    ctx.check(
+        dev.onboard_flash_write_count == 0,
+        "Host mode DPI sync must not write flash",
+    )?;
+
+    ctx.count_frames(session.transport());
+    ctx.check(
+        session.transport().responder().malformed_requests_rejected == 0,
+        "malformed wire requests sent",
+    )?;
+    Ok(
+        "G502 X PLUS dpiY=[0,0], 0x8071 swControl, Host mode live DPI sync with 0 flash writes"
+            .into(),
+    )
+}
+
+fn scenario_g305_unwritten_sector(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC53F), 0x1111_0005)?;
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(0x01, profiles::g305_lightspeed());
+
+    let transport = VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?;
+    let mut session = DeviceSession::new(transport);
+    session.discover().map_err(|e| e.to_string())?;
+    let info = session.identify_device();
+    ctx.check(info.id == "g305-lightspeed", "wrong catalog id")?;
+
+    let (bat_fid, bat) = session
+        .read_battery_with_source()
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        bat_fid == FeatureId::BATTERY_STATUS && bat.percentage == 65,
+        "expected 0x1000=65%",
+    )?;
+
+    let sector_err = session.read_onboard_profile(0);
+    ctx.check(
+        matches!(sector_err, Err(DomainError::Protocol { code: 0x02, .. })),
+        "expected G305 unwritten sector INVALID_ARGUMENT",
+    )?;
+
+    session
+        .set_dpi(DpiStage::symmetric(0, 1600).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    session
+        .set_polling_rate(PollingRate::Hz500)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        session.read_polling_rate().map_err(|e| e.to_string())? == PollingRate::Hz500,
+        "live polling fallback failed",
+    )?;
+    ctx.count_frames(session.transport());
+    Ok("G305 0x1000=65%, unwritten 0x8100 -> 0x02, live DPI/polling fallback verified".into())
+}
+
+fn scenario_dual_c547_mouse_and_g915x_tkl(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let mut bus = VirtualHidBus::new();
+    let rx_id = UsbId::logitech(0xC547);
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+        rx_id,
+        0x1111_1111,
+    ));
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+        rx_id,
+        0x2222_2222,
+    ));
+    let ifaces = bus.enumerate_interfaces();
+    ctx.check(
+        ifaces.len() == 2,
+        "dual 0xC547 dongles must remain distinct",
+    )?;
+
+    let mut rx_mouse = VirtualReceiverFirmware::lightspeed_20b();
+    rx_mouse.attach_slot(0x01, profiles::g_pro_x_superlight());
+    let mut rx_kb = VirtualReceiverFirmware::lightspeed_20b();
+    rx_kb.attach_slot(0x01, profiles::g915_x_lightspeed_tkl());
+
+    let mut mouse_session = DeviceSession::new(
+        VirtualHidTransport::open(&ifaces[0], 0x01, rx_mouse).map_err(|e| e.to_string())?,
+    );
+    let mut kb_session = DeviceSession::new(
+        VirtualHidTransport::open(&ifaces[1], 0x01, rx_kb).map_err(|e| e.to_string())?,
+    );
+    mouse_session.discover().map_err(|e| e.to_string())?;
+    kb_session.discover().map_err(|e| e.to_string())?;
+
+    let mouse_info = mouse_session.identify_device();
+    let kb_info = kb_session.identify_device();
+    ctx.check(
+        mouse_info.kind == DeviceKind::Mouse,
+        "dongle A should be Mouse",
+    )?;
+    ctx.check(
+        kb_info.kind == DeviceKind::Keyboard,
+        "dongle B should be Keyboard",
+    )?;
+    ctx.check(
+        kb_info.id == "g915-x-lightspeed-tkl",
+        "wrong keyboard catalog id",
+    )?;
+
+    let kb_bat = kb_session.read_battery().map_err(|e| e.to_string())?;
+    ctx.check(
+        kb_bat.percentage == 50,
+        "discrete 0x1004 level bit 0x04 should map to 50%",
+    )?;
+
+    let zones = kb_session
+        .discover_lighting_zones()
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        zones.iter().any(|z| z.zone_id == 1 && z.location == 0x0042),
+        "wrong G915 X zone metadata",
+    )?;
+
+    let cfg = LightingConfig::new(
+        1,
+        LightingEffect::Static {
+            color: RgbColor::new(0x10, 0xF0, 0xA0),
+        },
+        100,
+    )
+    .map_err(|e| e.to_string())?;
+    kb_session.set_lighting(&cfg).map_err(|e| e.to_string())?;
+
+    let kb_rx = kb_session.transport().responder();
+    ctx.check(
+        kb_rx.total_onboard_flash_writes == 0,
+        "keyboard RGB must emit 0 flash writes",
+    )?;
+    ctx.check(
+        kb_rx.total_set_mode_host_calls == 0,
+        "keyboard RGB must emit 0 setMode(Host) frames",
+    )?;
+    ctx.check(
+        kb_rx.malformed_requests_rejected == 0,
+        "malformed wire requests sent",
+    )?;
+    ctx.count_frames(mouse_session.transport());
+    ctx.count_frames(kb_session.transport());
+    Ok("Dual 0xC547 distinct, G915 X discrete 50%, zone 1/0x0042 live RGB with 0 flash/Host writes".into())
+}
+
+fn scenario_multi_slot_c547_mouse_plus_g515(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC547), 0x3333_0001)?;
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(0x01, profiles::g_pro_x_superlight());
+    rx.attach_slot(0x02, profiles::g515_lightspeed_tkl());
+
+    let ProbeOutcome {
+        found,
+        rx,
+        sleeps: probe_sleeps,
+        frames: probe_frames,
+    } = open_and_probe(&iface, rx)?;
+    ctx.frames += probe_frames;
+    let found_indices: Vec<u8> = found.iter().map(|(idx, _)| *idx).collect();
+    ctx.check(
+        found_indices == vec![0x01, 0x02],
+        &format!("expected slots [1,2], got {found_indices:?}"),
+    )?;
+    ctx.check(
+        probe_sleeps.is_empty(),
+        "offline slots must trigger 0 probe sleeps",
+    )?;
+    ctx.check(
+        rx.offline_slot_responses
+            .iter()
+            .filter(|(idx, _)| (0x03..=0x06).contains(idx))
+            .all(|(_, ch)| *ch == WireChannel::SiblingShort),
+        "offline slots should arrive on SiblingShort",
+    )?;
+
+    let mut mouse_session = DeviceSession::new(
+        VirtualHidTransport::open(&iface, 0x01, rx.clone()).map_err(|e| e.to_string())?,
+    );
+    let mut kb_session =
+        DeviceSession::new(VirtualHidTransport::open(&iface, 0x02, rx).map_err(|e| e.to_string())?);
+    mouse_session.discover().map_err(|e| e.to_string())?;
+    kb_session.discover().map_err(|e| e.to_string())?;
+
+    ctx.check(
+        mouse_session.identify_device().kind == DeviceKind::Mouse,
+        "slot 1 must be Mouse",
+    )?;
+    let g515 = kb_session.identify_device();
+    ctx.check(
+        g515.id == "g515-lightspeed-tkl" && g515.kind == DeviceKind::Keyboard,
+        "slot 2 must be G515 Keyboard",
+    )?;
+    ctx.count_frames(mouse_session.transport());
+    ctx.count_frames(kb_session.transport());
+    Ok("Single 0xC547 discovered slot 1 Mouse + slot 2 G515 with 0 offline probe sleeps".into())
+}
+
+fn scenario_g915_tkl_408e(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC545), 0x4444_0001)?;
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(0x01, profiles::g915_tkl());
+
+    let mut session =
+        DeviceSession::new(VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?);
+    session.discover().map_err(|e| e.to_string())?;
+    let info = session.identify_device();
+    ctx.check(
+        info.id == "g915-tkl" && info.kind == DeviceKind::Keyboard,
+        "wrong G915 TKL id",
+    )?;
+
+    let (bat_fid, bat) = session
+        .read_battery_with_source()
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        bat_fid == FeatureId::BATTERY_VOLTAGE && bat.percentage == 82,
+        &format!("expected 0x1001 4003mV->82%, got {}%", bat.percentage),
+    )?;
+
+    let cfg = LightingConfig::new(
+        0,
+        LightingEffect::Static {
+            color: RgbColor::new(0x00, 0xFF, 0x40),
+        },
+        100,
+    )
+    .map_err(|e| e.to_string())?;
+    session.set_lighting(&cfg).map_err(|e| e.to_string())?;
+
+    let mut backups = InMemoryBackupStore::new();
+    let write_res = session.write_onboard_profile(
+        &OnboardProfile::new(0, "Blocked".to_string()),
+        &mut backups,
+        0,
+    );
+    ctx.check(
+        matches!(write_res, Err(DomainError::ReadOnlyMode { .. })),
+        "fmt 4 must fail closed",
+    )?;
+    ctx.check(
+        session.transport().responder().total_onboard_flash_writes == 0,
+        "fmt 4 emitted flash writes",
+    )?;
+    ctx.count_frames(session.transport());
+    Ok("G915 TKL 408E 0x1001=82%, 0x8071 RGB, fmt4 fail-closed with 0 flash writes".into())
+}
+
+fn scenario_headsets_gprox_and_g733(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let iface_a = single_rx_iface(UsbId::logitech(0x0ABA), 0x5555_0001)?;
+    let mut rx_a = VirtualReceiverFirmware::lightspeed_20b();
+    rx_a.attach_slot(DIRECT_DEVICE_INDEX, profiles::g_pro_x_wireless_headset());
+    let mut hs_a = DeviceSession::new(
+        VirtualHidTransport::open(&iface_a, DIRECT_DEVICE_INDEX, rx_a)
+            .map_err(|e| e.to_string())?,
+    );
+    hs_a.discover().map_err(|e| e.to_string())?;
+    let (fid_a, bat_a) = hs_a.read_battery_with_source().map_err(|e| e.to_string())?;
+    ctx.check(
+        fid_a == FeatureId::ADC_MEASUREMENT && bat_a.percentage == 87,
+        "G PRO X ADC mismatch",
+    )?;
+    ctx.check(
+        hs_a.read_sidetone()
+            .map_err(|e| e.to_string())?
+            .as_percent()
+            == 40,
+        "expected sidetone 40%",
+    )?;
+    hs_a.set_sidetone(SidetoneLevel::new(75).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        hs_a.read_sidetone()
+            .map_err(|e| e.to_string())?
+            .as_percent()
+            == 75,
+        "sidetone write mismatch",
+    )?;
+    ctx.count_frames(hs_a.transport());
+
+    let iface_b = single_rx_iface(UsbId::logitech(0x0AB5), 0x5555_0002)?;
+    let mut rx_b = VirtualReceiverFirmware::lightspeed_20b();
+    rx_b.attach_slot(DIRECT_DEVICE_INDEX, profiles::g733_headset());
+    let mut hs_b = DeviceSession::new(
+        VirtualHidTransport::open(&iface_b, DIRECT_DEVICE_INDEX, rx_b)
+            .map_err(|e| e.to_string())?,
+    );
+    hs_b.discover().map_err(|e| e.to_string())?;
+    let (fid_b, bat_b) = hs_b.read_battery_with_source().map_err(|e| e.to_string())?;
+    ctx.check(
+        fid_b == FeatureId::ADC_MEASUREMENT && bat_b.percentage == 91,
+        "G733 ADC mismatch",
+    )?;
+    hs_b.set_sidetone(SidetoneLevel::new(20).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let cfg = LightingConfig::new(
+        0,
+        LightingEffect::Static {
+            color: RgbColor::new(0x80, 0x00, 0xFF),
+        },
+        100,
+    )
+    .map_err(|e| e.to_string())?;
+    hs_b.set_lighting(&cfg).map_err(|e| e.to_string())?;
+    ctx.check(
+        hs_b.transport()
+            .responder()
+            .slot(DIRECT_DEVICE_INDEX)
+            .is_some_and(|d| d.lighting_sw_control_active),
+        "G733 0x8070 RGB failed",
+    )?;
+    ctx.count_frames(hs_b.transport());
+    Ok("G PRO X Wireless (0x0ABA) + G733 (0x0AB5) ADC, sidetone 0..=100, and RGB verified".into())
+}
+
+fn scenario_headset_gprox2_centurion(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0x0AF7), 0x6666_0001)?;
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(DIRECT_DEVICE_INDEX, profiles::g_pro_x_2_centurion_headset());
+
+    let ProbeOutcome {
+        found,
+        rx,
+        sleeps: probe_sleeps,
+        frames: probe_frames,
+    } = open_and_probe(&iface, rx)?;
+    ctx.frames += probe_frames;
+    ctx.check(
+        found.is_empty(),
+        "Centurion-only device must not answer HID++ probe",
+    )?;
+    ctx.check(
+        probe_sleeps.is_empty(),
+        "Centurion-only probe must perform 0 sleeps",
+    )?;
+
+    let mut session = DeviceSession::new(
+        VirtualHidTransport::open(&iface, DIRECT_DEVICE_INDEX, rx).map_err(|e| e.to_string())?,
+    );
+    let disc = session.discover();
+    ctx.check(
+        disc.is_err(),
+        "Centurion-only device should fail HID++ discovery",
+    )?;
+    ctx.check(
+        session.is_read_only(),
+        "Centurion-only session must latch read-only",
+    )?;
+    let tx_after_discover = session.transport().recorded_exchanges().len();
+    ctx.check(
+        tx_after_discover == 1,
+        "expected exactly 1 timed-out ping TX during discover",
+    )?;
+    let write_res = session.set_sidetone(SidetoneLevel::new(50).map_err(|e| e.to_string())?);
+    ctx.check(
+        matches!(write_res, Err(DomainError::ReadOnlyMode { .. })),
+        "write must be blocked",
+    )?;
+    ctx.check(
+        session.transport().recorded_exchanges().len() == tx_after_discover,
+        "blocked set_sidetone emitted raw TX frame",
+    )?;
+    ctx.check(
+        session.transport().responder().total_write_commands == 0,
+        "expected 0 write frames",
+    )?;
+    ctx.check(
+        session.transport().responder().malformed_requests_rejected == 0,
+        "malformed wire requests sent",
+    )?;
+    ctx.count_frames(session.transport());
+    Ok("G PRO X 2 (0x0AF7) silent probe, timed-out ping, latched RO, 0 write TX".into())
+}
+
+fn scenario_chaos_fault_injection(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC547), 0x7777_0001)?;
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    let mut fw = profiles::g_pro_x_superlight();
+    let mut bcast = vec![0u8; 20];
+    bcast[0] = ReportId::Long.as_byte();
+    bcast[1] = 0x01;
+    bcast[2] = 0x04;
+    bcast[3] = 0x00;
+    bcast[4] = 0x42;
+    fw.unsolicited_prefix_frames
+        .push(RawWireFrame::primary(bcast));
+    fw.sleep_wake_failures_remaining = 1;
+    rx.attach_slot(0x01, fw);
+
+    let mut session =
+        DeviceSession::new(VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?);
+    let ping_req = root::encode_ping(0x01, 0x5A).map_err(|e| e.to_string())?;
+    let ping_resp = session
+        .transport_mut()
+        .exchange(&ping_req)
+        .map_err(|e| e.to_string())?;
+    let ver = root::decode_ping(&ping_resp, 0x5A).map_err(|e| e.to_string())?;
+    ctx.check(
+        ver.major == 4 && ver.minor == 2,
+        "sleep-wake ping recovery failed",
+    )?;
+    ctx.check(
+        session.transport().total_sleeps_ms() == vec![40],
+        "expected [40] sleep-wake backoff",
+    )?;
+    ctx.count_frames(session.transport());
+
+    session.transport_mut().clear_recorded_exchanges();
+    session
+        .transport_mut()
+        .responder_mut()
+        .slot_mut(0x01)
+        .unwrap()
+        .busy_failures_remaining = 1;
+    let ping_resp2 = session
+        .transport_mut()
+        .exchange(&ping_req)
+        .map_err(|e| e.to_string())?;
+    let ver2 = root::decode_ping(&ping_resp2, 0x5A).map_err(|e| e.to_string())?;
+    ctx.check(
+        ver2.major == 4 && ver2.minor == 2,
+        "busy ping recovery failed",
+    )?;
+    ctx.check(
+        session.transport().total_sleeps_ms() == vec![40],
+        "expected [40] busy backoff",
+    )?;
+
+    session.discover().map_err(|e| e.to_string())?;
+    ctx.check(
+        session
+            .read_battery()
+            .map_err(|e| e.to_string())?
+            .percentage
+            == 87,
+        "corrupted post-chaos battery",
+    )?;
+    ctx.count_frames(session.transport());
+    Ok(
+        "Broadcasts ignored, 0x8F/0x09 sleep-wake [40] and 0xFF/0x08 busy [40] recovered cleanly"
+            .into(),
+    )
+}
+
+fn scenario_safety_guards_and_ro_probe(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC547), 0x8888_0001)?;
+    let mut rx_crc = VirtualReceiverFirmware::lightspeed_20b();
+    let mut fw_crc = profiles::g_pro_x_superlight();
+    fw_crc.corrupt_onboard_crc = true;
+    rx_crc.attach_slot(0x01, fw_crc);
+    let mut s_crc = DeviceSession::new(
+        VirtualHidTransport::open(&iface, 0x01, rx_crc).map_err(|e| e.to_string())?,
+    );
+    s_crc.discover().map_err(|e| e.to_string())?;
+    let mut backups = InMemoryBackupStore::new();
+    let crc_res = s_crc.write_onboard_profile(
+        &OnboardProfile::new(0, "BadCRC".to_string()),
+        &mut backups,
+        0,
+    );
+    ctx.check(
+        matches!(crc_res, Err(DomainError::ReadOnlyMode { .. })),
+        "corrupt CRC must fail closed",
+    )?;
+    ctx.check(
+        backups.all_backups().is_empty(),
+        "corrupt CRC must not save a backup",
+    )?;
+    ctx.check(
+        s_crc.transport().responder().total_onboard_flash_writes == 0,
+        "corrupt CRC wrote flash",
+    )?;
+    ctx.check(
+        s_crc.transport().responder().malformed_requests_rejected == 0,
+        "corrupt CRC scenario sent malformed wire request",
+    )?;
+    ctx.count_frames(s_crc.transport());
+
+    let mut rx_dfu = VirtualReceiverFirmware::lightspeed_20b();
+    rx_dfu.attach_slot(0x01, profiles::g_pro_x_superlight());
+    let mut s_dfu = DeviceSession::new(
+        VirtualHidTransport::open(&iface, 0x01, rx_dfu).map_err(|e| e.to_string())?,
+    );
+    s_dfu.discover().map_err(|e| e.to_string())?;
+    let dfu_tx_before = s_dfu.transport().recorded_exchanges().len();
+    let bootloader_fid = FeatureId(u16::from_be_bytes([0x00, 208]));
+    let dfu_res = s_dfu.write_feature_checked(bootloader_fid, ReportId::Short, 0, &[0x01]);
+    ctx.check(
+        matches!(dfu_res, Err(DomainError::ReadOnlyMode { .. })),
+        "bootloader feature ID must fail closed",
+    )?;
+    ctx.check(
+        s_dfu.transport().recorded_exchanges().len() == dfu_tx_before,
+        "bootloader feature ID emitted raw TX frame",
+    )?;
+    ctx.check(
+        s_dfu.transport().responder().total_write_commands == 0,
+        "bootloader feature ID emitted write bytes",
+    )?;
+    ctx.check(
+        s_dfu.transport().responder().malformed_requests_rejected == 0,
+        "bootloader scenario sent malformed wire request",
+    )?;
+    ctx.count_frames(s_dfu.transport());
+
+    let mut rx_unk = VirtualReceiverFirmware::lightspeed_20b();
+    rx_unk.attach_slot(0x01, profiles::g_pro_x_superlight());
+    let mut s_unk = DeviceSession::new(
+        VirtualHidTransport::open(&iface, 0x01, rx_unk).map_err(|e| e.to_string())?,
+    );
+    s_unk.discover().map_err(|e| e.to_string())?;
+    let unk_tx_before = s_unk.transport().recorded_exchanges().len();
+    let unk_res = s_unk.write_feature_checked(FeatureId(0xDEAD), ReportId::Short, 0, &[0x01]);
+    ctx.check(
+        matches!(unk_res, Err(DomainError::ReadOnlyMode { .. })),
+        "unknown 0xDEAD must fail closed",
+    )?;
+    ctx.check(
+        s_unk.transport().recorded_exchanges().len() == unk_tx_before,
+        "unknown 0xDEAD emitted raw TX frame",
+    )?;
+    ctx.check(
+        s_unk.transport().responder().total_write_commands == 0,
+        "unknown 0xDEAD emitted write bytes",
+    )?;
+    ctx.check(
+        s_unk.transport().responder().malformed_requests_rejected == 0,
+        "unknown 0xDEAD scenario sent malformed wire request",
+    )?;
+    ctx.count_frames(s_unk.transport());
+
+    let bolt_info = classify_usb_device(UsbId::logitech(0xC548));
+    ctx.check(
+        bolt_info.read_only_reason.is_some(),
+        "Bolt 0xC548 must start read-only",
+    )?;
+    let bolt_iface = single_rx_iface(UsbId::logitech(0xC548), 0x8888_0002)?;
+    let mut rx_bolt = VirtualReceiverFirmware::lightspeed_20b();
+    rx_bolt.attach_slot(0x01, profiles::g_pro_x_superlight());
+    let mut s_bolt = DeviceSession::new(
+        VirtualHidTransport::open(&bolt_iface, 0x01, rx_bolt).map_err(|e| e.to_string())?,
+    );
+    s_bolt.discover().map_err(|e| e.to_string())?;
+    let bolt_tx_before = s_bolt.transport().recorded_exchanges().len();
+    let bolt_write = s_bolt.set_polling_rate(PollingRate::Hz500);
+    ctx.check(
+        matches!(bolt_write, Err(DomainError::ReadOnlyMode { .. })),
+        "Bolt write must be blocked",
+    )?;
+    ctx.check(
+        s_bolt.transport().recorded_exchanges().len() == bolt_tx_before,
+        "Bolt write emitted raw TX frame",
+    )?;
+    ctx.check(
+        s_bolt.transport().responder().total_write_commands == 0,
+        "Bolt emitted write bytes",
+    )?;
+    ctx.check(
+        s_bolt.transport().responder().malformed_requests_rejected == 0,
+        "Bolt scenario sent malformed wire request",
+    )?;
+    ctx.count_frames(s_bolt.transport());
+
+    let all_profiles: Vec<(bool, fn() -> VirtualDeviceFirmware)> = vec![
+        (true, profiles::g_pro_x_superlight),
+        (true, profiles::g_pro_x_superlight_2),
+        (true, profiles::g502_hero_wired),
+        (true, profiles::g502_x_plus_host_mode),
+        (true, profiles::g305_lightspeed),
+        (true, profiles::g915_x_lightspeed_tkl),
+        (true, profiles::g515_lightspeed_tkl),
+        (true, profiles::g915_tkl),
+        (true, profiles::g_pro_x_wireless_headset),
+        (true, profiles::g733_headset),
+        (false, profiles::g_pro_x_2_centurion_headset),
+    ];
+    for (expect_discover_ok, build) in all_profiles {
+        let mut rx_ro = VirtualReceiverFirmware::lightspeed_20b();
+        rx_ro.attach_slot(0x01, build());
+        let mut s_ro = DeviceSession::new(
+            VirtualHidTransport::open(&iface, 0x01, rx_ro).map_err(|e| e.to_string())?,
+        );
+        let disc = s_ro.discover();
+        ctx.check(
+            disc.is_ok() == expect_discover_ok,
+            "unexpected discover() outcome during 11-profile RO probe",
+        )?;
+        if expect_discover_ok {
+            let _ = s_ro.identify_device();
+            let _ = s_ro.read_battery_with_source();
+            let _ = s_ro.read_dpi_capabilities();
+            let _ = s_ro.read_dpi();
+            let _ = s_ro.read_supported_polling_rates();
+            let _ = s_ro.read_polling_rate();
+            let _ = s_ro.read_onboard_description();
+            let _ = s_ro.get_onboard_mode();
+            let _ = s_ro.get_current_profile_sector();
+            let _ = s_ro.discover_lighting_zones();
+            let _ = s_ro.read_sidetone();
+        }
+        ctx.check(
+            s_ro.transport().responder().total_write_commands == 0,
+            "read-only probe emitted a write frame",
+        )?;
+        ctx.check(
+            s_ro.transport().responder().malformed_requests_rejected == 0,
+            "read-only probe sent malformed wire request",
+        )?;
+        ctx.count_frames(s_ro.transport());
+    }
+
+    Ok(
+        "Corrupt CRC, bootloader/0xDEAD IDs, Bolt 0xC548, and 11-profile RO probe emitted 0 writes"
+            .into(),
+    )
+}
