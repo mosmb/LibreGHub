@@ -34,7 +34,7 @@ LibreGHub ships in milestones. Features outside the V1 scope wait until the core
 
 | Scope | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| V1 | HID++ 2.0 protocol engine and mock transport | In repo | Core discovery, validation, and deterministic tests |
+| V1 | HID++ 2.0 protocol engine and mock transport | In repo | Verified codecs (`0x0003`, `0x0005`, `0x1000`/`0x1001`/`0x1004`/`0x1F20`, `0x2201`/`0x2202`, `0x8060`/`0x8061`, `0x8070`/`0x8071` dynamic effect discovery, `0x8100` CRC-16 sector backup & format allow-list, `0x1B04`, `0x8300`) and deduplicated Windows split-collection USB HID transport; hardware smoke test pending before `v0.1.0` |
 | V1 | DPI stages and polling rate up to 8 kHz | In repo | Hardware verification on Windows pending |
 | V1 | Onboard memory profiles | In repo | Automatic backup before every write |
 | V1 | Button remapping and macros | In repo | Stored locally or in supported onboard slots |

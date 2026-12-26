@@ -172,6 +172,14 @@ impl ControlPanelState {
             .find(|profile| profile.slot == self.active_slot)
     }
 
+    /// Returns the last committed snapshot of the active onboard profile slot, if loaded.
+    #[must_use]
+    pub fn committed_active_profile(&self) -> Option<&OnboardProfile> {
+        self.committed_slots
+            .iter()
+            .find(|profile| profile.slot == self.active_slot)
+    }
+
     /// Locks the panel into read-only safety mode and disables all mutations.
     pub fn set_read_only(&mut self, reason: impl Into<String>, theme: &DesignTheme) {
         let reason = reason.into();
