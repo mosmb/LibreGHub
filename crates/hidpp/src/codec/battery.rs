@@ -15,7 +15,7 @@ const BATTERY_VOLTAGE_CURVE_MV: [u16; 100] = [
     3819, 3815, 3811, 3808, 3804, 3800, 3797, 3793, 3790, 3787, 3784, 3781, 3778, 3775, 3772, 3770,
     3767, 3764, 3762, 3759, 3757, 3754, 3751, 3748, 3744, 3741, 3737, 3734, 3730, 3726, 3724, 3720,
     3717, 3714, 3710, 3706, 3702, 3697, 3693, 3688, 3683, 3677, 3671, 3666, 3662, 3658, 3654, 3646,
-    3633, 3612, 3579, 3500,
+    3633, 3612, 3579, 3537,
 ];
 
 /// Standard 100-entry headset discharge curve (mV) from Linux `hid-logitech-hidpp.c`
@@ -122,6 +122,7 @@ pub fn decode_voltage_1001(packet: &HidppPacket) -> Result<BatteryStatus, Domain
                 }
             }
             1 => ChargingState::Full,
+            2 => ChargingState::Discharging,
             _ => ChargingState::Error,
         }
     } else {

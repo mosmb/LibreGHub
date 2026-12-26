@@ -10,12 +10,12 @@ use crate::{HidppPacket, ReportId};
 
 /// Transport bitmask bit: Bluetooth Classic (`0x0001`).
 pub const TRANSPORT_BLUETOOTH: u16 = 0x0001;
-/// Transport bitmask bit: Logitech eQuad / LIGHTSPEED (`0x0002`).
-pub const TRANSPORT_EQUAD: u16 = 0x0002;
-/// Transport bitmask bit: direct wired USB (`0x0004`).
-pub const TRANSPORT_USB: u16 = 0x0004;
-/// Transport bitmask bit: Bluetooth Low Energy (`0x0008`).
-pub const TRANSPORT_BLE: u16 = 0x0008;
+/// Transport bitmask bit: Bluetooth Low Energy (`0x0002`).
+pub const TRANSPORT_BLE: u16 = 0x0002;
+/// Transport bitmask bit: Logitech eQuad / LIGHTSPEED (`0x0004`).
+pub const TRANSPORT_EQUAD: u16 = 0x0004;
+/// Transport bitmask bit: direct wired USB (`0x0008`).
+pub const TRANSPORT_USB: u16 = 0x0008;
 
 /// Non-PII hardware model identity returned by `DeviceFwVersion::getDeviceInfo` (`0x0003` fn `0`).
 #[derive(Debug, Clone, PartialEq, Eq)]

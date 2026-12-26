@@ -20,6 +20,9 @@ pub const EFFECT_ID_BREATHING: u16 = 0x000A;
 /// Logitech LED effect ID: ripple (`0x000B`).
 pub const EFFECT_ID_RIPPLE: u16 = 0x000B;
 
+const PERSIST_RAM_ONLY: u8 = 0x00;
+const TOI_GENERAL: u8 = 0x00;
+
 /// Discovered effect entry inside a lighting zone or cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LightingEffectInfo {
@@ -106,8 +109,6 @@ pub fn encode_effect_params(config: &LightingConfig) -> Result<[u8; 10], DomainE
 const fn scale_channel(channel: u8, brightness: u8) -> u8 {
     ((channel as u16 * brightness as u16 + 50) / 100) as u8
 }
-
-// --- 0x8070 (ColorLeds) ---
 
 /// Encodes `ColorLeds::getInfo` (`0x8070` fn `0`).
 pub fn encode_get_info_8070(
@@ -218,7 +219,7 @@ pub fn encode_set_zone_effect_8070(
     payload[0] = config.zone_id;
     payload[1] = discovered_effect_index;
     payload[2..12].copy_from_slice(&effect_params);
-    payload[12] = 0x00; // RAM (non-persistent live control)
+    payload[12] = PERSIST_RAM_ONLY;
     HidppPacket::new(
         ReportId::Long,
         device_index,
@@ -228,8 +229,6 @@ pub fn encode_set_zone_effect_8070(
         &payload,
     )
 }
-
-// --- 0x8071 (RgbEffects) ---
 
 /// Encodes `RgbEffects::getInfo` (`0x8071` fn `0`) general cluster count query.
 pub fn encode_get_cluster_count_8071(
@@ -242,7 +241,7 @@ pub fn encode_get_cluster_count_8071(
         feature_index,
         0x00,
         DEFAULT_SOFTWARE_ID,
-        &[0xFF, 0xFF, 0x00],
+        &[0xFF, 0xFF, TOI_GENERAL],
     )
 }
 
@@ -258,7 +257,7 @@ pub fn decode_cluster_count_8071(packet: &HidppPacket) -> Result<u8, DomainError
     Ok(p[2])
 }
 
-/// Encodes `RgbEffects::getInfo` (`0x8071` fn `0`) cluster effect count query.
+/// Encodes `RgbEffects::getInfo` (`0x8071` fn `0`) cluster descriptor query.
 pub fn encode_get_cluster_info_8071(
     device_index: u8,
     feature_index: u8,
@@ -270,20 +269,27 @@ pub fn encode_get_cluster_info_8071(
         feature_index,
         0x00,
         DEFAULT_SOFTWARE_ID,
-        &[cluster_id, 0xFF, 0x01],
+        &[cluster_id, 0xFF, TOI_GENERAL],
     )
 }
 
-/// Decodes `RgbEffects::getInfo` cluster response effect count (`p[3]`).
-pub fn decode_cluster_effect_count_8071(packet: &HidppPacket) -> Result<u8, DomainError> {
+/// Decodes `RgbEffects::getInfo` cluster response into `(location, effect_count)`.
+///
+/// Response layout: `[cluster_id, 0xFF, loc_hi, loc_lo, num_effects, persistency_caps]`.
+pub fn decode_cluster_info_8071(packet: &HidppPacket) -> Result<(u16, u8), DomainError> {
     packet.check_error()?;
     let p = packet.payload();
-    if p.len() < 4 {
+    if p.len() < 5 {
         return Err(DomainError::InvalidPacket(
             "short 0x8071 cluster info response".into(),
         ));
     }
-    Ok(p[3])
+    Ok((u16::from_be_bytes([p[2], p[3]]), p[4]))
+}
+
+/// Decodes `RgbEffects::getInfo` cluster response effect count (`p[4]`).
+pub fn decode_cluster_effect_count_8071(packet: &HidppPacket) -> Result<u8, DomainError> {
+    decode_cluster_info_8071(packet).map(|(_, count)| count)
 }
 
 /// Encodes `RgbEffects::getInfo` (`0x8071` fn `0`) cluster effect descriptor query.
@@ -299,7 +305,7 @@ pub fn encode_get_cluster_effect_info_8071(
         feature_index,
         0x00,
         DEFAULT_SOFTWARE_ID,
-        &[cluster_id, effect_index, 0x02],
+        &[cluster_id, effect_index, TOI_GENERAL],
     )
 }
 
@@ -315,7 +321,7 @@ pub fn decode_cluster_effect_id_8071(packet: &HidppPacket) -> Result<u16, Domain
     Ok(u16::from_be_bytes([p[2], p[3]]))
 }
 
-/// Encodes `RgbEffects::manageSwControl` (`0x8071` fn `5`, `[0x01, 0x03]`).
+/// Encodes `RgbEffects::manageSwControl` (`0x8071` fn `5`, `[0x01, 0x03, 0x05]`).
 pub fn encode_set_sw_control_8071(
     device_index: u8,
     feature_index: u8,
@@ -326,7 +332,7 @@ pub fn encode_set_sw_control_8071(
         feature_index,
         0x05,
         DEFAULT_SOFTWARE_ID,
-        &[0x01, 0x03],
+        &[0x01, 0x03, 0x05],
     )
 }
 
@@ -342,7 +348,7 @@ pub fn encode_set_cluster_effect_8071(
     payload[0] = config.zone_id;
     payload[1] = discovered_effect_index;
     payload[2..12].copy_from_slice(&effect_params);
-    payload[12] = 0x00; // RAM (non-persistent live control)
+    payload[12] = PERSIST_RAM_ONLY;
     HidppPacket::new(
         ReportId::Long,
         device_index,
