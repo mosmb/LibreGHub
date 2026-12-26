@@ -103,3 +103,43 @@ pub fn is_matching_response(request: &HidppPacket, candidate: &HidppPacket) -> b
         && candidate.function_id() == request.function_id()
         && candidate.software_id() == request.software_id()
 }
+
+/// Default retry backoff delays (in milliseconds) for transient busy or wake-up HID++ errors.
+pub const RETRY_BACKOFF_MS: [u64; 2] = [40, 80];
+
+/// Returns `true` for transient HID++ error frames that warrant a short retry:
+/// - HID++ 2.0 (`0xFF`) error `0x08` (`DEVICE_BUSY`)
+/// - HID++ 1.0 (`0x8F`) error `0x07` (`BUSY`) or `0x09` (`RESOURCE_ERROR`)
+#[must_use]
+pub fn is_retryable_hidpp_error(packet: &HidppPacket) -> bool {
+    let code = packet.payload().get(1).copied();
+    match packet.feature_index() {
+        HIDPP_ERROR_INDEX => code == Some(0x08),
+        HIDPP10_ERROR_INDEX => matches!(code, Some(0x07 | 0x09)),
+        _ => false,
+    }
+}
+
+/// Executes a HID++ exchange with up to `backoff_ms.len()` retries on transient error packets.
+///
+/// The attempt and sleep closures are injected so the retry state machine is deterministically
+/// testable without Windows handles or real timers.
+pub fn exchange_with_retries<F, S>(
+    backoff_ms: &[u64],
+    mut attempt: F,
+    mut sleep_ms: S,
+) -> Result<HidppPacket, DomainError>
+where
+    F: FnMut() -> Result<HidppPacket, DomainError>,
+    S: FnMut(u64),
+{
+    let mut response = attempt()?;
+    for &delay in backoff_ms {
+        if !is_retryable_hidpp_error(&response) {
+            return Ok(response);
+        }
+        sleep_ms(delay);
+        response = attempt()?;
+    }
+    Ok(response)
+}

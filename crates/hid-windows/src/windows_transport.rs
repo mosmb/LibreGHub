@@ -34,6 +34,8 @@ pub struct WindowsHidTransport {
     timeout_ms: u32,
     #[cfg(windows)]
     inner: win32_ffi::HidDeviceHandle,
+    #[cfg(windows)]
+    sibling_short: Option<(win32_ffi::HidDeviceHandle, HidReportCaps)>,
 }
 
 impl WindowsHidTransport {
@@ -71,12 +73,28 @@ impl WindowsHidTransport {
         #[cfg(windows)]
         {
             let inner = win32_ffi::HidDeviceHandle::open_overlapped(&collection.path)?;
+            let sibling_short = match (
+                collection.sibling_short_path.as_deref(),
+                collection.sibling_short_caps,
+            ) {
+                (Some(short_path), Some(short_caps))
+                    if collection_matches_hidpp(collection.usb_id, short_caps) =>
+                {
+                    // Best-effort secondary handle: keep operating with the primary 20B handle
+                    // if Windows denies or drops access to the sibling 7B Short collection.
+                    win32_ffi::HidDeviceHandle::open_overlapped_read_only(short_path)
+                        .ok()
+                        .map(|handle| (handle, short_caps))
+                }
+                _ => None,
+            };
             Ok(Self {
                 device_info,
                 device_index,
                 caps,
                 timeout_ms,
                 inner,
+                sibling_short,
             })
         }
         #[cfg(not(windows))]
@@ -122,6 +140,49 @@ impl WindowsHidTransport {
     pub const fn timeout_ms(&self) -> u32 {
         self.timeout_ms
     }
+
+    #[cfg(windows)]
+    fn exchange_once(&self, request: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        let padded =
+            frame_codec::encode_padded_output_report(request, self.caps.output_report_len)?;
+        self.inner.flush_queue();
+        if let Some((ref short_handle, _)) = self.sibling_short {
+            short_handle.flush_queue();
+        }
+        let deadline = Instant::now() + Duration::from_millis(u64::from(self.timeout_ms));
+        self.inner.write_overlapped(&padded, self.timeout_ms)?;
+
+        let (secondary_handle, secondary_len) = match &self.sibling_short {
+            Some((handle, short_caps)) => (Some(handle), short_caps.input_report_len),
+            None => (None, 0),
+        };
+
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(DomainError::Transport(
+                    "timed out waiting for matching HID++ response".into(),
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let remaining_ms = remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32;
+            let (raw, expected_len) = match win32_ffi::read_either_overlapped(
+                &self.inner,
+                self.caps.input_report_len,
+                secondary_handle,
+                secondary_len,
+                remaining_ms,
+            )? {
+                win32_ffi::EitherRead::Primary(bytes) => (bytes, self.caps.input_report_len),
+                win32_ffi::EitherRead::Secondary(bytes) => (bytes, secondary_len),
+            };
+            if let Ok(candidate) = frame_codec::decode_input_report(&raw, expected_len) {
+                if frame_codec::is_matching_response(request, &candidate) {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
 }
 
 impl HidTransport for WindowsHidTransport {
@@ -136,31 +197,11 @@ impl HidTransport for WindowsHidTransport {
     fn exchange(&mut self, request: &HidppPacket) -> Result<HidppPacket, DomainError> {
         #[cfg(windows)]
         {
-            let padded =
-                frame_codec::encode_padded_output_report(request, self.caps.output_report_len)?;
-            let deadline = Instant::now() + Duration::from_millis(u64::from(self.timeout_ms));
-            self.inner.write_overlapped(&padded, self.timeout_ms)?;
-
-            loop {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(DomainError::Transport(
-                        "timed out waiting for matching HID++ response".into(),
-                    ));
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                let remaining_ms = remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32;
-                let raw = self
-                    .inner
-                    .read_overlapped(self.caps.input_report_len, remaining_ms)?;
-                if let Ok(candidate) =
-                    frame_codec::decode_input_report(&raw, self.caps.input_report_len)
-                {
-                    if frame_codec::is_matching_response(request, &candidate) {
-                        return Ok(candidate);
-                    }
-                }
-            }
+            frame_codec::exchange_with_retries(
+                &frame_codec::RETRY_BACKOFF_MS,
+                || self.exchange_once(request),
+                |delay_ms| std::thread::sleep(Duration::from_millis(delay_ms)),
+            )
         }
         #[cfg(not(windows))]
         {
