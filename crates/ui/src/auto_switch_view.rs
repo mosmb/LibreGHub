@@ -69,7 +69,7 @@ impl AutoSwitchViewState {
         let (status_label, status_color) = if !config.enabled {
             ("Auto-switch paused".to_string(), theme.colors.text_tertiary)
         } else if let Some(rule) = active_rule {
-            let label = if rule.display_name.is_empty() {
+            let label = if rule.display_name.trim().is_empty() {
                 rule.process_name.as_str()
             } else {
                 rule.display_name.as_str()
@@ -85,7 +85,8 @@ impl AutoSwitchViewState {
             .rules
             .iter()
             .map(|rule| {
-                let is_active = resolved_active_id.as_deref() == Some(rule.id.as_str());
+                let is_active =
+                    rule.enabled && resolved_active_id.as_deref() == Some(rule.id.as_str());
                 let badge_color = if is_active {
                     theme.colors.success
                 } else if config.enabled && rule.enabled {
@@ -122,7 +123,7 @@ impl AutoSwitchViewState {
 fn format_rule_summary(rule: &AppProfileRule) -> String {
     let mut parts = Vec::with_capacity(4);
     if let Some(slot) = rule.target_slot {
-        parts.push(format!("Slot {}", slot + 1));
+        parts.push(format!("Slot {}", u16::from(slot) + 1));
     }
     if let Some(dpi) = rule.target_dpi {
         if dpi.x == dpi.y {

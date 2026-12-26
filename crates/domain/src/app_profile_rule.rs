@@ -71,6 +71,12 @@ impl AppProfileRule {
             )));
         }
 
+        if self.display_name.chars().any(char::is_control) {
+            return Err(DomainError::Validation(
+                "display_name cannot contain control characters".into(),
+            ));
+        }
+
         validate_device_id(&self.device_id)?;
 
         if let Some(slot) = self.target_slot {
@@ -104,38 +110,38 @@ impl AppProfileRule {
     }
 }
 
-/// Extracts and lowercases an ASCII executable basename, rejecting unsafe inputs.
+/// Extracts and lowercases an executable basename, rejecting unsafe inputs.
 pub fn normalize_process_name(raw: &str) -> Result<String, DomainError> {
+    if raw.chars().any(char::is_control) {
+        return Err(DomainError::Validation(
+            "process name cannot contain control characters".into(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(DomainError::Validation(
             "process name cannot be empty".into(),
         ));
     }
-    if trimmed.chars().any(char::is_control) {
+    if trimmed.split(['\\', '/']).any(|seg| seg == "..") {
         return Err(DomainError::Validation(
-            "process name cannot contain control characters".into(),
-        ));
-    }
-    if trimmed.contains("..") {
-        return Err(DomainError::Validation(
-            "process name cannot contain '..'".into(),
+            "process name cannot contain '..' path segments".into(),
         ));
     }
 
-    let basename = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
-    if basename.is_empty() || basename == "." {
+    let basename = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+    if basename.is_empty() || basename == "." || basename == ".." {
         return Err(DomainError::Validation(
             "process name basename cannot be empty".into(),
         ));
     }
-    if basename.contains(['\\', '/']) {
+    if basename.contains(':') {
         return Err(DomainError::Validation(
-            "process name basename cannot contain path separators".into(),
+            "process name basename cannot contain ':'".into(),
         ));
     }
 
-    let normalized = basename.to_ascii_lowercase();
+    let normalized = basename.to_lowercase();
     if normalized.len() > AppProfileRule::MAX_PROCESS_NAME_LEN {
         return Err(DomainError::Validation(format!(
             "process name exceeds maximum length of {} bytes",
@@ -148,6 +154,7 @@ pub fn normalize_process_name(raw: &str) -> Result<String, DomainError> {
 
 fn validate_rule_id(id: &str) -> Result<(), DomainError> {
     let valid = !id.is_empty()
+        && id != "."
         && !id.contains("..")
         && id
             .bytes()

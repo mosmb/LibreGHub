@@ -1176,7 +1176,7 @@ fn auto_switch_view_state_formats_status_colors_and_rule_summaries() {
         AppProfileRule::new(
             "aim-rule",
             "aimlab.exe",
-            "",
+            "   ",
             "*",
             None,
             Some(DpiStage::new(1, 1600, 1200).unwrap()),
@@ -1190,6 +1190,48 @@ fn auto_switch_view_state_formats_status_colors_and_rule_summaries() {
                     80,
                 )
                 .unwrap(),
+            ),
+            true,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    cfg.upsert_rule(
+        AppProfileRule::new(
+            "breathing-rule",
+            "blender.exe",
+            "Blender",
+            "g915-x-lightspeed-tkl",
+            None,
+            None,
+            None,
+            Some(
+                LightingConfig::new(
+                    1,
+                    LightingEffect::Breathing {
+                        color: RgbColor::new(52, 211, 153),
+                        period_ms: 2000,
+                    },
+                    65,
+                )
+                .unwrap(),
+            ),
+            true,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    cfg.upsert_rule(
+        AppProfileRule::new(
+            "cycle-rule",
+            "obs64.exe",
+            "OBS Studio",
+            "g915-x-lightspeed-tkl",
+            None,
+            None,
+            None,
+            Some(
+                LightingConfig::new(0, LightingEffect::ColorCycle { period_ms: 4000 }, 50).unwrap(),
             ),
             true,
         )
@@ -1221,16 +1263,18 @@ fn auto_switch_view_state_formats_status_colors_and_rule_summaries() {
     assert_eq!(active.active_rule_id.as_deref(), Some("cs2-rule"));
     assert_eq!(active.status_label, "Active: Counter-Strike 2");
     assert_eq!(active.status_color, theme.colors.success);
-    assert_eq!(active.rules.len(), 3);
+    assert_eq!(active.rules.len(), 5);
     assert_eq!(active.rules[0].summary_label, "Slot 2 · 800 DPI · 2000 Hz");
     assert!(active.rules[0].is_active);
     assert_eq!(active.rules[0].badge_color, theme.colors.success);
     assert_eq!(active.rules[1].summary_label, "1600×1200 DPI · RGB #38BDF8");
     assert!(!active.rules[1].is_active);
     assert_eq!(active.rules[1].badge_color, theme.colors.accent);
-    assert_eq!(active.rules[2].summary_label, "RGB Off");
-    assert!(!active.rules[2].is_active);
-    assert_eq!(active.rules[2].badge_color, theme.colors.text_tertiary);
+    assert_eq!(active.rules[2].summary_label, "RGB Breathing #34D399");
+    assert_eq!(active.rules[3].summary_label, "RGB Cycle");
+    assert_eq!(active.rules[4].summary_label, "RGB Off");
+    assert!(!active.rules[4].is_active);
+    assert_eq!(active.rules[4].badge_color, theme.colors.text_tertiary);
 
     let fallback_active =
         AutoSwitchViewState::from_config(&cfg, Some("aimlab.exe"), Some("aim-rule"), false, &theme);
@@ -1242,6 +1286,17 @@ fn auto_switch_view_state_formats_status_colors_and_rule_summaries() {
     assert_eq!(watching.active_rule_id, None);
     assert_eq!(watching.status_label, "Watching foreground app");
     assert_eq!(watching.status_color, theme.colors.accent);
+
+    let unknown_active = AutoSwitchViewState::from_config(
+        &cfg,
+        Some("unknown.exe"),
+        Some("missing-rule"),
+        false,
+        &theme,
+    );
+    assert_eq!(unknown_active.active_rule_id, None);
+    assert_eq!(unknown_active.status_label, "Watching foreground app");
+    assert_eq!(unknown_active.status_color, theme.colors.accent);
 
     let disabled_active = AutoSwitchViewState::from_config(
         &cfg,

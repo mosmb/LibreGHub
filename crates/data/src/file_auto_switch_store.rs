@@ -41,9 +41,7 @@ impl AutoSwitchStore for FileAutoSwitchStore {
     }
 
     fn save_config(&mut self, config: &AutoSwitchConfig) -> Result<(), DomainError> {
-        for rule in &config.rules {
-            rule.validate()?;
-        }
+        config.validate()?;
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|err| {
