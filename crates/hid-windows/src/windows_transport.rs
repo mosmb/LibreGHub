@@ -20,7 +20,8 @@ use crate::frame_codec;
 use crate::win32_ffi;
 
 use crate::collection_filter::{
-    classify_usb_device, collection_matches_hidpp, HidCollectionInfo, HidReportCaps,
+    classify_usb_device, collection_matches_hidpp, is_shared_receiver_usb_id, HidCollectionInfo,
+    HidReportCaps,
 };
 
 /// Default per-exchange overlapped I/O timeout in milliseconds.
@@ -67,7 +68,10 @@ impl WindowsHidTransport {
                 "refusing to open non-HID++ or non-Logitech collection".into(),
             ));
         }
-        let device_info = classify_usb_device(collection.usb_id);
+        let mut device_info = classify_usb_device(collection.usb_id);
+        if is_shared_receiver_usb_id(collection.usb_id) {
+            device_info.id = format!("{}-slot-{device_index:02x}", device_info.id);
+        }
         let caps = collection.caps;
 
         #[cfg(windows)]
@@ -117,7 +121,7 @@ impl WindowsHidTransport {
             let found = device_probe::probe_responsive_indices(&candidates, |dev_idx| {
                 transport.device_index = dev_idx;
                 let req = root::encode_ping(dev_idx, ping_token)?;
-                let resp = transport.exchange(&req)?;
+                let resp = transport.exchange_for_probe(&req)?;
                 root::decode_ping(&resp, ping_token)
             });
             Ok(found)
@@ -142,12 +146,26 @@ impl WindowsHidTransport {
     }
 
     #[cfg(windows)]
+    fn exchange_for_probe(&self, request: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        frame_codec::exchange_with_retry_policy(
+            &frame_codec::RETRY_BACKOFF_MS,
+            || self.exchange_once(request),
+            frame_codec::is_busy_hidpp_error,
+            |delay_ms| std::thread::sleep(Duration::from_millis(delay_ms)),
+        )
+    }
+
+    #[cfg(windows)]
     fn exchange_once(&self, request: &HidppPacket) -> Result<HidppPacket, DomainError> {
         let padded =
             frame_codec::encode_padded_output_report(request, self.caps.output_report_len)?;
-        self.inner.flush_queue();
-        if let Some((ref short_handle, _)) = self.sibling_short {
-            short_handle.flush_queue();
+        self.inner
+            .drain_pending_input_reports(self.caps.input_report_len, win32_ffi::MAX_DRAIN_REPORTS);
+        if let Some((ref short_handle, short_caps)) = self.sibling_short {
+            short_handle.drain_pending_input_reports(
+                short_caps.input_report_len,
+                win32_ffi::MAX_DRAIN_REPORTS,
+            );
         }
         let deadline = Instant::now() + Duration::from_millis(u64::from(self.timeout_ms));
         self.inner.write_overlapped(&padded, self.timeout_ms)?;
@@ -166,19 +184,22 @@ impl WindowsHidTransport {
             }
             let remaining = deadline.saturating_duration_since(now);
             let remaining_ms = remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32;
-            let (raw, expected_len) = match win32_ffi::read_either_overlapped(
+            let frames = win32_ffi::read_either_overlapped(
                 &self.inner,
                 self.caps.input_report_len,
                 secondary_handle,
                 secondary_len,
                 remaining_ms,
-            )? {
-                win32_ffi::EitherRead::Primary(bytes) => (bytes, self.caps.input_report_len),
-                win32_ffi::EitherRead::Secondary(bytes) => (bytes, secondary_len),
-            };
-            if let Ok(candidate) = frame_codec::decode_input_report(&raw, expected_len) {
-                if frame_codec::is_matching_response(request, &candidate) {
-                    return Ok(candidate);
+            )?;
+            for (source, raw) in frames {
+                let expected_len = match source {
+                    win32_ffi::ReadSource::Primary => self.caps.input_report_len,
+                    win32_ffi::ReadSource::Secondary => secondary_len,
+                };
+                if let Ok(candidate) = frame_codec::decode_input_report(&raw, expected_len) {
+                    if frame_codec::is_matching_response(request, &candidate) {
+                        return Ok(candidate);
+                    }
                 }
             }
         }

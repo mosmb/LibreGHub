@@ -107,7 +107,6 @@ extern "system" {
     ) -> Boolean;
     fn HidD_FreePreparsedData(preparsed_data: *mut c_void) -> Boolean;
     fn HidD_SetNumInputBuffers(hid_device_object: Handle, number_buffers: u32) -> Boolean;
-    fn HidD_FlushQueue(hid_device_object: Handle) -> Boolean;
     fn HidP_GetCaps(preparsed_data: *mut c_void, capabilities: *mut HidpCaps) -> NtStatus;
 }
 
@@ -270,6 +269,9 @@ impl Drop for OwnedPreparsedData {
     }
 }
 
+/// Maximum stale queued input reports drained before sending a new request.
+pub(crate) const MAX_DRAIN_REPORTS: usize = 32;
+
 /// RAII guard that cancels and synchronously drains an active overlapped read on drop.
 struct PendingReadGuard {
     handle: Handle,
@@ -277,26 +279,42 @@ struct PendingReadGuard {
     active: bool,
 }
 
-impl Drop for PendingReadGuard {
-    fn drop(&mut self) {
-        if self.active {
-            // SAFETY: Callers declare `PendingReadGuard` after the `Overlapped` struct and its
-            // I/O buffer, so both remain valid until `CancelIoEx` + blocking `GetOverlappedResult`
-            // finish draining the kernel request.
-            unsafe {
-                let _ = CancelIoEx(self.handle, self.overlapped_ptr);
-                let mut drained: u32 = 0;
-                let _ = GetOverlappedResult(self.handle, self.overlapped_ptr, &mut drained, 1);
-            }
-            self.active = false;
+impl PendingReadGuard {
+    /// Cancels and synchronously drains an active overlapped read, returning the byte count if a
+    /// report completed before cancellation took effect.
+    fn cancel_and_drain(&mut self) -> Option<usize> {
+        if !self.active {
+            return None;
+        }
+        // SAFETY: Callers declare `PendingReadGuard` after the `Overlapped` struct and its
+        // I/O buffer, so both remain valid until `CancelIoEx` + blocking `GetOverlappedResult`
+        // finish draining the kernel request.
+        let (ok, drained) = unsafe {
+            let _ = CancelIoEx(self.handle, self.overlapped_ptr);
+            let mut transferred: u32 = 0;
+            let res = GetOverlappedResult(self.handle, self.overlapped_ptr, &mut transferred, 1);
+            (res, transferred)
+        };
+        self.active = false;
+        if ok != 0 && drained > 0 {
+            Some(drained as usize)
+        } else {
+            None
         }
     }
 }
 
-/// Which handle completed first during [`read_either_overlapped`].
-pub(crate) enum EitherRead {
-    Primary(Vec<u8>),
-    Secondary(Vec<u8>),
+impl Drop for PendingReadGuard {
+    fn drop(&mut self) {
+        let _ = self.cancel_and_drain();
+    }
+}
+
+/// Identifies which handle produced a report returned by [`read_either_overlapped`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadSource {
+    Primary,
+    Secondary,
 }
 
 /// Open Win32 HID device handle configured for overlapped I/O.
@@ -336,7 +354,8 @@ impl HidDeviceHandle {
             DomainError::Transport(format_win32_error("CreateFileW", err))
         })?;
         // SAFETY: `handle` is an exclusively owned valid HID device handle.
-        // Expand the kernel ring buffer best-effort so rapid notifications never drop replies.
+        // Called immediately after open as a best-effort ring buffer expansion; driver refusal
+        // is ignored so devices with fixed queue depths still open normally.
         unsafe {
             if HidD_SetNumInputBuffers(handle.raw(), 256) == 0 {
                 let _ = HidD_SetNumInputBuffers(handle.raw(), 64);
@@ -345,11 +364,14 @@ impl HidDeviceHandle {
         Ok(Self { handle })
     }
 
-    /// Discards stale unread input reports waiting in the Windows HID kernel ring buffer.
-    pub(crate) fn flush_queue(&self) {
-        // SAFETY: `self.handle` is a valid open Win32 HID device handle.
-        unsafe {
-            let _ = HidD_FlushQueue(self.handle.raw());
+    /// Discards up to `max_reports` stale queued input reports using 0 ms overlapped reads,
+    /// avoiding undocumented synchronous `HidD_FlushQueue` ioctls on overlapped handles.
+    pub(crate) fn drain_pending_input_reports(&self, expected_len: usize, max_reports: usize) {
+        for _ in 0..max_reports {
+            match self.read_overlapped(expected_len, 0) {
+                Ok(bytes) if !bytes.is_empty() => continue,
+                Ok(_) | Err(_) => break,
+            }
         }
     }
 
@@ -472,8 +494,14 @@ impl HidDeviceHandle {
         // SAFETY: `event` is a valid manual-reset event handle owned by caller.
         let wait_rc = unsafe { WaitForSingleObject(event.raw(), timeout_ms) };
         if wait_rc == WAIT_OBJECT_0 {
-            return self.get_overlapped_transferred(overlapped_ptr, 0, op_name);
+            return self.get_overlapped_transferred(overlapped_ptr, 1, op_name);
         }
+        let wait_err = if wait_rc == WAIT_FAILED {
+            // SAFETY: Captured immediately after `WaitForSingleObject` failure before draining.
+            Some(unsafe { GetLastError() })
+        } else {
+            None
+        };
 
         // SAFETY: Must cancel and drain pending I/O before `overlapped` and caller buffer drop.
         unsafe {
@@ -482,7 +510,12 @@ impl HidDeviceHandle {
             let _ = GetOverlappedResult(self.handle.raw(), overlapped_ptr, &mut drained, 1);
         }
 
-        if wait_rc == WAIT_TIMEOUT {
+        if let Some(err) = wait_err {
+            Err(DomainError::Transport(format_win32_error(
+                &format!("{op_name} WaitForSingleObject"),
+                err,
+            )))
+        } else if wait_rc == WAIT_TIMEOUT {
             Err(DomainError::Transport(format!(
                 "{op_name} timed out after {timeout_ms} ms"
             )))
@@ -495,7 +528,8 @@ impl HidDeviceHandle {
 }
 
 /// Reads concurrently from `primary` and an optional `secondary` sibling Short collection handle,
-/// returning whichever report arrives first.
+/// returning every report that completed (1 or 2 frames) so neither handle drops a reply when both
+/// receive data around the same instant.
 ///
 /// Both overlapped operations are guaranteed to be canceled and synchronously drained via
 /// [`PendingReadGuard`] before any stack `Overlapped` struct or heap buffer is dropped.
@@ -505,11 +539,11 @@ pub(crate) fn read_either_overlapped(
     secondary_opt: Option<&HidDeviceHandle>,
     secondary_len: usize,
     timeout_ms: u32,
-) -> Result<EitherRead, DomainError> {
+) -> Result<Vec<(ReadSource, Vec<u8>)>, DomainError> {
     let Some(secondary) = secondary_opt else {
         return primary
             .read_overlapped(primary_len, timeout_ms)
-            .map(EitherRead::Primary);
+            .map(|bytes| vec![(ReadSource::Primary, bytes)]);
     };
 
     let primary_u32 = u32::try_from(primary_len)
@@ -563,7 +597,7 @@ pub(crate) fn read_either_overlapped(
     if ok_primary != 0 {
         let final_len = primary.get_overlapped_transferred(ov_primary_ptr, 1, "ReadFile")?;
         buf_primary.truncate(final_len as usize);
-        return Ok(EitherRead::Primary(buf_primary));
+        return Ok(vec![(ReadSource::Primary, buf_primary)]);
     }
     // SAFETY: Called immediately after `ReadFile` returned 0 on this thread.
     let err_primary = unsafe { GetLastError() };
@@ -589,7 +623,12 @@ pub(crate) fn read_either_overlapped(
     let wait_on_secondary = if ok_secondary != 0 {
         let final_len = secondary.get_overlapped_transferred(ov_secondary_ptr, 1, "ReadFile")?;
         buf_secondary.truncate(final_len as usize);
-        return Ok(EitherRead::Secondary(buf_secondary));
+        let mut frames = vec![(ReadSource::Secondary, buf_secondary)];
+        if let Some(p_len) = guard_primary.cancel_and_drain() {
+            buf_primary.truncate(p_len);
+            frames.push((ReadSource::Primary, buf_primary));
+        }
+        return Ok(frames);
     } else {
         // SAFETY: Called immediately after `ReadFile` returned 0 on this thread.
         let err_secondary = unsafe { GetLastError() };
@@ -613,12 +652,25 @@ pub(crate) fn read_either_overlapped(
         // SAFETY: `ev_primary` is valid and owned by this frame.
         let wait_rc = unsafe { WaitForSingleObject(ev_primary.raw(), timeout_ms) };
         if wait_rc == WAIT_OBJECT_0 {
+            let res = primary.get_overlapped_transferred(ov_primary_ptr, 1, "ReadFile");
             guard_primary.active = false;
-            let final_len = primary.get_overlapped_transferred(ov_primary_ptr, 0, "ReadFile")?;
+            let final_len = res?;
             buf_primary.truncate(final_len as usize);
-            return Ok(EitherRead::Primary(buf_primary));
+            return Ok(vec![(ReadSource::Primary, buf_primary)]);
         }
-        return Err(if wait_rc == WAIT_TIMEOUT {
+        let wait_err = if wait_rc == WAIT_FAILED {
+            // SAFETY: Captured immediately after `WaitForSingleObject` failure before draining.
+            Some(unsafe { GetLastError() })
+        } else {
+            None
+        };
+        if let Some(p_len) = guard_primary.cancel_and_drain() {
+            buf_primary.truncate(p_len);
+            return Ok(vec![(ReadSource::Primary, buf_primary)]);
+        }
+        return Err(if let Some(err) = wait_err {
+            DomainError::Transport(format_win32_error("ReadFile WaitForSingleObject", err))
+        } else if wait_rc == WAIT_TIMEOUT {
             DomainError::Transport(format!("ReadFile timed out after {timeout_ms} ms"))
         } else {
             DomainError::Transport(format!("ReadFile WaitForSingleObject returned {wait_rc}"))
@@ -630,21 +682,47 @@ pub(crate) fn read_either_overlapped(
     let wait_rc = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
     match wait_rc {
         WAIT_OBJECT_0 => {
+            let res = primary.get_overlapped_transferred(ov_primary_ptr, 1, "ReadFile");
             guard_primary.active = false;
-            let final_len = primary.get_overlapped_transferred(ov_primary_ptr, 0, "ReadFile")?;
+            let final_len = res?;
             buf_primary.truncate(final_len as usize);
-            Ok(EitherRead::Primary(buf_primary))
+            let mut frames = vec![(ReadSource::Primary, buf_primary)];
+            if let Some(s_len) = guard_secondary.cancel_and_drain() {
+                buf_secondary.truncate(s_len);
+                frames.push((ReadSource::Secondary, buf_secondary));
+            }
+            Ok(frames)
         }
         WAIT_OBJECT_1 => {
+            let res = secondary.get_overlapped_transferred(ov_secondary_ptr, 1, "ReadFile");
             guard_secondary.active = false;
-            let final_len =
-                secondary.get_overlapped_transferred(ov_secondary_ptr, 0, "ReadFile")?;
+            let final_len = res?;
             buf_secondary.truncate(final_len as usize);
-            Ok(EitherRead::Secondary(buf_secondary))
+            let mut frames = vec![(ReadSource::Secondary, buf_secondary)];
+            if let Some(p_len) = guard_primary.cancel_and_drain() {
+                buf_primary.truncate(p_len);
+                frames.push((ReadSource::Primary, buf_primary));
+            }
+            Ok(frames)
         }
-        WAIT_TIMEOUT => Err(DomainError::Transport(format!(
-            "ReadFile timed out after {timeout_ms} ms"
-        ))),
+        WAIT_TIMEOUT => {
+            let mut frames = Vec::new();
+            if let Some(p_len) = guard_primary.cancel_and_drain() {
+                buf_primary.truncate(p_len);
+                frames.push((ReadSource::Primary, buf_primary));
+            }
+            if let Some(s_len) = guard_secondary.cancel_and_drain() {
+                buf_secondary.truncate(s_len);
+                frames.push((ReadSource::Secondary, buf_secondary));
+            }
+            if !frames.is_empty() {
+                Ok(frames)
+            } else {
+                Err(DomainError::Transport(format!(
+                    "ReadFile timed out after {timeout_ms} ms"
+                )))
+            }
+        }
         WAIT_FAILED => {
             // SAFETY: Captured immediately after `WaitForMultipleObjects` failure before guards drop.
             let err = unsafe { GetLastError() };
