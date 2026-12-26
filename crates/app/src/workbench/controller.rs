@@ -218,7 +218,7 @@ pub struct ManagedDevice {
 struct AutoSwitchBaseline {
     device_id: String,
     slot: Option<u8>,
-    dpi: Option<DpiStage>,
+    dpi: Option<DpiConfig>,
     polling_rate: Option<PollingRate>,
     lighting: Vec<LightingConfig>,
 }
@@ -267,7 +267,9 @@ pub struct WorkbenchController {
     pub start_with_windows: bool,
     /// Auto-switch configuration persistence store.
     auto_switch_store: Box<dyn AutoSwitchStore>,
-    /// Pre-switch hardware state captured once before the first auto-switch match.
+    /// Full set of currently applied auto-switch rules for exact dedup.
+    active_matched_rules: Vec<AppProfileRule>,
+    /// Pre-switch hardware state captured lazily per targeted device.
     pre_switch_baselines: Vec<AutoSwitchBaseline>,
     /// Backup storage enforcing pre-write snapshots.
     backup_store: Box<dyn OnboardBackupStore>,
@@ -304,6 +306,7 @@ impl WorkbenchController {
             active_auto_rule_id: None,
             start_with_windows: false,
             auto_switch_store: Box::new(auto_switch_store),
+            active_matched_rules: Vec::new(),
             pre_switch_baselines: Vec::new(),
             backup_store: Box::new(InMemoryBackupStore::new()),
             main_hits: Vec::new(),
@@ -346,6 +349,7 @@ impl WorkbenchController {
             active_auto_rule_id: None,
             start_with_windows: query_start_with_windows(),
             auto_switch_store: Box::new(auto_switch_store),
+            active_matched_rules: Vec::new(),
             pre_switch_baselines: Vec::new(),
             backup_store: Box::new(FileBackupStore::new(backup_dir)),
             main_hits: Vec::new(),
@@ -556,9 +560,13 @@ impl WorkbenchController {
         self.auto_switch_config.enabled = enabled;
         self.persist_auto_switch_config();
         if !enabled {
-            if self.active_auto_rule_id.take().is_some() {
+            let had_active = self.active_auto_rule_id.take().is_some()
+                || !self.active_matched_rules.is_empty()
+                || !self.pre_switch_baselines.is_empty();
+            self.active_matched_rules.clear();
+            if had_active {
                 if self.auto_switch_config.restore_default_on_exit {
-                    self.restore_baselines();
+                    self.restore_all_baselines();
                 } else {
                     self.pre_switch_baselines.clear();
                 }
@@ -570,12 +578,8 @@ impl WorkbenchController {
 
     /// Validates, inserts or updates an auto-switch rule, persists it, and re-evaluates.
     pub fn upsert_auto_switch_rule(&mut self, rule: AppProfileRule) -> Result<(), DomainError> {
-        let rule_id = rule.id.clone();
         self.auto_switch_config.upsert_rule(rule)?;
         self.persist_auto_switch_config();
-        if self.active_auto_rule_id.as_deref() == Some(rule_id.as_str()) {
-            self.active_auto_rule_id = None;
-        }
         let _ = self.evaluate_auto_switch();
         Ok(())
     }
@@ -586,9 +590,6 @@ impl WorkbenchController {
             return false;
         }
         self.persist_auto_switch_config();
-        if self.active_auto_rule_id.as_deref() == Some(id) {
-            self.active_auto_rule_id = None;
-        }
         let _ = self.evaluate_auto_switch();
         true
     }
@@ -599,9 +600,6 @@ impl WorkbenchController {
             return false;
         }
         self.persist_auto_switch_config();
-        if self.active_auto_rule_id.as_deref() == Some(id) {
-            self.active_auto_rule_id = None;
-        }
         let _ = self.evaluate_auto_switch();
         true
     }
@@ -668,13 +666,43 @@ impl WorkbenchController {
             .unwrap_or_default();
 
         if !matched.is_empty() {
-            let first_id = matched[0].id.clone();
-            if self.active_auto_rule_id.as_deref() == Some(first_id.as_str()) {
+            if self.active_matched_rules == matched {
                 return false;
             }
-            if self.active_auto_rule_id.is_none() && self.pre_switch_baselines.is_empty() {
-                self.capture_baselines();
+            let targeted_ids: Vec<String> = self
+                .devices
+                .iter()
+                .filter(|dev| {
+                    !dev.panel.is_read_only
+                        && !dev.summary.is_read_only
+                        && matched
+                            .iter()
+                            .any(|rule| rule.device_id == "*" || rule.device_id == dev.summary.id)
+                })
+                .map(|dev| dev.summary.id.clone())
+                .collect();
+
+            if !self.pre_switch_baselines.is_empty() {
+                let theme = self.theme;
+                if self.auto_switch_config.restore_default_on_exit {
+                    for baseline in &self.pre_switch_baselines {
+                        if let Some(dev) = self
+                            .devices
+                            .iter_mut()
+                            .find(|d| d.summary.id == baseline.device_id)
+                        {
+                            if !dev.panel.is_read_only && !dev.summary.is_read_only {
+                                restore_device_baseline(dev, baseline, &theme);
+                            }
+                        }
+                    }
+                }
+                self.pre_switch_baselines
+                    .retain(|baseline| targeted_ids.contains(&baseline.device_id));
             }
+
+            self.capture_missing_baselines(&targeted_ids);
+
             let theme = self.theme;
             for rule in &matched {
                 for dev in &mut self.devices {
@@ -687,13 +715,18 @@ impl WorkbenchController {
                     apply_rule_to_device(dev, rule, &theme);
                 }
             }
-            self.active_auto_rule_id = Some(first_id);
+            self.active_auto_rule_id = matched.first().map(|rule| rule.id.clone());
+            self.active_matched_rules = matched;
             return true;
         }
 
-        if self.active_auto_rule_id.take().is_some() || !self.pre_switch_baselines.is_empty() {
+        let had_active = self.active_auto_rule_id.take().is_some()
+            || !self.active_matched_rules.is_empty()
+            || !self.pre_switch_baselines.is_empty();
+        self.active_matched_rules.clear();
+        if had_active {
             if self.auto_switch_config.restore_default_on_exit {
-                self.restore_baselines();
+                self.restore_all_baselines();
             } else {
                 self.pre_switch_baselines.clear();
             }
@@ -718,22 +751,32 @@ impl WorkbenchController {
         }
     }
 
-    fn capture_baselines(&mut self) {
-        self.pre_switch_baselines = self
-            .devices
-            .iter()
-            .filter(|dev| !dev.panel.is_read_only && !dev.summary.is_read_only)
-            .map(|dev| AutoSwitchBaseline {
+    fn capture_missing_baselines(&mut self, targeted_ids: &[String]) {
+        for dev in &self.devices {
+            if !targeted_ids.iter().any(|id| id == &dev.summary.id) {
+                continue;
+            }
+            if dev.panel.is_read_only || dev.summary.is_read_only {
+                continue;
+            }
+            if self
+                .pre_switch_baselines
+                .iter()
+                .any(|b| b.device_id == dev.summary.id)
+            {
+                continue;
+            }
+            self.pre_switch_baselines.push(AutoSwitchBaseline {
                 device_id: dev.summary.id.clone(),
                 slot: Some(dev.panel.active_slot),
-                dpi: dev.panel.dpi.as_ref().and_then(DpiConfig::current),
+                dpi: dev.panel.dpi.clone(),
                 polling_rate: dev.panel.polling_rate,
                 lighting: dev.panel.lighting.clone(),
-            })
-            .collect();
+            });
+        }
     }
 
-    fn restore_baselines(&mut self) {
+    fn restore_all_baselines(&mut self) {
         let baselines = std::mem::take(&mut self.pre_switch_baselines);
         let theme = self.theme;
         for baseline in baselines {
@@ -1706,8 +1749,13 @@ impl ShellCallbacks for WorkbenchController {
                             self.selected_device_id = Some(prev_id);
                         }
                     }
+                    self.pre_switch_baselines.retain(|baseline| {
+                        self.devices
+                            .iter()
+                            .any(|d| d.summary.id == baseline.device_id)
+                    });
+                    self.active_matched_rules.clear();
                     self.active_auto_rule_id = None;
-                    self.pre_switch_baselines.clear();
                     let _ = self.evaluate_auto_switch();
                 }
                 ShellAction::Redraw
@@ -1747,7 +1795,7 @@ impl ShellCallbacks for WorkbenchController {
         let accent_token = if is_charging {
             self.theme.colors.accent
         } else if let Some(pct) = battery_percent {
-            if pct < 15 {
+            if pct <= 15 {
                 self.theme.colors.danger
             } else if pct <= 30 {
                 self.theme.colors.warning
@@ -2318,10 +2366,27 @@ fn apply_stage_to_panel(dev: &mut ManagedDevice, stage: DpiStage) -> bool {
     }
 }
 
+fn set_auto_switch_error_banner(
+    dev: &mut ManagedDevice,
+    title: &str,
+    err: &DomainError,
+    theme: &DesignTheme,
+) {
+    if !dev.panel.is_read_only {
+        dev.panel.safety_banner = Some(SafetyBanner {
+            severity: BannerSeverity::Error,
+            title: title.to_string(),
+            detail: err.to_string(),
+            accent_color: theme.colors.danger,
+        });
+    }
+}
+
 fn apply_rule_to_device(dev: &mut ManagedDevice, rule: &AppProfileRule, theme: &DesignTheme) {
     if dev.panel.is_read_only || dev.summary.is_read_only {
         return;
     }
+    let was_dirty = dev.panel.is_dirty;
     let has_dpi = dev.backend.has_feature(FeatureId::EXTENDED_ADJUSTABLE_DPI)
         || dev.backend.has_feature(FeatureId::ADJUSTABLE_DPI);
     let has_rate = dev.backend.has_feature(FeatureId::EXTENDED_REPORT_RATE)
@@ -2336,20 +2401,28 @@ fn apply_rule_to_device(dev: &mut ManagedDevice, rule: &AppProfileRule, theme: &
     }
     if let Some(stage) = rule.target_dpi {
         if apply_stage_to_panel(dev, stage) && has_dpi {
-            let _ = dev.backend.set_dpi(stage);
+            if let Err(err) = dev.backend.set_dpi(stage) {
+                set_auto_switch_error_banner(dev, "Auto-switch DPI failed", &err, theme);
+            }
         }
     }
     if let Some(rate) = rule.target_polling_rate {
         if dev.panel.set_polling_rate(rate).is_ok() && has_rate {
-            let _ = dev.backend.set_polling_rate(rate);
+            if let Err(err) = dev.backend.set_polling_rate(rate) {
+                set_auto_switch_error_banner(dev, "Auto-switch polling failed", &err, theme);
+            }
         }
     }
     if let Some(cfg) = rule.target_lighting {
         if dev.panel.set_lighting(vec![cfg]).is_ok() && has_lighting {
-            let _ = dev.backend.set_lighting(&cfg);
+            if let Err(err) = dev.backend.set_lighting(&cfg) {
+                set_auto_switch_error_banner(dev, "Auto-switch lighting failed", &err, theme);
+            }
         }
     }
-    dev.panel.sync_committed_snapshot();
+    if !was_dirty {
+        dev.panel.sync_committed_snapshot();
+    }
 }
 
 fn restore_device_baseline(
@@ -2360,6 +2433,7 @@ fn restore_device_baseline(
     if dev.panel.is_read_only || dev.summary.is_read_only {
         return;
     }
+    let was_dirty = dev.panel.is_dirty;
     let has_dpi = dev.backend.has_feature(FeatureId::EXTENDED_ADJUSTABLE_DPI)
         || dev.backend.has_feature(FeatureId::ADJUSTABLE_DPI);
     let has_rate = dev.backend.has_feature(FeatureId::EXTENDED_REPORT_RATE)
@@ -2372,14 +2446,30 @@ fn restore_device_baseline(
             let _ = sync_selected_slot(dev, slot, theme);
         }
     }
-    if let Some(stage) = baseline.dpi {
-        if apply_stage_to_panel(dev, stage) && has_dpi {
-            let _ = dev.backend.set_dpi(stage);
+    if let Some(dpi_cfg) = &baseline.dpi {
+        if dev.panel.set_dpi(dpi_cfg.clone()).is_ok() && has_dpi {
+            if let Some(stage) = dpi_cfg.current() {
+                if let Err(err) = dev.backend.set_dpi(stage) {
+                    set_auto_switch_error_banner(
+                        dev,
+                        "Auto-switch DPI restore failed",
+                        &err,
+                        theme,
+                    );
+                }
+            }
         }
     }
     if let Some(rate) = baseline.polling_rate {
         if dev.panel.set_polling_rate(rate).is_ok() && has_rate {
-            let _ = dev.backend.set_polling_rate(rate);
+            if let Err(err) = dev.backend.set_polling_rate(rate) {
+                set_auto_switch_error_banner(
+                    dev,
+                    "Auto-switch polling restore failed",
+                    &err,
+                    theme,
+                );
+            }
         }
     }
     if !baseline.lighting.is_empty()
@@ -2387,10 +2477,19 @@ fn restore_device_baseline(
         && has_lighting
     {
         for cfg in &baseline.lighting {
-            let _ = dev.backend.set_lighting(cfg);
+            if let Err(err) = dev.backend.set_lighting(cfg) {
+                set_auto_switch_error_banner(
+                    dev,
+                    "Auto-switch lighting restore failed",
+                    &err,
+                    theme,
+                );
+            }
         }
     }
-    dev.panel.sync_committed_snapshot();
+    if !was_dirty {
+        dev.panel.sync_committed_snapshot();
+    }
 }
 
 fn now_epoch_secs() -> u64 {

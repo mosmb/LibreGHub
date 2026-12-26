@@ -1971,8 +1971,11 @@ fn draw_automation_card(
         3.5 * scale,
         to_shell_color(view.status_color),
     );
+    let max_fg_pill_w = (w - 134.0 * scale)
+        .max(0.0)
+        .min((w - 28.0 * scale).max(0.0));
     let fg_pill_w = view.foreground_process.as_deref().map_or(0.0, |proc_name| {
-        measure_text_width(proc_name, 10.0 * scale, true) + 16.0 * scale
+        (measure_text_width(proc_name, 10.0 * scale, true) + 16.0 * scale).min(max_fg_pill_w)
     });
     let status_w = (w
         - 44.0 * scale
@@ -1981,7 +1984,7 @@ fn draw_automation_card(
         } else {
             0.0
         })
-    .max(40.0);
+    .max(40.0 * scale);
     canvas.draw_text(
         ShellRect::new(x + 28.0 * scale, status_y, status_w, 18.0 * scale),
         view.status_label,
@@ -1992,25 +1995,27 @@ fn draw_automation_card(
         TextAlign::Left,
         false,
     );
-    if let Some(proc_name) = &view.foreground_process {
-        let pr = ShellRect::new(
-            card.right() - fg_pill_w - 14.0 * scale,
-            status_y,
-            fg_pill_w,
-            18.0 * scale,
-        );
-        canvas.fill_rounded_rect(pr, 5.0 * scale, to_shell_color(theme.colors.input_well));
-        canvas.stroke_rounded_rect(pr, 5.0 * scale, 1.0, to_shell_color(theme.colors.border));
-        canvas.draw_text(
-            pr,
-            proc_name.clone(),
-            10.0 * scale,
-            500,
-            true,
-            to_shell_color(theme.colors.text_primary),
-            TextAlign::Center,
-            false,
-        );
+    if fg_pill_w > 0.0 {
+        if let Some(proc_name) = &view.foreground_process {
+            let pr = ShellRect::new(
+                card.right() - fg_pill_w - 14.0 * scale,
+                status_y,
+                fg_pill_w,
+                18.0 * scale,
+            );
+            canvas.fill_rounded_rect(pr, 5.0 * scale, to_shell_color(theme.colors.input_well));
+            canvas.stroke_rounded_rect(pr, 5.0 * scale, 1.0, to_shell_color(theme.colors.border));
+            canvas.draw_text(
+                pr,
+                proc_name.clone(),
+                10.0 * scale,
+                500,
+                true,
+                to_shell_color(theme.colors.text_primary),
+                TextAlign::Center,
+                false,
+            );
+        }
     }
 
     let mut ry = y + 60.0 * scale;
