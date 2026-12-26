@@ -1,20 +1,28 @@
 //! High-level hardware-safe HID++ 2.0 device session controller.
 
 use domain::{
-    BatteryStatus, ButtonMapping, DeviceInfo, DomainError, DpiConfig, DpiStage, LightingConfig,
-    OnboardBackupStore, OnboardProfile, PollingRate, ProfileBackup, SidetoneLevel,
+    BatteryStatus, ButtonMapping, ConnectionMode, DeviceCapability, DeviceInfo, DeviceKind,
+    DomainError, DpiConfig, DpiStage, LightingConfig, OnboardBackupStore, OnboardProfile,
+    PollingRate, ProfileBackup, SidetoneLevel,
 };
 
+use crate::codec::device_info::DeviceHardwareIdentity;
+use crate::codec::device_name::HidppDeviceType;
+use crate::codec::dpi::ExtendedDpiCapabilities;
+use crate::codec::lighting::{LightingEffectInfo, LightingZoneInfo};
+use crate::codec::onboard_profiles::{OnboardMode, OnboardProfilesDescription};
 use crate::codec::{
-    battery, controls, device_name, dpi, lighting, onboard_profiles, polling_rate, root, sidetone,
+    battery, controls, device_info, device_name, dpi, lighting, onboard_profiles, polling_rate,
+    root, sidetone,
 };
 use crate::packet::DEFAULT_SOFTWARE_ID;
 use crate::{
-    FeatureId, FeatureSafetyPolicy, FeatureTable, HidTransport, HidppPacket, ProtocolVersion,
-    ReportId,
+    DeviceCatalog, FeatureId, FeatureSafetyPolicy, FeatureTable, HidTransport, HidppPacket,
+    ProtocolVersion, ReportId,
 };
 
 const PING_TOKEN: u8 = 0x5A;
+const ONBOARD_READ_CHUNK: usize = 16;
 
 /// Hardware-safe controller wrapping a [`HidTransport`] with discovery and guardrails.
 pub struct DeviceSession<T: HidTransport> {
@@ -22,6 +30,8 @@ pub struct DeviceSession<T: HidTransport> {
     protocol_version: Option<ProtocolVersion>,
     features: FeatureTable,
     read_only_reason: Option<String>,
+    lighting_zones: Option<Vec<LightingZoneInfo>>,
+    dpi_capabilities: Option<ExtendedDpiCapabilities>,
 }
 
 impl<T: HidTransport> DeviceSession<T> {
@@ -34,6 +44,8 @@ impl<T: HidTransport> DeviceSession<T> {
             protocol_version: None,
             features: FeatureTable::new(),
             read_only_reason: initial_ro,
+            lighting_zones: None,
+            dpi_capabilities: None,
         }
     }
 
@@ -84,6 +96,8 @@ impl<T: HidTransport> DeviceSession<T> {
     /// full discovery succeeds. Any failure clears partial state and latches the
     /// session into fail-closed read-only mode.
     pub fn discover(&mut self) -> Result<&FeatureTable, DomainError> {
+        self.lighting_zones = None;
+        self.dpi_capabilities = None;
         match self.discover_inner() {
             Ok((version, features)) => {
                 self.protocol_version = Some(version);
@@ -162,24 +176,181 @@ impl<T: HidTransport> DeviceSession<T> {
             offset += chunk.len();
             bytes.extend_from_slice(&chunk);
         }
+        while bytes.last() == Some(&0) {
+            bytes.pop();
+        }
         String::from_utf8(bytes)
             .map_err(|_| DomainError::InvalidPacket("device name is not valid UTF-8".into()))
     }
 
-    /// Reads battery status via `0x1004` (`UnifiedBattery`) or `0x1000` (`BatteryStatus`).
+    /// Reads the HID++ 2.0 device type enum via `0x0005` fn `2`.
+    pub fn read_device_type(&mut self) -> Result<HidppDeviceType, DomainError> {
+        let idx = self.require_feature_index(FeatureId::DEVICE_NAME)?;
+        let dev_idx = self.transport.device_index();
+        let resp = self.exchange_checked(&device_name::encode_get_device_type(dev_idx, idx)?)?;
+        device_name::decode_device_type(&resp)
+    }
+
+    /// Reads non-PII hardware identity via `0x0003` fn `0` (discarding `unitId`).
+    pub fn read_hardware_identity(&mut self) -> Result<DeviceHardwareIdentity, DomainError> {
+        let idx = self.require_feature_index(FeatureId::DEVICE_FW_VERSION)?;
+        let dev_idx = self.transport.device_index();
+        let resp = self.exchange_checked(&device_info::encode_get_device_info(dev_idx, idx)?)?;
+        device_info::decode_get_device_info(&resp)
+    }
+
+    /// Builds an accurate live [`DeviceInfo`] from `0x0005`, `0x0003`, and the discovered
+    /// [`FeatureTable`].
+    pub fn identify_device(&mut self) -> DeviceInfo {
+        let base = self.transport.device_info().clone();
+        let dev_idx = self.transport.device_index();
+
+        let name = self
+            .read_device_name()
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| base.name.clone());
+
+        let has_dpi_feature = self.features.index_of(FeatureId::ADJUSTABLE_DPI).is_some()
+            || self
+                .features
+                .index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI)
+                .is_some();
+        let has_headset_feature = self.features.index_of(FeatureId::SIDETONE).is_some()
+            || self.features.index_of(FeatureId::ADC_MEASUREMENT).is_some();
+        let lower_name = name.to_ascii_lowercase();
+        let kind = self
+            .read_device_type()
+            .ok()
+            .and_then(HidppDeviceType::to_device_kind)
+            .or(if has_dpi_feature {
+                Some(DeviceKind::Mouse)
+            } else if has_headset_feature {
+                Some(DeviceKind::Headset)
+            } else {
+                None
+            })
+            .unwrap_or_else(|| {
+                if lower_name.contains("headset") || lower_name.contains("g733") {
+                    DeviceKind::Headset
+                } else {
+                    base.kind
+                }
+            });
+
+        let hw = self.read_hardware_identity().ok();
+        let mut supported_connections = hw
+            .as_ref()
+            .map(DeviceHardwareIdentity::supported_connections)
+            .filter(|modes| !modes.is_empty())
+            .unwrap_or_else(|| base.supported_connections.clone());
+        let connection_mode = if (0x01..=0x06).contains(&dev_idx) {
+            ConnectionMode::Lightspeed
+        } else if hw
+            .as_ref()
+            .is_some_and(DeviceHardwareIdentity::supports_usb)
+        {
+            ConnectionMode::WiredUsb
+        } else if hw
+            .as_ref()
+            .is_some_and(|h| h.supports_bluetooth() && !h.supports_equad())
+        {
+            ConnectionMode::Bluetooth
+        } else {
+            base.connection_mode
+        };
+        if !supported_connections.contains(&connection_mode) {
+            supported_connections.push(connection_mode);
+        }
+
+        let capabilities = if self.features.is_empty() {
+            base.capabilities.clone()
+        } else {
+            derive_capabilities(&self.features)
+        };
+
+        let catalog_match = match_catalog_identity(&name, kind, base.usb_id);
+        let id = catalog_match.as_ref().map_or_else(
+            || {
+                let label = if name.trim().is_empty() {
+                    hw.as_ref().map_or("device", |h| h.model_id_hex.as_str())
+                } else {
+                    name.as_str()
+                };
+                format!(
+                    "{}-{:04x}-{:04x}-idx{:02x}",
+                    sanitize_slug(label),
+                    base.usb_id.vid,
+                    base.usb_id.pid,
+                    dev_idx
+                )
+            },
+            |entry| entry.id.clone(),
+        );
+        let receiver_ids = catalog_match.map_or(base.receiver_ids, |entry| entry.receiver_ids);
+
+        DeviceInfo {
+            id,
+            name,
+            kind,
+            usb_id: base.usb_id,
+            receiver_ids,
+            connection_mode,
+            supported_connections,
+            capabilities,
+            read_only_reason: self.read_only_reason.clone(),
+        }
+    }
+
+    /// Reads battery status via `0x1004`, `0x1001`, `0x1000`, or `0x1F20` (in that order).
     pub fn read_battery(&mut self) -> Result<BatteryStatus, DomainError> {
+        self.read_battery_with_source().map(|(_, status)| status)
+    }
+
+    /// Reads battery status and returns the specific HID++ feature ID that supplied it.
+    pub fn read_battery_with_source(&mut self) -> Result<(FeatureId, BatteryStatus), DomainError> {
         let dev_idx = self.transport.device_index();
         if let Some(idx) = self.features.index_of(FeatureId::UNIFIED_BATTERY) {
             let resp = self.exchange_checked(&battery::encode_get_status_1004(dev_idx, idx)?)?;
-            return battery::decode_status_1004(&resp);
+            return Ok((
+                FeatureId::UNIFIED_BATTERY,
+                battery::decode_status_1004(&resp)?,
+            ));
+        }
+        if let Some(idx) = self.features.index_of(FeatureId::BATTERY_VOLTAGE) {
+            let resp = self.exchange_checked(&battery::encode_get_voltage_1001(dev_idx, idx)?)?;
+            return Ok((
+                FeatureId::BATTERY_VOLTAGE,
+                battery::decode_voltage_1001(&resp)?,
+            ));
         }
         if let Some(idx) = self.features.index_of(FeatureId::BATTERY_STATUS) {
             let resp = self.exchange_checked(&battery::encode_get_status_1000(dev_idx, idx)?)?;
-            return battery::decode_status_1000(&resp);
+            return Ok((
+                FeatureId::BATTERY_STATUS,
+                battery::decode_status_1000(&resp)?,
+            ));
+        }
+        if let Some(idx) = self.features.index_of(FeatureId::ADC_MEASUREMENT) {
+            let resp = self.exchange_checked(&battery::encode_get_adc_1f20(dev_idx, idx)?)?;
+            return Ok((FeatureId::ADC_MEASUREMENT, battery::decode_adc_1f20(&resp)?));
         }
         Err(DomainError::UnsupportedFeature(
             "no battery status feature discovered".into(),
         ))
+    }
+
+    /// Queries extended sensor capabilities via `0x2202` fn `1`.
+    pub fn read_dpi_capabilities(&mut self) -> Result<ExtendedDpiCapabilities, DomainError> {
+        if let Some(caps) = self.dpi_capabilities {
+            return Ok(caps);
+        }
+        let idx = self.require_feature_index(FeatureId::EXTENDED_ADJUSTABLE_DPI)?;
+        let dev_idx = self.transport.device_index();
+        let resp = self.exchange_checked(&dpi::encode_get_capabilities_2202(dev_idx, idx, 0)?)?;
+        let caps = dpi::decode_capabilities_2202(&resp)?;
+        self.dpi_capabilities = Some(caps);
+        Ok(caps)
     }
 
     /// Reads mouse DPI via `0x2202` (preferred) or `0x2201`.
@@ -187,7 +358,10 @@ impl<T: HidTransport> DeviceSession<T> {
         let dev_idx = self.transport.device_index();
         if let Some(idx) = self.features.index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI) {
             let resp = self.exchange_checked(&dpi::encode_get_dpi_2202(dev_idx, idx, 0)?)?;
-            return dpi::decode_dpi_2202(&resp);
+            let state = dpi::decode_dpi_state_2202(&resp)?;
+            let y = if state.y == 0 { state.x } else { state.y };
+            let stage = DpiStage::new(0, state.x, y)?;
+            return DpiConfig::new(0, vec![stage]);
         }
         if let Some(idx) = self.features.index_of(FeatureId::ADJUSTABLE_DPI) {
             let resp = self.exchange_checked(&dpi::encode_get_dpi_2201(dev_idx, idx, 0)?)?;
@@ -199,7 +373,7 @@ impl<T: HidTransport> DeviceSession<T> {
         ))
     }
 
-    /// Sets mouse DPI via `0x2202` (supports independent X/Y) or `0x2201`.
+    /// Sets mouse DPI via `0x2202` (preserving current LOD byte when supported) or `0x2201`.
     pub fn set_dpi(&mut self, stage: DpiStage) -> Result<(), DomainError> {
         self.ensure_writable_session()?;
         let dev_idx = self.transport.device_index();
@@ -209,7 +383,28 @@ impl<T: HidTransport> DeviceSession<T> {
             .is_some()
         {
             let idx = self.require_writable_feature_index(FeatureId::EXTENDED_ADJUSTABLE_DPI)?;
-            let req = dpi::encode_set_dpi_2202(dev_idx, idx, 0, stage)?;
+            let caps = self.read_dpi_capabilities()?;
+            if stage.x != stage.y && !caps.supports_independent_y {
+                return Err(DomainError::UnsupportedFeature(
+                    "sensor does not advertise independent X/Y DPI".into(),
+                ));
+            }
+            let lod = if caps.supports_lod {
+                let state_resp =
+                    self.exchange_checked(&dpi::encode_get_dpi_2202(dev_idx, idx, 0)?)?;
+                let state = dpi::decode_dpi_state_2202(&state_resp)?;
+                if state.lod == 0 {
+                    return Err(DomainError::Validation(
+                        "device reported zero LOD while advertising LOD support; refusing unsafe write"
+                            .into(),
+                    ));
+                }
+                Some(state.lod)
+            } else {
+                None
+            };
+            let req =
+                dpi::encode_set_dpi_2202(dev_idx, idx, 0, stage, caps.supports_independent_y, lod)?;
             let resp = self.exchange_checked(&req)?;
             resp.check_error()?;
             return Ok(());
@@ -231,6 +426,24 @@ impl<T: HidTransport> DeviceSession<T> {
         ))
     }
 
+    /// Reads the list of supported polling rates via `0x8061` fn `1` or `0x8060` fn `0`.
+    pub fn read_supported_polling_rates(&mut self) -> Result<Vec<PollingRate>, DomainError> {
+        let dev_idx = self.transport.device_index();
+        if let Some(idx) = self.features.index_of(FeatureId::EXTENDED_REPORT_RATE) {
+            let resp =
+                self.exchange_checked(&polling_rate::encode_get_rate_list_8061(dev_idx, idx)?)?;
+            return polling_rate::decode_rate_list_8061(&resp);
+        }
+        if let Some(idx) = self.features.index_of(FeatureId::REPORT_RATE) {
+            let resp =
+                self.exchange_checked(&polling_rate::encode_get_rate_list_8060(dev_idx, idx)?)?;
+            return polling_rate::decode_rate_list_8060(&resp);
+        }
+        Err(DomainError::UnsupportedFeature(
+            "no report rate feature discovered".into(),
+        ))
+    }
+
     /// Reads polling rate via `0x8061` (preferred, up to 8 kHz) or `0x8060`.
     pub fn read_polling_rate(&mut self) -> Result<PollingRate, DomainError> {
         let dev_idx = self.transport.device_index();
@@ -247,7 +460,7 @@ impl<T: HidTransport> DeviceSession<T> {
         ))
     }
 
-    /// Sets polling rate up to 8 kHz (`0x8061`) or 1 kHz (`0x8060`).
+    /// Sets polling rate after verifying the device advertises support for `rate`.
     pub fn set_polling_rate(&mut self, rate: PollingRate) -> Result<(), DomainError> {
         self.ensure_writable_session()?;
         let dev_idx = self.transport.device_index();
@@ -257,6 +470,14 @@ impl<T: HidTransport> DeviceSession<T> {
             .is_some()
         {
             let idx = self.require_writable_feature_index(FeatureId::EXTENDED_REPORT_RATE)?;
+            let list_resp =
+                self.exchange_checked(&polling_rate::encode_get_rate_list_8061(dev_idx, idx)?)?;
+            let supported = polling_rate::decode_rate_list_8061(&list_resp)?;
+            if !supported.contains(&rate) {
+                return Err(DomainError::UnsupportedFeature(format!(
+                    "device does not advertise polling rate {rate}"
+                )));
+            }
             let req = polling_rate::encode_set_rate_8061(dev_idx, idx, rate)?;
             let resp = self.exchange_checked(&req)?;
             resp.check_error()?;
@@ -264,6 +485,19 @@ impl<T: HidTransport> DeviceSession<T> {
         }
         if self.features.index_of(FeatureId::REPORT_RATE).is_some() {
             let idx = self.require_writable_feature_index(FeatureId::REPORT_RATE)?;
+            if rate.is_high_speed() {
+                return Err(DomainError::UnsupportedFeature(format!(
+                    "{rate} requires extended report rate feature 0x8061"
+                )));
+            }
+            let list_resp =
+                self.exchange_checked(&polling_rate::encode_get_rate_list_8060(dev_idx, idx)?)?;
+            let supported = polling_rate::decode_rate_list_8060(&list_resp)?;
+            if !supported.contains(&rate) {
+                return Err(DomainError::UnsupportedFeature(format!(
+                    "device does not advertise polling rate {rate}"
+                )));
+            }
             let req = polling_rate::encode_set_rate_8060(dev_idx, idx, rate)?;
             let resp = self.exchange_checked(&req)?;
             resp.check_error()?;
@@ -274,21 +508,150 @@ impl<T: HidTransport> DeviceSession<T> {
         ))
     }
 
-    /// Reads an onboard profile slot and its raw wire snapshot via `0x8100`.
+    /// Reads the onboard profiles hardware description via `0x8100` fn `0`.
+    pub fn read_onboard_description(&mut self) -> Result<OnboardProfilesDescription, DomainError> {
+        let idx = self.require_feature_index(FeatureId::ONBOARD_PROFILES)?;
+        let dev_idx = self.transport.device_index();
+        let resp =
+            self.exchange_checked(&onboard_profiles::encode_get_description(dev_idx, idx)?)?;
+        onboard_profiles::decode_description(&resp)
+    }
+
+    /// Reads the current onboard mode (`Onboard` or `Host`) via `0x8100` fn `2`.
+    pub fn get_onboard_mode(&mut self) -> Result<OnboardMode, DomainError> {
+        let idx = self.require_feature_index(FeatureId::ONBOARD_PROFILES)?;
+        let dev_idx = self.transport.device_index();
+        let resp =
+            self.exchange_checked(&onboard_profiles::encode_get_onboard_mode(dev_idx, idx)?)?;
+        onboard_profiles::decode_onboard_mode(&resp)
+    }
+
+    /// Sets the onboard operating mode (`Onboard` or `Host`) via `0x8100` fn `1`.
+    pub fn set_onboard_mode(&mut self, mode: OnboardMode) -> Result<(), DomainError> {
+        let idx = self.require_writable_feature_index(FeatureId::ONBOARD_PROFILES)?;
+        let dev_idx = self.transport.device_index();
+        let resp = self.exchange_checked(&onboard_profiles::encode_set_onboard_mode(
+            dev_idx, idx, mode,
+        )?)?;
+        resp.check_error()?;
+        Ok(())
+    }
+
+    /// Reads the active onboard profile sector via `0x8100` fn `4`.
+    pub fn get_current_profile_sector(&mut self) -> Result<u16, DomainError> {
+        let idx = self.require_feature_index(FeatureId::ONBOARD_PROFILES)?;
+        let dev_idx = self.transport.device_index();
+        let resp =
+            self.exchange_checked(&onboard_profiles::encode_get_current_profile(dev_idx, idx)?)?;
+        onboard_profiles::decode_current_profile(&resp)
+    }
+
+    /// Sets the active onboard profile sector via `0x8100` fn `3`.
+    pub fn set_current_profile_sector(&mut self, sector: u16) -> Result<(), DomainError> {
+        let idx = self.require_writable_feature_index(FeatureId::ONBOARD_PROFILES)?;
+        let dev_idx = self.transport.device_index();
+        let resp = self.exchange_checked(&onboard_profiles::encode_set_current_profile(
+            dev_idx, idx, sector,
+        )?)?;
+        resp.check_error()?;
+        Ok(())
+    }
+
+    /// Reads the active DPI stage index in onboard mode via `0x8100` fn `0x0B`.
+    pub fn get_current_dpi_index(&mut self) -> Result<u8, DomainError> {
+        let idx = self.require_feature_index(FeatureId::ONBOARD_PROFILES)?;
+        let dev_idx = self.transport.device_index();
+        let resp = self.exchange_checked(&onboard_profiles::encode_get_current_dpi_index(
+            dev_idx, idx,
+        )?)?;
+        onboard_profiles::decode_current_dpi_index(&resp)
+    }
+
+    /// Sets the active DPI stage index in onboard mode via `0x8100` fn `0x0C`.
+    pub fn set_current_dpi_index(&mut self, dpi_index: u8) -> Result<(), DomainError> {
+        let idx = self.require_writable_feature_index(FeatureId::ONBOARD_PROFILES)?;
+        let dev_idx = self.transport.device_index();
+        let resp = self.exchange_checked(&onboard_profiles::encode_set_current_dpi_index(
+            dev_idx, idx, dpi_index,
+        )?)?;
+        resp.check_error()?;
+        Ok(())
+    }
+
+    /// Reads a full onboard flash sector via chunked `0x8100` fn `5` (`memoryRead`) requests.
+    ///
+    /// Clamps the final request offset to `sector_size - 16` when the remaining tail is
+    /// smaller than 16 bytes, matching real Logitech firmware requirements.
+    pub fn read_onboard_sector(
+        &mut self,
+        sector: u16,
+        sector_size: u16,
+    ) -> Result<Vec<u8>, DomainError> {
+        if !(onboard_profiles::MIN_READ_SECTOR_SIZE..=onboard_profiles::MAX_SECTOR_SIZE)
+            .contains(&sector_size)
+        {
+            return Err(DomainError::Validation(format!(
+                "invalid onboard sector size {sector_size}"
+            )));
+        }
+        let idx = self.require_feature_index(FeatureId::ONBOARD_PROFILES)?;
+        let dev_idx = self.transport.device_index();
+        let total = usize::from(sector_size);
+        let mut out = Vec::with_capacity(total);
+        let mut offset = 0usize;
+        while offset < total {
+            let remaining = total - offset;
+            if remaining < ONBOARD_READ_CHUNK {
+                let clamped_offset = (total - ONBOARD_READ_CHUNK) as u16;
+                let resp = self.exchange_checked(&onboard_profiles::encode_memory_read(
+                    dev_idx,
+                    idx,
+                    sector,
+                    clamped_offset,
+                )?)?;
+                let chunk = onboard_profiles::decode_memory_read_chunk(&resp)?;
+                let start = ONBOARD_READ_CHUNK - remaining;
+                out.extend_from_slice(&chunk[start..]);
+                break;
+            }
+            let resp = self.exchange_checked(&onboard_profiles::encode_memory_read(
+                dev_idx,
+                idx,
+                sector,
+                offset as u16,
+            )?)?;
+            let chunk = onboard_profiles::decode_memory_read_chunk(&resp)?;
+            out.extend_from_slice(&chunk);
+            offset += ONBOARD_READ_CHUNK;
+        }
+        Ok(out)
+    }
+
+    /// Reads an onboard profile slot and its raw flash sector snapshot via `0x8100`.
     pub fn read_onboard_profile(
         &mut self,
         slot: u8,
     ) -> Result<(Vec<u8>, OnboardProfile), DomainError> {
-        let idx = self.require_feature_index(FeatureId::ONBOARD_PROFILES)?;
-        let dev_idx = self.transport.device_index();
-        let req = onboard_profiles::encode_read_slot(dev_idx, idx, slot)?;
-        let resp = self.exchange_checked(&req)?;
-        onboard_profiles::decode_slot(slot, &resp)
+        let desc = self.read_onboard_description()?;
+        if !desc.is_readable_sector_size() {
+            return Err(DomainError::ReadOnlyMode {
+                reason: format!(
+                    "onboard sector size {} outside safe bounds",
+                    desc.sector_size
+                ),
+            });
+        }
+        let sector = desc.validate_profile_sector(slot)?;
+        let raw = self.read_onboard_sector(sector, desc.sector_size)?;
+        let profile = onboard_profiles::decode_profile_sector(slot, desc, &raw);
+        Ok((raw, profile))
     }
 
-    /// Reads and backs up the existing onboard slot BEFORE writing the updated profile.
+    /// Reads, validates, and backs up the existing onboard sector BEFORE writing changes.
     ///
-    /// If backup persistence fails, this method aborts immediately and sends zero write frames.
+    /// Fails closed with [`DomainError::ReadOnlyMode`] and zero write frames if the device's
+    /// `profile_format_id` is not allow-listed, `memory_model_id != 1`, counts are zero,
+    /// the sector size is out of bounds, or the existing sector fails CRC-16/CCITT-FALSE.
     pub fn write_onboard_profile(
         &mut self,
         profile: &OnboardProfile,
@@ -296,25 +659,80 @@ impl<T: HidTransport> DeviceSession<T> {
         captured_at_epoch_secs: u64,
     ) -> Result<ProfileBackup, DomainError> {
         let idx = self.require_writable_feature_index(FeatureId::ONBOARD_PROFILES)?;
-        let (raw_bytes, previous_profile) = self.read_onboard_profile(profile.slot)?;
+        let desc = self.read_onboard_description()?;
+        if !desc.is_writable_format() {
+            return Err(DomainError::ReadOnlyMode {
+                reason: format!(
+                    "onboard profile format {} (memory_model={}, sector_size={}) is not in the verified writable allow-list",
+                    desc.profile_format_id, desc.memory_model_id, desc.sector_size
+                ),
+            });
+        }
+        let sector = desc.validate_profile_sector(profile.slot)?;
 
+        let existing_raw = self.read_onboard_sector(sector, desc.sector_size)?;
+        if !onboard_profiles::verify_sector_crc(&existing_raw) {
+            return Err(DomainError::ReadOnlyMode {
+                reason: "existing onboard profile sector CRC-16/CCITT-FALSE verification failed"
+                    .to_string(),
+            });
+        }
+
+        let high_speed_rate = match profile.polling_rate {
+            Some(rate) if rate.is_high_speed() => {
+                let supported = self.read_supported_polling_rates()?;
+                if !supported.contains(&rate) {
+                    return Err(DomainError::UnsupportedFeature(format!(
+                        "device does not advertise polling rate {rate}"
+                    )));
+                }
+                Some(rate)
+            }
+            _ => None,
+        };
+
+        let previous_profile =
+            onboard_profiles::decode_profile_sector(profile.slot, desc, &existing_raw);
         let backup = ProfileBackup {
             device_id: self.transport.device_info().id.clone(),
             slot: profile.slot,
             captured_at_epoch_secs,
             profile: previous_profile,
-            raw_payload_hex: onboard_profiles::to_lower_hex(&raw_bytes),
+            raw_payload_hex: onboard_profiles::to_lower_hex(&existing_raw),
         };
         backup_store.save_backup(&backup)?;
 
+        let patched = onboard_profiles::patch_profile_sector(desc, &existing_raw, profile)?;
         let dev_idx = self.transport.device_index();
-        let write_req = onboard_profiles::encode_write_slot(dev_idx, idx, profile)?;
-        let write_resp = self.exchange_checked(&write_req)?;
-        write_resp.check_error()?;
+        let addr_resp = self.exchange_checked(&onboard_profiles::encode_memory_addr_write(
+            dev_idx,
+            idx,
+            sector,
+            0x0000,
+            desc.sector_size,
+        )?)?;
+        addr_resp.check_error()?;
+
+        for chunk_slice in patched.chunks(ONBOARD_READ_CHUNK) {
+            let mut chunk = [0u8; ONBOARD_READ_CHUNK];
+            chunk[..chunk_slice.len()].copy_from_slice(chunk_slice);
+            let write_resp = self.exchange_checked(&onboard_profiles::encode_memory_write(
+                dev_idx, idx, &chunk,
+            )?)?;
+            write_resp.check_error()?;
+        }
+
+        let end_resp =
+            self.exchange_checked(&onboard_profiles::encode_memory_write_end(dev_idx, idx)?)?;
+        end_resp.check_error()?;
+
+        if let Some(rate) = high_speed_rate {
+            self.set_polling_rate(rate)?;
+        }
         Ok(backup)
     }
 
-    /// Remaps a single programmable button or key via `0x1B04`.
+    /// Remaps or diverts a single programmable control via `0x1B04`.
     pub fn set_button_mapping(&mut self, mapping: &ButtonMapping) -> Result<(), DomainError> {
         let idx = self.require_writable_feature_index(FeatureId::REPROG_CONTROLS_V4)?;
         let dev_idx = self.transport.device_index();
@@ -324,30 +742,133 @@ impl<T: HidTransport> DeviceSession<T> {
         Ok(())
     }
 
-    /// Configures LIGHTSYNC RGB lighting via `0x8071` (preferred) or `0x8070`.
+    /// Discovers LIGHTSYNC RGB zones (`0x8070`) or clusters (`0x8071`) and their effects.
+    pub fn discover_lighting_zones(&mut self) -> Result<Vec<LightingZoneInfo>, DomainError> {
+        let dev_idx = self.transport.device_index();
+        let zones = if let Some(idx) = self.features.index_of(FeatureId::RGB_EFFECTS) {
+            let count_resp =
+                self.exchange_checked(&lighting::encode_get_cluster_count_8071(dev_idx, idx)?)?;
+            let cluster_count = lighting::decode_cluster_count_8071(&count_resp)?;
+            let mut discovered = Vec::with_capacity(usize::from(cluster_count));
+            for cluster_id in 0..cluster_count {
+                let info_resp = self.exchange_checked(&lighting::encode_get_cluster_info_8071(
+                    dev_idx, idx, cluster_id,
+                )?)?;
+                let (location, eff_count) = lighting::decode_cluster_info_8071(&info_resp)?;
+                let mut effects = Vec::with_capacity(usize::from(eff_count));
+                for eff_idx in 0..eff_count {
+                    let eff_resp =
+                        self.exchange_checked(&lighting::encode_get_cluster_effect_info_8071(
+                            dev_idx, idx, cluster_id, eff_idx,
+                        )?)?;
+                    let effect_id = lighting::decode_cluster_effect_id_8071(&eff_resp)?;
+                    effects.push(LightingEffectInfo {
+                        index: eff_idx,
+                        effect_id,
+                    });
+                }
+                discovered.push(LightingZoneInfo {
+                    zone_id: cluster_id,
+                    location,
+                    effects,
+                });
+            }
+            discovered
+        } else if let Some(idx) = self.features.index_of(FeatureId::COLOR_LEDS) {
+            let info_resp =
+                self.exchange_checked(&lighting::encode_get_info_8070(dev_idx, idx)?)?;
+            let zone_count = lighting::decode_zone_count_8070(&info_resp)?;
+            let mut discovered = Vec::with_capacity(usize::from(zone_count));
+            for zone_idx in 0..zone_count {
+                let zone_resp = self.exchange_checked(&lighting::encode_get_zone_info_8070(
+                    dev_idx, idx, zone_idx,
+                )?)?;
+                let (zone_id, location, eff_count) = lighting::decode_zone_info_8070(&zone_resp)?;
+                let mut effects = Vec::with_capacity(usize::from(eff_count));
+                for eff_idx in 0..eff_count {
+                    let eff_resp =
+                        self.exchange_checked(&lighting::encode_get_zone_effect_info_8070(
+                            dev_idx, idx, zone_id, eff_idx,
+                        )?)?;
+                    let effect_id = lighting::decode_zone_effect_id_8070(&eff_resp)?;
+                    effects.push(LightingEffectInfo {
+                        index: eff_idx,
+                        effect_id,
+                    });
+                }
+                discovered.push(LightingZoneInfo {
+                    zone_id,
+                    location,
+                    effects,
+                });
+            }
+            discovered
+        } else {
+            return Err(DomainError::UnsupportedFeature(
+                "no LIGHTSYNC RGB feature discovered".into(),
+            ));
+        };
+        self.lighting_zones = Some(zones.clone());
+        Ok(zones)
+    }
+
+    /// Configures LIGHTSYNC RGB lighting via `0x8071` (preferred) or `0x8070` using dynamic
+    /// zone/effect discovery and refusing unadvertised effects.
     pub fn set_lighting(&mut self, config: &LightingConfig) -> Result<(), DomainError> {
         self.ensure_writable_session()?;
         let dev_idx = self.transport.device_index();
-        if self.features.index_of(FeatureId::RGB_EFFECTS).is_some() {
-            let idx = self.require_writable_feature_index(FeatureId::RGB_EFFECTS)?;
-            let req = lighting::encode_set_lighting(dev_idx, idx, config)?;
+        let target_feature = if self.features.index_of(FeatureId::RGB_EFFECTS).is_some() {
+            FeatureId::RGB_EFFECTS
+        } else if self.features.index_of(FeatureId::COLOR_LEDS).is_some() {
+            FeatureId::COLOR_LEDS
+        } else {
+            return Err(DomainError::UnsupportedFeature(
+                "no LIGHTSYNC RGB feature discovered".into(),
+            ));
+        };
+        let idx = self.require_writable_feature_index(target_feature)?;
+
+        let zones = if let Some(cached) = self.lighting_zones.clone() {
+            cached
+        } else {
+            self.discover_lighting_zones()?
+        };
+        let zone = zones
+            .iter()
+            .find(|z| z.zone_id == config.zone_id)
+            .ok_or_else(|| {
+                DomainError::UnsupportedFeature(format!(
+                    "lighting zone {} not advertised by device",
+                    config.zone_id
+                ))
+            })?;
+        let effect_id = lighting::effect_id_for(config.effect);
+        let effect_index = zone.find_effect_index(effect_id).ok_or_else(|| {
+            DomainError::UnsupportedFeature(format!(
+                "lighting effect 0x{effect_id:04X} not advertised for zone {}",
+                config.zone_id
+            ))
+        })?;
+
+        if target_feature == FeatureId::RGB_EFFECTS {
+            let sw_resp =
+                self.exchange_checked(&lighting::encode_set_sw_control_8071(dev_idx, idx)?)?;
+            sw_resp.check_error()?;
+            let req = lighting::encode_set_cluster_effect_8071(dev_idx, idx, config, effect_index)?;
             let resp = self.exchange_checked(&req)?;
             resp.check_error()?;
-            return Ok(());
-        }
-        if self.features.index_of(FeatureId::COLOR_LEDS).is_some() {
-            let idx = self.require_writable_feature_index(FeatureId::COLOR_LEDS)?;
-            let req = lighting::encode_set_lighting(dev_idx, idx, config)?;
+        } else {
+            let sw_resp =
+                self.exchange_checked(&lighting::encode_set_sw_control_8070(dev_idx, idx)?)?;
+            sw_resp.check_error()?;
+            let req = lighting::encode_set_zone_effect_8070(dev_idx, idx, config, effect_index)?;
             let resp = self.exchange_checked(&req)?;
             resp.check_error()?;
-            return Ok(());
         }
-        Err(DomainError::UnsupportedFeature(
-            "no LIGHTSYNC RGB feature discovered".into(),
-        ))
+        Ok(())
     }
 
-    /// Reads native headset sidetone level via `0x8300`.
+    /// Reads native headset sidetone level via `0x8300` (`0..=100` scale).
     pub fn read_sidetone(&mut self) -> Result<SidetoneLevel, DomainError> {
         let idx = self.require_feature_index(FeatureId::SIDETONE)?;
         let dev_idx = self.transport.device_index();
@@ -355,7 +876,7 @@ impl<T: HidTransport> DeviceSession<T> {
         sidetone::decode_sidetone(&resp)
     }
 
-    /// Sets native headset sidetone level via `0x8300`.
+    /// Sets native headset sidetone level via `0x8300` (`0..=100` scale).
     pub fn set_sidetone(&mut self, level: SidetoneLevel) -> Result<(), DomainError> {
         let idx = self.require_writable_feature_index(FeatureId::SIDETONE)?;
         let dev_idx = self.transport.device_index();
@@ -370,7 +891,7 @@ impl<T: HidTransport> DeviceSession<T> {
     /// Unrecognized or non-allow-listed feature IDs always fail closed, latch the
     /// session into read-only mode, and emit zero packets.
     /// `ONBOARD_PROFILES` (`0x8100`) is explicitly rejected here so callers must
-    /// go through [`Self::write_onboard_profile`], which enforces read-and-backup first.
+    /// go through [`Self::write_onboard_profile`], which enforces pre-write backup.
     pub fn write_feature_checked(
         &mut self,
         feature_id: FeatureId,
@@ -445,5 +966,96 @@ impl<T: HidTransport> DeviceSession<T> {
 
     fn latch_read_only(&mut self, reason: String) {
         self.read_only_reason = Some(reason);
+    }
+}
+
+fn derive_capabilities(features: &FeatureTable) -> Vec<DeviceCapability> {
+    let mut caps = Vec::new();
+    let mut push_unique = |cap: DeviceCapability| {
+        if !caps.contains(&cap) {
+            caps.push(cap);
+        }
+    };
+    if features.index_of(FeatureId::ADJUSTABLE_DPI).is_some() {
+        push_unique(DeviceCapability::Dpi);
+    }
+    if features
+        .index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI)
+        .is_some()
+    {
+        push_unique(DeviceCapability::Dpi);
+        push_unique(DeviceCapability::ExtendedDpi);
+    }
+    if features.index_of(FeatureId::REPORT_RATE).is_some() {
+        push_unique(DeviceCapability::PollingRate);
+    }
+    if features.index_of(FeatureId::EXTENDED_REPORT_RATE).is_some() {
+        push_unique(DeviceCapability::PollingRate);
+        push_unique(DeviceCapability::HighSpeedPolling);
+    }
+    if features.index_of(FeatureId::ONBOARD_PROFILES).is_some() {
+        push_unique(DeviceCapability::OnboardProfiles);
+    }
+    if features.index_of(FeatureId::REPROG_CONTROLS_V4).is_some() {
+        push_unique(DeviceCapability::ProgrammableControls);
+    }
+    if features.index_of(FeatureId::COLOR_LEDS).is_some()
+        || features.index_of(FeatureId::RGB_EFFECTS).is_some()
+    {
+        push_unique(DeviceCapability::RgbLighting);
+    }
+    if features.index_of(FeatureId::BATTERY_STATUS).is_some()
+        || features.index_of(FeatureId::BATTERY_VOLTAGE).is_some()
+        || features.index_of(FeatureId::UNIFIED_BATTERY).is_some()
+        || features.index_of(FeatureId::ADC_MEASUREMENT).is_some()
+    {
+        push_unique(DeviceCapability::BatteryStatus);
+    }
+    if features.index_of(FeatureId::SIDETONE).is_some() {
+        push_unique(DeviceCapability::HeadsetSidetone);
+    }
+    caps
+}
+
+fn match_catalog_identity(
+    name: &str,
+    kind: DeviceKind,
+    usb_id: domain::UsbId,
+) -> Option<DeviceInfo> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("g915 x") {
+        return Some(DeviceCatalog::g915_x_lightspeed_tkl());
+    }
+    if lower.contains("g pro x") && kind == DeviceKind::Mouse {
+        return Some(DeviceCatalog::g_pro_x_lightspeed());
+    }
+    if lower.contains("g pro x") && kind == DeviceKind::Headset {
+        return Some(DeviceCatalog::g_pro_x_headset());
+    }
+    if !DeviceCatalog::is_shared_receiver_pid(usb_id) {
+        return DeviceCatalog::find_by_usb_id(usb_id);
+    }
+    None
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "device".to_string()
+    } else {
+        out
     }
 }

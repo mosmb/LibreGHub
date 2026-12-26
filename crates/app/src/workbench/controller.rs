@@ -30,8 +30,8 @@ use crate::workbench::renderer;
 
 /// Concrete transport backing one discovered peripheral entry.
 enum DeviceBackend {
-    Mock(DeviceSession<MockTransport>),
-    Live(DeviceSession<WindowsHidTransport>),
+    Mock(Box<DeviceSession<MockTransport>>),
+    Live(Box<DeviceSession<WindowsHidTransport>>),
 }
 
 impl DeviceBackend {
@@ -218,7 +218,7 @@ impl WorkbenchController {
             panel: mouse_panel,
             protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
             identity_pill: format!("USB VID:PID {}", mouse_info.usb_id),
-            backend: DeviceBackend::Mock(mouse_session),
+            backend: DeviceBackend::Mock(Box::new(mouse_session)),
         });
 
         let mut kb_session = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
@@ -269,7 +269,7 @@ impl WorkbenchController {
             panel: kb_panel,
             protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
             identity_pill: format!("USB VID:PID {}", kb_info.usb_id),
-            backend: DeviceBackend::Mock(kb_session),
+            backend: DeviceBackend::Mock(Box::new(kb_session)),
         });
 
         let mut hs_session = DeviceSession::new(MockTransport::g_pro_x_headset());
@@ -295,7 +295,7 @@ impl WorkbenchController {
             panel: hs_panel,
             protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
             identity_pill: format!("USB VID:PID {}", hs_info.usb_id),
-            backend: DeviceBackend::Mock(hs_session),
+            backend: DeviceBackend::Mock(Box::new(hs_session)),
         });
 
         self.selected_device_id = self.devices.first().map(|d| d.summary.id.clone());
@@ -362,7 +362,7 @@ impl WorkbenchController {
                     panel,
                     protocol_guard_label,
                     identity_pill: format!("USB VID:PID {}", info.usb_id),
-                    backend: DeviceBackend::Live(session),
+                    backend: DeviceBackend::Live(Box::new(session)),
                 });
             }
         }

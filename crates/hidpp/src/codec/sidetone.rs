@@ -1,4 +1,4 @@
-//! Headset `Sidetone` (`0x8300`) codec.
+//! Headset `Sidetone` (`0x8300`) codec using the hardware `0..=100` percentage scale.
 
 use domain::{DomainError, SidetoneLevel};
 
@@ -20,7 +20,7 @@ pub fn encode_get_sidetone(
     )
 }
 
-/// Decodes a `getSidetone` (`0x8300`) response into a validated [`SidetoneLevel`].
+/// Decodes a `getSidetone` (`0x8300` fn `0`) response (`0..=100`) into [`SidetoneLevel`].
 pub fn decode_sidetone(packet: &HidppPacket) -> Result<SidetoneLevel, DomainError> {
     packet.check_error()?;
     let raw = packet
@@ -28,10 +28,10 @@ pub fn decode_sidetone(packet: &HidppPacket) -> Result<SidetoneLevel, DomainErro
         .first()
         .copied()
         .ok_or_else(|| DomainError::InvalidPacket("missing sidetone byte".into()))?;
-    Ok(SidetoneLevel::from_raw_128(raw))
+    SidetoneLevel::new(raw.min(SidetoneLevel::MAX_PERCENT))
 }
 
-/// Encodes a `setSidetone` (`0x8300` fn `1`) request.
+/// Encodes a `setSidetone` (`0x8300` fn `1`) request using the `0..=100` hardware scale.
 pub fn encode_set_sidetone(
     device_index: u8,
     feature_index: u8,
@@ -43,6 +43,6 @@ pub fn encode_set_sidetone(
         feature_index,
         0x01,
         DEFAULT_SOFTWARE_ID,
-        &[level.to_raw_128()],
+        &[level.as_percent()],
     )
 }
