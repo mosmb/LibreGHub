@@ -1,17 +1,19 @@
-//! End-to-end raw-wire self-validation suite across 13 Logitech G profiles and safety scenarios.
+//! End-to-end raw-wire self-validation suite across 14 Logitech G profiles and safety scenarios.
 
 use std::fs;
 
 use data::{FileAutoSwitchStore, InMemoryAutoSwitchStore, InMemoryBackupStore};
 use domain::{
     AppProfileRule, AutoSwitchConfig, AutoSwitchStore, DeviceKind, DomainError, DpiStage,
-    LightingConfig, LightingEffect, OnboardProfile, PollingRate, RgbColor, SidetoneLevel, UsbId,
+    KeyLedColor, LightingConfig, LightingEffect, OnboardProfile, PerKeyLightingFrame, PerKeyPreset,
+    PollingRate, RgbColor, SidetoneLevel, UsbId,
 };
 use hid_windows::{
     classify_usb_device, RawWireFrame, VirtualHidBus, VirtualHidTransport, VirtualUsbDevice,
     WireChannel, DIRECT_DEVICE_INDEX,
 };
 use hidpp::codec::onboard_profiles::{verify_sector_crc, OnboardMode};
+use hidpp::codec::per_key_lighting::{scale_color, FN_COMMIT, FN_SET_KEYS_BIG, FN_SET_KEYS_SMALL};
 use hidpp::codec::root;
 use hidpp::{DeviceSession, FeatureId, HidTransport, ReportId};
 use win32_shell::tray_badge::{format_tray_tooltip, render_tray_icon_rgba};
@@ -41,7 +43,7 @@ pub struct SelfTestScenarioResult {
 /// Aggregate result returned by [`run_wire_self_test`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfTestReport {
-    /// Ordered results for all 13 self-test scenarios.
+    /// Ordered results for all 14 self-test scenarios.
     pub scenarios: Vec<SelfTestScenarioResult>,
 }
 
@@ -114,7 +116,7 @@ struct ProbeOutcome {
     frames: usize,
 }
 
-/// Runs all 13 deterministic raw-wire virtual HID bus self-validation scenarios.
+/// Runs all 14 deterministic raw-wire virtual HID bus self-validation scenarios.
 #[must_use]
 pub fn run_wire_self_test() -> SelfTestReport {
     let entries: Vec<(&str, &str, ScenarioFn)> = vec![
@@ -182,6 +184,11 @@ pub fn run_wire_self_test() -> SelfTestReport {
             "lot-a-auto-switch-hotplug-and-tray-badge",
             "Lot A: auto-switch dedup/restore, RO block, store round-trip, tray badge",
             scenario_lot_a_auto_switch_and_tray_badge,
+        ),
+        (
+            "lot-c-per-key-0x8081-and-cli",
+            "Lot C: 0x8081 per-key RGB raw-wire, RO 0 TX, and libreghub-cli E2E",
+            scenario_lot_c_per_key_0x8081_and_cli,
         ),
     ];
 
@@ -1435,4 +1442,222 @@ fn scenario_lot_a_auto_switch_and_tray_badge(ctx: &mut ScenarioCtx) -> Result<St
     )?;
 
     Ok("SL2 0x2202/0x8061 match, dedup (0 extra TX), restore, RO block (0 TX), store round-trip, 32x32 tray badge verified".into())
+}
+
+fn scenario_lot_c_per_key_0x8081_and_cli(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let mut bus = VirtualHidBus::new();
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+        UsbId::logitech(0xC547),
+        0xC300_0001,
+    ));
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+        UsbId::logitech(0xC545),
+        0xC300_0002,
+    ));
+    let ifaces = bus.enumerate_interfaces();
+    ctx.check(ifaces.len() == 2, "expected 2 virtual keyboard interfaces")?;
+
+    let mut rx_kb = VirtualReceiverFirmware::lightspeed_20b();
+    rx_kb.attach_slot(0x01, profiles::g915_x_lightspeed_tkl());
+    let mut session = DeviceSession::new(
+        VirtualHidTransport::open(&ifaces[0], 0x01, rx_kb).map_err(|e| e.to_string())?,
+    );
+    session.discover().map_err(|e| e.to_string())?;
+    let per_key_idx = session
+        .features()
+        .index_of(FeatureId::PER_KEY_LIGHTING)
+        .ok_or("G915 X TKL missing 0x8081 feature")?;
+
+    let accent = RgbColor::new(0x00, 0xE5, 0xFF);
+    let base = RgbColor::new(0x10, 0x14, 0x20);
+    let override_color = RgbColor::new(0xFF, 0x22, 0x44);
+    let brightness = 80u8;
+    let mut entries =
+        PerKeyLightingFrame::from_preset(PerKeyPreset::FpsWasdZqsd, accent, base, brightness)
+            .map_err(|e| e.to_string())?
+            .entries;
+    entries.push(KeyLedColor {
+        key_code: 0x29,
+        color: override_color,
+    });
+    let frame = PerKeyLightingFrame::new(entries, brightness).map_err(|e| e.to_string())?;
+
+    session.transport_mut().clear_recorded_exchanges();
+    session
+        .set_per_key_lighting(&frame)
+        .map_err(|e| e.to_string())?;
+
+    let exchanges = session.transport().recorded_exchanges();
+    let per_key_fn_ids: Vec<u8> = exchanges
+        .iter()
+        .filter(|ex| ex.tx.len() == 20 && ex.tx[2] == per_key_idx)
+        .map(|ex| (ex.tx[3] >> 4) & 0x0F)
+        .collect();
+    ctx.check(
+        per_key_fn_ids.contains(&FN_SET_KEYS_BIG),
+        "expected fn 0x06 big frame on 0x8081 wire",
+    )?;
+    ctx.check(
+        per_key_fn_ids.contains(&FN_SET_KEYS_SMALL),
+        "expected fn 0x01 small frame for singleton ESC override",
+    )?;
+    ctx.check(
+        per_key_fn_ids.last().copied() == Some(FN_COMMIT),
+        "expected fn 0x07 commit as final 0x8081 frame",
+    )?;
+
+    let rx = session.transport().responder();
+    let dev = rx.slot(0x01).ok_or("missing G915 X slot 0x01")?;
+    ctx.check(
+        dev.lighting_sw_control_active,
+        "expected 0x8071 SW control pre-flight",
+    )?;
+    ctx.check(
+        dev.per_key_commit_count == 1,
+        "expected exactly 1 per-key commit",
+    )?;
+    ctx.check(
+        rx.total_onboard_flash_writes == 0,
+        "0x8081 must emit 0 onboard flash writes",
+    )?;
+    ctx.check(
+        rx.total_set_mode_host_calls == 0,
+        "0x8081 must emit 0 setOnboardMode(Host) calls",
+    )?;
+    ctx.check(
+        rx.malformed_requests_rejected == 0,
+        "0x8081 emitted malformed wire frames",
+    )?;
+
+    let expected_accent = scale_color(accent, brightness);
+    let expected_base = scale_color(base, brightness);
+    let expected_override = scale_color(override_color, brightness);
+    for key in [0x1Au8, 0x04, 0x16, 0x07] {
+        ctx.check(
+            dev.per_key_leds.get(&key).copied()
+                == Some((expected_accent.r, expected_accent.g, expected_accent.b)),
+            &format!("WASD/ZQSD key 0x{key:02X} has wrong committed RGB"),
+        )?;
+    }
+    ctx.check(
+        dev.per_key_leds.get(&0x29).copied()
+            == Some((
+                expected_override.r,
+                expected_override.g,
+                expected_override.b,
+            )),
+        "override key ESC (0x29) has wrong committed RGB",
+    )?;
+    ctx.check(
+        dev.per_key_leds.get(&0x05).copied()
+            == Some((expected_base.r, expected_base.g, expected_base.b)),
+        "base key B (0x05) has wrong committed RGB",
+    )?;
+
+    let bad_small = hidpp::HidppPacket::new_exact(
+        ReportId::Long,
+        0x01,
+        per_key_idx,
+        FN_SET_KEYS_SMALL,
+        0x0A,
+        &[0x04, 1, 2, 3, 0x00, 9, 9, 9, 0xFF, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .map_err(|e| e.to_string())?;
+    let bad_small_resp = session
+        .transport_mut()
+        .exchange(&bad_small)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        matches!(
+            bad_small_resp.check_error(),
+            Err(DomainError::Protocol { code: 0x02, .. })
+        ),
+        "expected error 0x02 for atomic 0x00 key rejection in fn 0x01",
+    )?;
+
+    let bad_big = hidpp::HidppPacket::new_exact(
+        ReportId::Long,
+        0x01,
+        per_key_idx,
+        FN_SET_KEYS_BIG,
+        0x0A,
+        &[1, 2, 3, 0x04, 0x05, 0x00, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .map_err(|e| e.to_string())?;
+    let bad_big_resp = session
+        .transport_mut()
+        .exchange(&bad_big)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        matches!(
+            bad_big_resp.check_error(),
+            Err(DomainError::Protocol { code: 0x02, .. })
+        ),
+        "expected error 0x02 for atomic 0x00 key rejection in fn 0x06",
+    )?;
+    ctx.check(
+        session
+            .transport()
+            .responder()
+            .slot(0x01)
+            .is_some_and(|s| s.per_key_staging.is_empty()),
+        "atomic validation failure mutated 0x8081 staging buffer",
+    )?;
+    ctx.count_frames(session.transport());
+
+    let mut rx_ro = VirtualReceiverFirmware::lightspeed_20b();
+    rx_ro.attach_slot(0x01, profiles::g915_tkl());
+    let mut ro_session = DeviceSession::new(
+        VirtualHidTransport::open(&ifaces[1], 0x01, rx_ro).map_err(|e| e.to_string())?,
+    );
+    ro_session.discover().map_err(|e| e.to_string())?;
+    let forbidden = FeatureId(u16::from_be_bytes([0x00, 208]));
+    let _ = ro_session.write_feature_checked(forbidden, ReportId::Short, 0, &[1]);
+    ctx.check(
+        ro_session.is_read_only(),
+        "G915 TKL must latch read-only after forbidden feature attempt",
+    )?;
+    ro_session.transport_mut().clear_recorded_exchanges();
+    let ro_res = ro_session.set_per_key_lighting(&frame);
+    ctx.check(
+        matches!(ro_res, Err(DomainError::ReadOnlyMode { .. })),
+        "read-only G915 TKL must block set_per_key_lighting",
+    )?;
+    ctx.check(
+        ro_session.transport().recorded_exchanges().is_empty()
+            && ro_session.transport().responder().total_write_commands == 0,
+        "read-only G915 TKL emitted TX on blocked set_per_key_lighting",
+    )?;
+
+    let cli_cases: &[&[&str]] = &[
+        &["--mock", "list", "--json"],
+        &["--mock", "battery", "--json"],
+        &["--mock", "set-dpi", "1600", "--json"],
+        &["--mock", "set-polling", "4000", "--json"],
+        &["--mock", "set-rgb", "static", "#00FF88", "--json"],
+        &["--mock", "set-sidetone", "60", "--json"],
+        &["--mock", "set-keys", "--preset", "fps", "--json"],
+        &[
+            "--mock",
+            "set-keys",
+            "ZQSD=#00FFAA",
+            "ESC=#FF2244",
+            "--json",
+        ],
+    ];
+    for &argv in cli_cases {
+        let out = crate::cli::run_cli_args(argv);
+        ctx.check(
+            out.exit_code == 0,
+            &format!("CLI {argv:?} exited {}: {}", out.exit_code, out.stderr),
+        )?;
+        let parsed = data::parse_json(&out.stdout)
+            .map_err(|e| format!("CLI {argv:?} emitted invalid JSON: {e}"))?;
+        ctx.check(
+            parsed.get("ok").and_then(data::JsonValue::as_bool) == Some(true),
+            &format!("CLI {argv:?} missing ok=true"),
+        )?;
+    }
+
+    Ok("0x8081 fn 0x06/0x01/0x07 packing, 0x8071 SW control, atomic error 0x02, 0 flash writes, RO 0 TX, and 8 CLI JSON invocations verified".into())
 }

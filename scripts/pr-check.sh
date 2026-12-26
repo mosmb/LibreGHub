@@ -933,6 +933,11 @@ PY
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace
   cargo run --quiet --bin libreghub-probe -- --self-test
+  cargo run --quiet --bin libreghub-cli -- --mock list --json >/dev/null
+  cli_version="$(cargo run --quiet --bin libreghub-cli -- --version)"
+  if [[ "$cli_version" != *"0.2.0"* ]]; then
+    fail "Expected libreghub-cli --version to report 0.2.0, got: $cli_version"
+  fi
   if rustup target list --installed 2>/dev/null | grep -qx "x86_64-pc-windows-gnu"; then
     echo "Checking Windows cross-compile target (x86_64-pc-windows-gnu)."
     cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings

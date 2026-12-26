@@ -1,6 +1,8 @@
 //! Zero-dependency CLI argument parser and command model for `libreghub-cli`.
 
-use domain::{DpiStage, LightingEffect, PollingRate, RgbColor, SidetoneLevel};
+use domain::{
+    DpiStage, KeyLedColor, LightingEffect, PerKeyPreset, PollingRate, RgbColor, SidetoneLevel,
+};
 
 /// Exit code for successful command execution.
 pub const EXIT_OK: u8 = 0;
@@ -27,6 +29,10 @@ pub const MIN_RGB_PERIOD_MS: u16 = 100;
 pub const MAX_RGB_PERIOD_MS: u16 = 60_000;
 /// Default brightness percentage for active RGB effects when `--brightness` is omitted.
 pub const DEFAULT_RGB_BRIGHTNESS: u8 = 100;
+/// Default accent color for `set-keys` presets when `--accent` is omitted.
+pub const DEFAULT_PER_KEY_ACCENT: RgbColor = RgbColor::new(0x38, 0xBD, 0xF8);
+/// Default base color for `set-keys` presets when `--base` is omitted.
+pub const DEFAULT_PER_KEY_BASE: RgbColor = RgbColor::new(0x10, 0x14, 0x20);
 
 /// Lift-off distance (`LOD`) preset for `0x2202` optical sensors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +136,19 @@ pub enum CliCommand {
         /// Validated sidetone level.
         level: SidetoneLevel,
     },
+    /// Apply live RAM-only per-key RGB lighting (`0x8081`).
+    SetKeys {
+        /// Optional built-in layout preset.
+        preset: Option<PerKeyPreset>,
+        /// Optional base color applied to non-highlighted matrix keys.
+        base: Option<RgbColor>,
+        /// Optional accent color applied to preset-highlighted keys.
+        accent: Option<RgbColor>,
+        /// Optional brightness override (`0..=100`).
+        brightness: Option<u8>,
+        /// Explicit `KEY=#RRGGBB` overrides applied on top of preset/base.
+        overrides: Vec<KeyLedColor>,
+    },
 }
 
 /// Structured error returned by argument parsing.
@@ -172,6 +191,11 @@ COMMANDS:
                                           cycle [--period <ms>]
                                         Options: --brightness <0..=100> --zone <u8>
   set-sidetone <0..=100>                Set headset microphone sidetone percentage
+  set-keys [options] [KEY=#RRGGBB ...]  Apply live RAM-only per-key RGB (0x8081):
+                                        Options: --preset <off|fps|moba|arrows>
+                                                 --base <#RRGGBB> --accent <#RRGGBB>
+                                                 --brightness <0..=100>
+                                        Groups: WASD, ZQSD, ARROWS, FKEYS, MODIFIERS
 
 EXIT CODES:
   0  Success
@@ -213,6 +237,9 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
     let mut period_ms: Option<u16> = None;
     let mut brightness: Option<u8> = None;
     let mut zone: Option<u8> = None;
+    let mut preset: Option<PerKeyPreset> = None;
+    let mut base: Option<RgbColor> = None;
+    let mut accent: Option<RgbColor> = None;
     let mut positionals: Vec<&str> = Vec::new();
 
     let mut idx = 0usize;
@@ -272,6 +299,21 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                 .parse::<u8>()
                 .map_err(|_| err(format!("invalid --zone value '{val}' (expected 0..=255)")))?;
             zone = Some(parsed);
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--preset").map_err(err)? {
+            if preset.is_some() {
+                return Err(err("--preset may only be specified once".to_string()));
+            }
+            preset = Some(PerKeyPreset::parse_slug(val).map_err(|e| err(e.to_string()))?);
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--base").map_err(err)? {
+            if base.is_some() {
+                return Err(err("--base may only be specified once".to_string()));
+            }
+            base = Some(RgbColor::parse_hex(val).map_err(|e| err(e.to_string()))?);
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--accent").map_err(err)? {
+            if accent.is_some() {
+                return Err(err("--accent may only be specified once".to_string()));
+            }
+            accent = Some(RgbColor::parse_hex(val).map_err(|e| err(e.to_string()))?);
         } else if token.starts_with('-') {
             return Err(err(format!("unknown flag '{token}'")));
         } else {
@@ -304,8 +346,11 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
     };
     let rest = &positionals[1..];
 
+    let has_per_key_flags = preset.is_some() || base.is_some() || accent.is_some();
+
     let command = match subcmd {
         "list" => {
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             reject_unexpected_flags(
                 subcmd,
                 lod.is_some(),
@@ -320,6 +365,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             CliCommand::List
         }
         "battery" => {
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             reject_unexpected_flags(
                 subcmd,
                 lod.is_some(),
@@ -337,6 +383,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             CliCommand::Battery
         }
         "set-dpi" => {
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             reject_unexpected_flags(
                 subcmd,
                 false,
@@ -354,6 +401,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             CliCommand::SetDpi { dpi_x, dpi_y, lod }
         }
         "set-polling" => {
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             reject_unexpected_flags(
                 subcmd,
                 lod.is_some(),
@@ -377,6 +425,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             CliCommand::SetPolling { rate }
         }
         "set-profile" => {
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             reject_unexpected_flags(
                 subcmd,
                 lod.is_some(),
@@ -404,6 +453,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             CliCommand::SetProfile { slot }
         }
         "set-rgb" => {
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             if lod.is_some() {
                 return Err(err("--lod is only valid with `set-dpi`".to_string()));
             }
@@ -415,6 +465,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             }
         }
         "set-sidetone" => {
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             reject_unexpected_flags(
                 subcmd,
                 lod.is_some(),
@@ -429,6 +480,29 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             let pct = parse_percent(rest[0], "sidetone").map_err(err)?;
             let level = SidetoneLevel::new(pct).map_err(|e| err(e.to_string()))?;
             CliCommand::SetSidetone { level }
+        }
+        "set-keys" => {
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                false,
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            let overrides = parse_key_overrides(rest).map_err(err)?;
+            if preset.is_none() && overrides.is_empty() {
+                return Err(err(
+                    "usage: set-keys [--preset off|fps|moba|arrows] [--base <#RRGGBB>] [--accent <#RRGGBB>] [--brightness <0..=100>] [KEY=#RRGGBB ...]".to_string(),
+                ));
+            }
+            CliCommand::SetKeys {
+                preset,
+                base,
+                accent,
+                brightness,
+                overrides,
+            }
         }
         other => {
             return Err(err(format!(
@@ -486,6 +560,37 @@ fn reject_unexpected_flags(
         return Err(format!("--zone is not valid with `{subcmd}`"));
     }
     Ok(())
+}
+
+fn reject_per_key_flags(subcmd: &str, has_per_key_flags: bool) -> Result<(), String> {
+    if has_per_key_flags {
+        return Err(format!(
+            "--preset, --base, and --accent are only valid with `set-keys`, not `{subcmd}`"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_key_overrides(tokens: &[&str]) -> Result<Vec<KeyLedColor>, String> {
+    let mut entries = Vec::new();
+    for &token in tokens {
+        let Some((lhs, rhs)) = token.split_once('=') else {
+            return Err(format!(
+                "invalid key override '{token}' (expected KEY=#RRGGBB)"
+            ));
+        };
+        if rhs.contains('=') {
+            return Err(format!(
+                "invalid key override '{token}' (expected single '=')"
+            ));
+        }
+        let color = RgbColor::parse_hex(rhs).map_err(|e| e.to_string())?;
+        let key_codes = domain::parse_key_selector(lhs).map_err(|e| e.to_string())?;
+        for key_code in key_codes {
+            entries.push(KeyLedColor::new(key_code, color).map_err(|e| e.to_string())?);
+        }
+    }
+    Ok(entries)
 }
 
 fn parse_dpi(raw: &str) -> Result<(u16, u16), String> {

@@ -5,7 +5,7 @@ use app::cli::{
     LodLevel, MockCliBackend, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE,
 };
 use data::{parse_json, JsonValue};
-use domain::{LightingEffect, PollingRate, RgbColor, SidetoneLevel};
+use domain::{LightingEffect, PerKeyPreset, PollingRate, RgbColor, SidetoneLevel};
 use hidpp::{codec::onboard_profiles::OnboardMode, DeviceSession, FeatureId, MockTransport};
 
 fn parse_ok_json(stdout: &str) -> JsonValue {
@@ -655,6 +655,150 @@ fn set_dpi_asymmetric_rejected_and_symmetric_encodes_zero_y_when_no_independent_
     let payload = write_pkts[0].payload();
     assert_eq!(payload[0], 0x00);
     assert_eq!(&payload[1..3], &1600u16.to_be_bytes());
-    assert_eq!(&payload[3..5], &[0x00, 0x00]);
+    assert_eq!(payload[3..5], [0x00, 0x00]);
     assert_eq!(payload[5], LodLevel::Low.as_wire_byte());
+}
+
+#[test]
+fn set_keys_parses_presets_bases_and_group_overrides_and_enforces_safety() {
+    let parsed_preset = parse_args(&[
+        "set-keys",
+        "--preset",
+        "moba",
+        "--accent",
+        "#FF3B5C",
+        "--base",
+        "#10121C",
+        "--brightness",
+        "80",
+    ])
+    .unwrap();
+    assert_eq!(
+        parsed_preset.command,
+        CliCommand::SetKeys {
+            preset: Some(PerKeyPreset::MobaQwer),
+            base: Some(RgbColor::new(0x10, 0x12, 0x1C)),
+            accent: Some(RgbColor::new(0xFF, 0x3B, 0x5C)),
+            brightness: Some(80),
+            overrides: Vec::new(),
+        }
+    );
+
+    let parsed_overrides = parse_args(&[
+        "set-keys",
+        "WASD=#00FFAA",
+        "ESC=#FF2244",
+        "0x2C=#FFFFFF",
+        "--base",
+        "#101420",
+    ])
+    .unwrap();
+    match parsed_overrides.command {
+        CliCommand::SetKeys {
+            preset,
+            base,
+            overrides,
+            ..
+        } => {
+            assert!(preset.is_none());
+            assert_eq!(base, Some(RgbColor::new(0x10, 0x14, 0x20)));
+            assert_eq!(overrides.len(), 6);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    for invalid in [
+        &["set-keys"][..],
+        &["set-keys", "--base", "#101420"][..],
+        &["set-keys", "NOT_A_KEY=#FF0000"][..],
+        &["set-keys", "0x00=#FF0000"][..],
+        &["set-keys", "0xFF=#FF0000"][..],
+        &["set-keys", "WASD=nothex"][..],
+        &["set-keys", "--preset", "bogus"][..],
+        &["set-keys", "--preset", "fps", "--lod", "low"][..],
+        &["set-rgb", "off", "--preset", "fps"][..],
+    ] {
+        let out = run_cli_args(invalid);
+        assert_eq!(out.exit_code, EXIT_USAGE, "expected exit 2 for {invalid:?}");
+    }
+
+    let fps_out = run_cli_args(&["--mock", "set-keys", "--preset", "fps", "--json"]);
+    assert_eq!(fps_out.exit_code, EXIT_OK);
+    let fps_json = parse_ok_json(&fps_out.stdout);
+    assert_eq!(
+        fps_json.get("command").and_then(JsonValue::as_str),
+        Some("set-keys")
+    );
+    assert_eq!(
+        fps_json.get("device").and_then(JsonValue::as_str),
+        Some("g915-x-lightspeed-tkl")
+    );
+    assert_eq!(
+        fps_json.get("preset").and_then(JsonValue::as_str),
+        Some("fps-wasd-zqsd")
+    );
+    assert_eq!(
+        fps_json.get("applied").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        fps_json
+            .get("key_count")
+            .and_then(JsonValue::as_i64)
+            .unwrap()
+            > 10
+    );
+
+    let custom_out = run_cli_args(&[
+        "--mock",
+        "set-keys",
+        "ZQSD=#00FFAA",
+        "0x2C=#FFFFFF",
+        "--brightness",
+        "75",
+        "--json",
+    ]);
+    assert_eq!(custom_out.exit_code, EXIT_OK);
+    let custom_json = parse_ok_json(&custom_out.stdout);
+    assert_eq!(custom_json.get("preset"), Some(&JsonValue::Null));
+    assert_eq!(
+        custom_json.get("key_count").and_then(JsonValue::as_i64),
+        Some(5)
+    );
+    assert_eq!(
+        custom_json.get("brightness").and_then(JsonValue::as_i64),
+        Some(75)
+    );
+
+    let kb = MockTransport::g915_x_lightspeed_tkl();
+    let per_key_idx = feature_index_of(&kb, FeatureId::PER_KEY_LIGHTING).unwrap();
+    let onboard_idx = feature_index_of(&kb, FeatureId::ONBOARD_PROFILES).unwrap();
+    let rgb_idx = feature_index_of(&kb, FeatureId::RGB_EFFECTS).unwrap();
+    let mut kb_backend = MockCliBackend::from_sessions("mock", vec![DeviceSession::new(kb)]);
+    kb_backend.clear_recorded_requests(0);
+    let opts = parse_args(&["set-keys", "--preset", "fps", "--json"]).unwrap();
+    let kb_out = execute_cli(&opts, &mut kb_backend);
+    assert_eq!(kb_out.exit_code, EXIT_OK);
+    let reqs = kb_backend.recorded_requests(0).unwrap();
+    assert_eq!(count_onboard_flash_writes(reqs, onboard_idx), 0);
+    assert!(reqs
+        .iter()
+        .any(|p| p.feature_index() == rgb_idx && p.function_id() == 0x05));
+    assert!(reqs
+        .iter()
+        .any(|p| p.feature_index() == per_key_idx && p.function_id() == 0x07));
+
+    let mut ro_backend =
+        MockCliBackend::from_sessions("mock", vec![DeviceSession::new(read_only_mock_keyboard())]);
+    ro_backend.clear_recorded_requests(0);
+    let opts = parse_args(&["set-keys", "--preset", "fps", "--json"]).unwrap();
+    let ro_out = execute_cli(&opts, &mut ro_backend);
+    assert_eq!(ro_out.exit_code, EXIT_RUNTIME);
+    assert_eq!(ro_backend.recorded_requests(0).unwrap().len(), 0);
+
+    let no_per_key = run_cli_args(&[
+        "--mock", "--device", "mouse", "set-keys", "--preset", "fps", "--json",
+    ]);
+    assert_eq!(no_per_key.exit_code, EXIT_RUNTIME);
+    assert!(parse_err_json(&no_per_key.stdout).contains("does not support"));
 }
