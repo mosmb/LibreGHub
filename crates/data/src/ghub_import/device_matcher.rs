@@ -21,10 +21,34 @@ struct DeviceRule {
     device_kind: DeviceKind,
     name_patterns: &'static [&'static str],
     exact_names: &'static [&'static str],
+    kind_exact_names: &'static [&'static str],
+    compound_all: &'static [&'static str],
+    compound_none: &'static [&'static str],
     exact_pids: &'static [&'static str],
 }
 
-// Ordered most-specific first so prefixes never shadow more specific models.
+impl DeviceRule {
+    fn matches(&self, norm: &str, expected_kind: Option<DeviceKind>) -> bool {
+        if let Some(kind) = expected_kind {
+            if self.device_kind != kind {
+                return false;
+            }
+        }
+        if self.name_patterns.iter().any(|pat| norm.contains(pat))
+            || self.exact_names.contains(&norm)
+            || self.exact_pids.contains(&norm)
+        {
+            return true;
+        }
+        if expected_kind == Some(self.device_kind) && self.kind_exact_names.contains(&norm) {
+            return true;
+        }
+        !self.compound_all.is_empty()
+            && self.compound_all.iter().all(|tok| norm.contains(tok))
+            && self.compound_none.iter().all(|tok| !norm.contains(tok))
+    }
+}
+
 const DEVICE_RULES: &[DeviceRule] = &[
     DeviceRule {
         device_id: "g-pro-x-superlight-2",
@@ -32,6 +56,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Mouse,
         name_patterns: &["gproxsuperlight2", "proxsuperlight2", "prox2superlight"],
         exact_names: &[],
+        kind_exact_names: &["logitechgprox2", "gprox2", "prox2"],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c09b"],
     },
     DeviceRule {
@@ -40,7 +67,21 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Headset,
         name_patterns: &["gprox2lightspeed", "prox2lightspeed", "gprox2", "prox2"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &["prox2", "headset"],
+        compound_none: &["superlight"],
         exact_pids: &["0af7"],
+    },
+    DeviceRule {
+        device_id: "g-pro-x-headset",
+        device_name: "Logitech G PRO X",
+        device_kind: DeviceKind::Headset,
+        name_patterns: &["gproxheadset", "proxheadset"],
+        exact_names: &["logitechgprox", "gprox", "prox"],
+        kind_exact_names: &[],
+        compound_all: &["prox", "headset"],
+        compound_none: &["prox2", "superlight"],
+        exact_pids: &["0aaa", "0aa7", "0aba"],
     },
     DeviceRule {
         device_id: "g-pro-x-lightspeed",
@@ -55,6 +96,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
             "proxwireless",
         ],
         exact_names: &[],
+        kind_exact_names: &["logitechgprox", "gprox", "prox"],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c094", "c547", "c54d"],
     },
     DeviceRule {
@@ -63,6 +107,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Mouse,
         name_patterns: &["gprowireless", "prowireless"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c088"],
     },
     DeviceRule {
@@ -71,14 +118,20 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Mouse,
         name_patterns: &["g502xplus"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c095"],
     },
     DeviceRule {
         device_id: "g502-x-lightspeed",
         device_name: "Logitech G502 X LIGHTSPEED",
         device_kind: DeviceKind::Mouse,
-        name_patterns: &["g502xlightspeed"],
+        name_patterns: &["g502xlightspeed", "g502xwireless"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c098"],
     },
     DeviceRule {
@@ -87,6 +140,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Mouse,
         name_patterns: &["g502x"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c099"],
     },
     DeviceRule {
@@ -95,6 +151,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Mouse,
         name_patterns: &["g502lightspeed"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c08d"],
     },
     DeviceRule {
@@ -103,6 +162,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Mouse,
         name_patterns: &["g502hero"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c08b"],
     },
     DeviceRule {
@@ -111,6 +173,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Mouse,
         name_patterns: &["g305lightspeed", "g305"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c53f"],
     },
     DeviceRule {
@@ -119,6 +184,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Mouse,
         name_patterns: &["g303shroudedition", "g303shroud", "g303"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c097"],
     },
     DeviceRule {
@@ -127,6 +195,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Mouse,
         name_patterns: &["g703herolightspeed", "g703hero", "g703lightspeed", "g703"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c090", "c087"],
     },
     DeviceRule {
@@ -135,6 +206,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Mouse,
         name_patterns: &["g903herolightspeed", "g903hero", "g903lightspeed", "g903"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c091", "c086"],
     },
     DeviceRule {
@@ -143,6 +217,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Mouse,
         name_patterns: &["g203lightsync", "g203"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c092", "c09d", "c084"],
     },
     DeviceRule {
@@ -151,6 +228,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Mouse,
         name_patterns: &["g403hero", "g403"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c08f"],
     },
     DeviceRule {
@@ -159,6 +239,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Keyboard,
         name_patterns: &["g915xlightspeedtkl", "g915xtkl"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &["g915x", "tkl"],
+        compound_none: &[],
         exact_pids: &["c357", "c54b"],
     },
     DeviceRule {
@@ -167,6 +250,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Keyboard,
         name_patterns: &["g915xlightspeed", "g915x"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c356"],
     },
     DeviceRule {
@@ -175,6 +261,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Keyboard,
         name_patterns: &["g915tkllightspeed", "g915lightspeedtkl", "g915tkl"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &["g915", "tkl"],
+        compound_none: &["g915x"],
         exact_pids: &["c343", "c545"],
     },
     DeviceRule {
@@ -183,6 +272,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Keyboard,
         name_patterns: &["g915lightspeed", "g915"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c33e", "c541"],
     },
     DeviceRule {
@@ -191,6 +283,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Keyboard,
         name_patterns: &["g515lightspeedtkl", "g515tkl", "g515"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c355"],
     },
     DeviceRule {
@@ -199,6 +294,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Keyboard,
         name_patterns: &["g815rgbmechanical", "g815rgb", "g815"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c33f"],
     },
     DeviceRule {
@@ -207,6 +305,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Keyboard,
         name_patterns: &["gprokeyboard", "gprotenkeyless", "gprotkl"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["c339"],
     },
     DeviceRule {
@@ -215,6 +316,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Headset,
         name_patterns: &["g733lightspeed", "g733"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["0ab5", "0afe", "0b1f"],
     },
     DeviceRule {
@@ -223,6 +327,9 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Headset,
         name_patterns: &["g535lightspeed", "g535"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["0ac4"],
     },
     DeviceRule {
@@ -231,15 +338,10 @@ const DEVICE_RULES: &[DeviceRule] = &[
         device_kind: DeviceKind::Headset,
         name_patterns: &["g935wireless", "g935"],
         exact_names: &[],
+        kind_exact_names: &[],
+        compound_all: &[],
+        compound_none: &[],
         exact_pids: &["0a87"],
-    },
-    DeviceRule {
-        device_id: "g-pro-x-headset",
-        device_name: "Logitech G PRO X",
-        device_kind: DeviceKind::Headset,
-        name_patterns: &["gproxheadset", "proxheadset"],
-        exact_names: &["logitechgprox", "gprox", "prox"],
-        exact_pids: &["0aaa", "0aa7", "0aba"],
     },
 ];
 
@@ -248,13 +350,11 @@ const DEVICE_RULES: &[DeviceRule] = &[
 pub fn match_ghub_device(raw_model: Option<&str>, raw_type: Option<&str>) -> MatchedDevice {
     let model = raw_model.unwrap_or("").trim();
     let norm = normalize_key(model);
+    let expected_kind = infer_kind(&norm, raw_type);
 
     if !norm.is_empty() {
         for rule in DEVICE_RULES {
-            if rule.name_patterns.iter().any(|pat| norm.contains(pat))
-                || rule.exact_names.contains(&norm.as_str())
-                || rule.exact_pids.contains(&norm.as_str())
-            {
+            if rule.matches(&norm, expected_kind) {
                 return MatchedDevice {
                     device_id: rule.device_id.into(),
                     device_name: rule.device_name.into(),
@@ -265,7 +365,6 @@ pub fn match_ghub_device(raw_model: Option<&str>, raw_type: Option<&str>) -> Mat
         }
     }
 
-    let kind = infer_kind(&norm, raw_type);
     let slug = sanitize_slug(model);
     let (device_id, device_name) = if slug.is_empty() {
         ("generic-logitech-g".into(), "Logitech G Device".into())
@@ -281,7 +380,7 @@ pub fn match_ghub_device(raw_model: Option<&str>, raw_type: Option<&str>) -> Mat
     MatchedDevice {
         device_id,
         device_name,
-        device_kind: kind,
+        device_kind: expected_kind,
         is_unknown: true,
     }
 }

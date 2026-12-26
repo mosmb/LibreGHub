@@ -98,6 +98,7 @@ fn device_catalog_supports_all_26_verified_models_and_round_trip_lookups() {
     for (wpid, expected_id) in [
         ("4093", "g-pro-x-lightspeed"),
         ("409300000000", "g-pro-x-lightspeed"),
+        ("40A9", "g-pro-x-superlight-2"),
         ("4079", "g-pro-wireless"),
         ("4099", "g502-x-plus"),
         ("409f", "g502-x-lightspeed"),
@@ -109,11 +110,13 @@ fn device_catalog_supports_all_26_verified_models_and_round_trip_lookups() {
         ("4067", "g903-hero"),
         ("408E", "g915-tkl"),
         ("40B4", "g515-lightspeed-tkl"),
-        ("B378", "g915-x-lightspeed-tkl"),
+        ("40B5", "g915-x-lightspeed"),
+        ("40B6", "g915-x-lightspeed-tkl"),
     ] {
         let matched = DeviceCatalog::find_by_model_id_hex(wpid).expect("wpid lookup");
         assert_eq!(matched.id, expected_id, "WPID {wpid}");
     }
+    assert!(DeviceCatalog::find_by_model_id_hex("B378").is_none());
     assert!(DeviceCatalog::find_by_model_id_hex("0000").is_none());
     assert!(DeviceCatalog::find_by_model_id_hex("ZZ").is_none());
 
@@ -123,17 +126,46 @@ fn device_catalog_supports_all_26_verified_models_and_round_trip_lookups() {
         ("G502 HERO", "g502-hero"),
         ("G502 X", "g502-x"),
         ("G502 X LIGHTSPEED", "g502-x-lightspeed"),
+        ("G502 X Wireless", "g502-x-lightspeed"),
         ("G502 X PLUS", "g502-x-plus"),
         ("G915", "g915-lightspeed"),
         ("G915 TKL", "g915-tkl"),
         ("G915 X", "g915-x-lightspeed"),
         ("G915 X LIGHTSPEED TKL", "g915-x-lightspeed-tkl"),
+        ("G915 X LS TKL", "g915-x-lightspeed-tkl"),
+        ("G915 X Wireless TKL", "g915-x-lightspeed-tkl"),
         ("G PRO X", "g-pro-x-headset"),
+        ("PRO X Wireless Gaming Headset", "g-pro-x-headset"),
         ("PRO X 2 LIGHTSPEED", "g-pro-x-2-lightspeed"),
     ] {
         let matched = DeviceCatalog::find_by_name(name).expect("name disambiguation");
         assert_eq!(matched.id, expected_id, "name '{name}'");
     }
+
+    assert_eq!(
+        DeviceCatalog::find_by_name_and_kind("PRO X", Some(domain::DeviceKind::Mouse))
+            .unwrap()
+            .id,
+        "g-pro-x-lightspeed"
+    );
+    assert_eq!(
+        DeviceCatalog::find_by_name_and_kind("PRO X", Some(domain::DeviceKind::Headset))
+            .unwrap()
+            .id,
+        "g-pro-x-headset"
+    );
+    assert_eq!(
+        DeviceCatalog::find_by_name_and_kind("PRO X 2", Some(domain::DeviceKind::Mouse))
+            .unwrap()
+            .id,
+        "g-pro-x-superlight-2"
+    );
+    assert_eq!(
+        DeviceCatalog::find_by_name_and_kind("PRO X 2", Some(domain::DeviceKind::Headset))
+            .unwrap()
+            .id,
+        "g-pro-x-2-lightspeed"
+    );
 
     let pro_x_2 = DeviceCatalog::find_by_usb_id(UsbId::logitech(0x0AF7)).expect("G PRO X 2");
     assert_eq!(pro_x_2.id, "g-pro-x-2-lightspeed");

@@ -715,13 +715,14 @@ fn probes_direct_receiver_and_headset_dongle_indices_without_aborting() {
     assert_eq!(recv_order, vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xFF]);
 
     for pid in [
-        0x0ABA, 0x0AB5, 0x0AFE, 0x0B1F, 0x0AC4, 0x0A87, 0x0AF7, 0x0AFB, 0x0AFC,
+        0x0ABA, 0x0AB5, 0x0AFE, 0x0B1F, 0x0AC4, 0x0A87, 0x0AF7, 0x0AFB,
     ] {
         let dongle = UsbId::logitech(pid);
         assert!(is_receiver_usb_id(dongle));
         assert!(!is_shared_receiver_usb_id(dongle));
         assert_eq!(candidate_device_indices(dongle), vec![0xFF, 0x01, 0x02]);
     }
+    assert!(!is_receiver_usb_id(UsbId::logitech(0x0AFC)));
 
     let direct_order = candidate_device_indices(direct_headset);
     assert_eq!(direct_order[0], DIRECT_DEVICE_INDEX);
@@ -808,6 +809,10 @@ fn classifies_verified_and_uncataloged_receivers_and_direct_devices_safely() {
     let pro_x_2 = classify_usb_device(UsbId::logitech(0x0AF7));
     assert_eq!(pro_x_2.id, "g-pro-x-2-lightspeed");
     assert!(pro_x_2.read_only_reason.is_some());
+
+    let uncataloged_headset = classify_usb_device(UsbId::logitech(0x0AFB));
+    assert_eq!(uncataloged_headset.kind, DeviceKind::Headset);
+    assert!(uncataloged_headset.read_only_reason.is_some());
 
     let unknown = classify_usb_device(UsbId::logitech(0xC0FF));
     assert!(unknown.read_only_reason.is_some());
