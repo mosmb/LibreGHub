@@ -235,9 +235,13 @@ impl<R: VirtualHidResponder> VirtualHidTransport<R> {
         if is_shared_receiver_usb_id(collection.usb_id) {
             device_info.id = format!("{}-slot-{device_index:02x}", device_info.id);
         }
-        let sibling_short_caps = collection
-            .sibling_short_caps
-            .filter(|caps| collection_matches_hidpp(collection.usb_id, *caps));
+        let sibling_short_caps = if collection.sibling_short_path.is_some() {
+            collection
+                .sibling_short_caps
+                .filter(|caps| collection_matches_hidpp(collection.usb_id, *caps))
+        } else {
+            None
+        };
         Ok(Self {
             device_info,
             device_index,
@@ -349,7 +353,17 @@ fn exchange_once_wire<R: VirtualHidResponder>(
     request: &HidppPacket,
 ) -> Result<HidppPacket, DomainError> {
     let padded = encode_padded_output_report(request, caps.output_report_len)?;
-    let rx_frames = responder.handle_output_report(&padded)?;
+    let rx_frames = match responder.handle_output_report(&padded) {
+        Ok(frames) => frames,
+        Err(err) => {
+            log.push(WireExchangeRecord {
+                tx: padded,
+                rx_frames: Vec::new(),
+                sleeps_ms: Vec::new(),
+            });
+            return Err(err);
+        }
+    };
     let mut matched = None;
     for frame in &rx_frames {
         let expected_len = match frame.channel {

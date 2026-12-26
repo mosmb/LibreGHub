@@ -883,6 +883,22 @@ fn scenario_headset_gprox2_centurion(ctx: &mut ScenarioCtx) -> Result<String, St
     let mut rx = VirtualReceiverFirmware::lightspeed_20b();
     rx.attach_slot(DIRECT_DEVICE_INDEX, profiles::g_pro_x_2_centurion_headset());
 
+    let ProbeOutcome {
+        found,
+        rx,
+        sleeps: probe_sleeps,
+        frames: probe_frames,
+    } = open_and_probe(&iface, rx)?;
+    ctx.frames += probe_frames;
+    ctx.check(
+        found.is_empty(),
+        "Centurion-only device must not answer HID++ probe",
+    )?;
+    ctx.check(
+        probe_sleeps.is_empty(),
+        "Centurion-only probe must perform 0 sleeps",
+    )?;
+
     let mut session = DeviceSession::new(
         VirtualHidTransport::open(&iface, DIRECT_DEVICE_INDEX, rx).map_err(|e| e.to_string())?,
     );
@@ -895,17 +911,30 @@ fn scenario_headset_gprox2_centurion(ctx: &mut ScenarioCtx) -> Result<String, St
         session.is_read_only(),
         "Centurion-only session must latch read-only",
     )?;
+    let tx_after_discover = session.transport().recorded_exchanges().len();
+    ctx.check(
+        tx_after_discover == 1,
+        "expected exactly 1 timed-out ping TX during discover",
+    )?;
     let write_res = session.set_sidetone(SidetoneLevel::new(50).map_err(|e| e.to_string())?);
     ctx.check(
         matches!(write_res, Err(DomainError::ReadOnlyMode { .. })),
         "write must be blocked",
     )?;
     ctx.check(
+        session.transport().recorded_exchanges().len() == tx_after_discover,
+        "blocked set_sidetone emitted raw TX frame",
+    )?;
+    ctx.check(
         session.transport().responder().total_write_commands == 0,
         "expected 0 write frames",
     )?;
+    ctx.check(
+        session.transport().responder().malformed_requests_rejected == 0,
+        "malformed wire requests sent",
+    )?;
     ctx.count_frames(session.transport());
-    Ok("G PRO X 2 (0x0AF7) latched read-only with 0 write frames".into())
+    Ok("G PRO X 2 (0x0AF7) silent probe, timed-out ping, latched RO, 0 write TX".into())
 }
 
 fn scenario_chaos_fault_injection(ctx: &mut ScenarioCtx) -> Result<String, String> {
@@ -939,6 +968,7 @@ fn scenario_chaos_fault_injection(ctx: &mut ScenarioCtx) -> Result<String, Strin
         session.transport().total_sleeps_ms() == vec![40],
         "expected [40] sleep-wake backoff",
     )?;
+    ctx.count_frames(session.transport());
 
     session.transport_mut().clear_recorded_exchanges();
     session
@@ -998,8 +1028,16 @@ fn scenario_safety_guards_and_ro_probe(ctx: &mut ScenarioCtx) -> Result<String, 
         "corrupt CRC must fail closed",
     )?;
     ctx.check(
+        backups.all_backups().is_empty(),
+        "corrupt CRC must not save a backup",
+    )?;
+    ctx.check(
         s_crc.transport().responder().total_onboard_flash_writes == 0,
         "corrupt CRC wrote flash",
+    )?;
+    ctx.check(
+        s_crc.transport().responder().malformed_requests_rejected == 0,
+        "corrupt CRC scenario sent malformed wire request",
     )?;
     ctx.count_frames(s_crc.transport());
 
@@ -1009,22 +1047,52 @@ fn scenario_safety_guards_and_ro_probe(ctx: &mut ScenarioCtx) -> Result<String, 
         VirtualHidTransport::open(&iface, 0x01, rx_dfu).map_err(|e| e.to_string())?,
     );
     s_dfu.discover().map_err(|e| e.to_string())?;
+    let dfu_tx_before = s_dfu.transport().recorded_exchanges().len();
     let bootloader_fid = FeatureId(u16::from_be_bytes([0x00, 208]));
     let dfu_res = s_dfu.write_feature_checked(bootloader_fid, ReportId::Short, 0, &[0x01]);
     ctx.check(
         matches!(dfu_res, Err(DomainError::ReadOnlyMode { .. })),
         "bootloader feature ID must fail closed",
     )?;
-    let unk_res = s_dfu.write_feature_checked(FeatureId(0xDEAD), ReportId::Short, 0, &[0x01]);
+    ctx.check(
+        s_dfu.transport().recorded_exchanges().len() == dfu_tx_before,
+        "bootloader feature ID emitted raw TX frame",
+    )?;
+    ctx.check(
+        s_dfu.transport().responder().total_write_commands == 0,
+        "bootloader feature ID emitted write bytes",
+    )?;
+    ctx.check(
+        s_dfu.transport().responder().malformed_requests_rejected == 0,
+        "bootloader scenario sent malformed wire request",
+    )?;
+    ctx.count_frames(s_dfu.transport());
+
+    let mut rx_unk = VirtualReceiverFirmware::lightspeed_20b();
+    rx_unk.attach_slot(0x01, profiles::g_pro_x_superlight());
+    let mut s_unk = DeviceSession::new(
+        VirtualHidTransport::open(&iface, 0x01, rx_unk).map_err(|e| e.to_string())?,
+    );
+    s_unk.discover().map_err(|e| e.to_string())?;
+    let unk_tx_before = s_unk.transport().recorded_exchanges().len();
+    let unk_res = s_unk.write_feature_checked(FeatureId(0xDEAD), ReportId::Short, 0, &[0x01]);
     ctx.check(
         matches!(unk_res, Err(DomainError::ReadOnlyMode { .. })),
         "unknown 0xDEAD must fail closed",
     )?;
     ctx.check(
-        s_dfu.transport().responder().total_write_commands == 0,
-        "blocked IDs emitted write bytes",
+        s_unk.transport().recorded_exchanges().len() == unk_tx_before,
+        "unknown 0xDEAD emitted raw TX frame",
     )?;
-    ctx.count_frames(s_dfu.transport());
+    ctx.check(
+        s_unk.transport().responder().total_write_commands == 0,
+        "unknown 0xDEAD emitted write bytes",
+    )?;
+    ctx.check(
+        s_unk.transport().responder().malformed_requests_rejected == 0,
+        "unknown 0xDEAD scenario sent malformed wire request",
+    )?;
+    ctx.count_frames(s_unk.transport());
 
     let bolt_info = classify_usb_device(UsbId::logitech(0xC548));
     ctx.check(
@@ -1037,49 +1105,71 @@ fn scenario_safety_guards_and_ro_probe(ctx: &mut ScenarioCtx) -> Result<String, 
     let mut s_bolt = DeviceSession::new(
         VirtualHidTransport::open(&bolt_iface, 0x01, rx_bolt).map_err(|e| e.to_string())?,
     );
-    let _ = s_bolt.discover();
+    s_bolt.discover().map_err(|e| e.to_string())?;
+    let bolt_tx_before = s_bolt.transport().recorded_exchanges().len();
     let bolt_write = s_bolt.set_polling_rate(PollingRate::Hz500);
     ctx.check(
         matches!(bolt_write, Err(DomainError::ReadOnlyMode { .. })),
         "Bolt write must be blocked",
     )?;
     ctx.check(
+        s_bolt.transport().recorded_exchanges().len() == bolt_tx_before,
+        "Bolt write emitted raw TX frame",
+    )?;
+    ctx.check(
         s_bolt.transport().responder().total_write_commands == 0,
         "Bolt emitted write bytes",
     )?;
+    ctx.check(
+        s_bolt.transport().responder().malformed_requests_rejected == 0,
+        "Bolt scenario sent malformed wire request",
+    )?;
     ctx.count_frames(s_bolt.transport());
 
-    let all_profiles: Vec<fn() -> VirtualDeviceFirmware> = vec![
-        profiles::g_pro_x_superlight,
-        profiles::g_pro_x_superlight_2,
-        profiles::g502_hero_wired,
-        profiles::g502_x_plus_host_mode,
-        profiles::g305_lightspeed,
-        profiles::g915_x_lightspeed_tkl,
-        profiles::g515_lightspeed_tkl,
-        profiles::g915_tkl,
-        profiles::g_pro_x_wireless_headset,
-        profiles::g733_headset,
-        profiles::g_pro_x_2_centurion_headset,
+    let all_profiles: Vec<(bool, fn() -> VirtualDeviceFirmware)> = vec![
+        (true, profiles::g_pro_x_superlight),
+        (true, profiles::g_pro_x_superlight_2),
+        (true, profiles::g502_hero_wired),
+        (true, profiles::g502_x_plus_host_mode),
+        (true, profiles::g305_lightspeed),
+        (true, profiles::g915_x_lightspeed_tkl),
+        (true, profiles::g515_lightspeed_tkl),
+        (true, profiles::g915_tkl),
+        (true, profiles::g_pro_x_wireless_headset),
+        (true, profiles::g733_headset),
+        (false, profiles::g_pro_x_2_centurion_headset),
     ];
-    for build in all_profiles {
+    for (expect_discover_ok, build) in all_profiles {
         let mut rx_ro = VirtualReceiverFirmware::lightspeed_20b();
         rx_ro.attach_slot(0x01, build());
         let mut s_ro = DeviceSession::new(
             VirtualHidTransport::open(&iface, 0x01, rx_ro).map_err(|e| e.to_string())?,
         );
-        if s_ro.discover().is_ok() {
+        let disc = s_ro.discover();
+        ctx.check(
+            disc.is_ok() == expect_discover_ok,
+            "unexpected discover() outcome during 11-profile RO probe",
+        )?;
+        if expect_discover_ok {
             let _ = s_ro.identify_device();
             let _ = s_ro.read_battery_with_source();
+            let _ = s_ro.read_dpi_capabilities();
             let _ = s_ro.read_dpi();
+            let _ = s_ro.read_supported_polling_rates();
             let _ = s_ro.read_polling_rate();
             let _ = s_ro.read_onboard_description();
+            let _ = s_ro.get_onboard_mode();
+            let _ = s_ro.get_current_profile_sector();
             let _ = s_ro.discover_lighting_zones();
             let _ = s_ro.read_sidetone();
         }
         ctx.check(
             s_ro.transport().responder().total_write_commands == 0,
             "read-only probe emitted a write frame",
+        )?;
+        ctx.check(
+            s_ro.transport().responder().malformed_requests_rejected == 0,
+            "read-only probe sent malformed wire request",
         )?;
         ctx.count_frames(s_ro.transport());
     }

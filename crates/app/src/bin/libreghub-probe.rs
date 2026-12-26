@@ -102,6 +102,11 @@ fn main() -> ExitCode {
         }
     }
 
+    if use_mock && use_self_test {
+        eprintln!("Error: --mock and --self-test are mutually exclusive.");
+        return ExitCode::FAILURE;
+    }
+
     if use_self_test {
         let report = run_wire_self_test();
         if as_json {
@@ -996,5 +1001,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn self_test_json_parses_and_reports_all_passed() {
+        let report = run_wire_self_test();
+        let json_str = format_self_test_json(&report);
+        let parsed = parse_json(&json_str).expect("valid self-test JSON output");
+        assert_eq!(
+            parsed.get("all_passed").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            parsed.get("total_scenarios").and_then(JsonValue::as_i64),
+            Some(12)
+        );
+        assert_eq!(
+            parsed
+                .get("scenarios")
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
+            Some(12)
+        );
     }
 }

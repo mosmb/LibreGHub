@@ -188,3 +188,70 @@ fn probe_skips_sibling_short_8f_09_without_sleeping_while_exchange_retries_busy_
     assert_eq!((ver.major, ver.minor), (4, 5));
     assert_eq!(retry_transport.total_sleeps_ms(), vec![40, 80]);
 }
+
+#[test]
+fn probe_retries_busy_with_40ms_sleep_and_skips_offline_without_sleeping() {
+    let mut bus = VirtualHidBus::new();
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+        UsbId::logitech(0xC547),
+        0xCCCC_0001,
+    ));
+    let iface = &bus.enumerate_interfaces()[0];
+    let fn_sw = (0x01 << 4) | DEFAULT_SOFTWARE_ID;
+
+    let responder = ScriptedResponder::new(
+        20,
+        vec![
+            Ok(vec![long_busy_frame(0x01, 0x00, fn_sw)]),
+            Ok(vec![long_ping_reply(0x01, 4, 5, 0x5A)]),
+            Ok(vec![short_err_frame(0x02, 0x00, fn_sw, 0x09)]),
+            Ok(vec![short_err_frame(0x03, 0x00, fn_sw, 0x09)]),
+            Ok(vec![short_err_frame(0x04, 0x00, fn_sw, 0x09)]),
+            Ok(vec![short_err_frame(0x05, 0x00, fn_sw, 0x09)]),
+            Ok(vec![short_err_frame(0x06, 0x00, fn_sw, 0x09)]),
+            Ok(vec![short_err_frame(0xFF, 0x00, fn_sw, 0x09)]),
+        ],
+    );
+    let mut transport = VirtualHidTransport::open(iface, 0xFF, responder).expect("open");
+    let found = transport.probe_device_indices().expect("probe");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, 0x01);
+    assert_eq!(transport.total_sleeps_ms(), vec![40]);
+}
+
+#[test]
+fn single_collection_ignores_sibling_short_frames_and_records_failed_tx() {
+    let rx_id = UsbId::logitech(0xC547);
+    let single = hid_windows::HidCollectionInfo::new(
+        VirtualUsbDevice::windows_hid_path(rx_id, 0x02, 0x02, 0xDDDD_0001, 0x0001),
+        rx_id,
+        hid_windows::HidReportCaps {
+            usage_page: hid_windows::USAGE_PAGE_HIDPP_SHORT_LONG,
+            usage: 0x0002,
+            input_report_len: 20,
+            output_report_len: 20,
+            feature_report_len: 0,
+        },
+        format!("{rx_id} single-20b"),
+    );
+    let fn_sw = (0x01 << 4) | DEFAULT_SOFTWARE_ID;
+    let responder =
+        ScriptedResponder::new(20, vec![Ok(vec![short_err_frame(0x01, 0x00, fn_sw, 0x09)])]);
+    let mut transport = VirtualHidTransport::open(&single, 0x01, responder).expect("open");
+    assert!(transport.sibling_short_caps().is_none());
+    let req = root::encode_ping(0x01, 0x5A).expect("ping");
+    let err = transport
+        .exchange(&req)
+        .expect_err("SiblingShort must be ignored");
+    assert!(matches!(err, DomainError::Transport(_)));
+    assert_eq!(transport.recorded_exchanges().len(), 1);
+
+    let err_responder = ScriptedResponder::new(
+        20,
+        vec![Err(DomainError::Transport("injected write error".into()))],
+    );
+    let mut err_transport = VirtualHidTransport::open(&single, 0x01, err_responder).expect("open");
+    assert!(err_transport.exchange(&req).is_err());
+    assert_eq!(err_transport.recorded_exchanges().len(), 1);
+    assert!(err_transport.recorded_exchanges()[0].rx_frames.is_empty());
+}

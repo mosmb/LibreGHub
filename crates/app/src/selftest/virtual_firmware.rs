@@ -349,11 +349,6 @@ impl VirtualReceiverFirmware {
             return Ok(err_frame);
         };
 
-        if dev.centurion_only {
-            return Err(DomainError::Transport(
-                "no HID++ 2.0 response (Centurion-only device)".into(),
-            ));
-        }
         if dev.sleep_wake_failures_remaining > 0 {
             dev.sleep_wake_failures_remaining -= 1;
             return Ok(self.make_hidpp10_error(dev_idx, feat_idx, fn_sw, 0x09));
@@ -380,7 +375,9 @@ impl VirtualReceiverFirmware {
             FeatureId::BATTERY_VOLTAGE => handle_battery_1001(dev, fn_id),
             FeatureId::UNIFIED_BATTERY => handle_battery_1004(dev, fn_id),
             FeatureId::ADC_MEASUREMENT => handle_battery_1f20(dev, fn_id),
-            FeatureId::ADJUSTABLE_DPI => handle_dpi_2201(dev, fn_id, params, &mut wrote),
+            FeatureId::ADJUSTABLE_DPI => {
+                handle_dpi_2201(dev, fn_id, params, &mut wrote, &mut malformed)
+            }
             FeatureId::EXTENDED_ADJUSTABLE_DPI => {
                 handle_dpi_2202(dev, fn_id, params, &mut wrote, &mut malformed)
             }
@@ -466,7 +463,10 @@ impl VirtualHidResponder for VirtualReceiverFirmware {
 
         let mut frames = Vec::new();
         if let Some(dev) = self.slots.get_mut(&dev_idx) {
-            if !dev.unsolicited_prefix_frames.is_empty() && !dev.centurion_only {
+            if dev.centurion_only {
+                return Ok(Vec::new());
+            }
+            if !dev.unsolicited_prefix_frames.is_empty() {
                 frames.append(&mut dev.unsolicited_prefix_frames);
             }
         }
@@ -613,6 +613,7 @@ fn handle_dpi_2201(
     fn_id: u8,
     params: &[u8],
     wrote: &mut bool,
+    malformed: &mut bool,
 ) -> Result<Vec<u8>, u8> {
     let Some(dpi) = dev.dpi.as_mut() else {
         return Err(0x09);
@@ -630,10 +631,12 @@ fn handle_dpi_2201(
         }
         0x03 => {
             if params.len() < 3 {
+                *malformed = true;
                 return Err(0x02);
             }
             let next_dpi = u16::from_be_bytes([params[1], params[2]]);
             if !(100..=32_000).contains(&next_dpi) {
+                *malformed = true;
                 return Err(0x02);
             }
             dpi.current_x = next_dpi;
