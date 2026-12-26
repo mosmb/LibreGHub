@@ -107,13 +107,45 @@ fn pads_output_reports_and_slices_input_reports() {
     )
     .expect("valid short request");
 
-    let padded_20 = encode_padded_output_report(&short_req, 20).expect("pad to 20 bytes");
+    let padded_7 = encode_padded_output_report(&short_req, 7).expect("exact 7-byte short");
+    assert_eq!(padded_7, short_req.to_bytes());
+    assert_eq!(
+        decode_input_report(&padded_7, 7).expect("7B decode"),
+        short_req
+    );
+
+    let padded_20 = encode_padded_output_report(&short_req, 20).expect("promote short to 20B long");
     assert_eq!(padded_20.len(), 20);
-    assert_eq!(&padded_20[..7], short_req.to_bytes().as_slice());
+    assert_eq!(padded_20[0], ReportId::Long.as_byte());
+    assert_eq!(&padded_20[1..7], &short_req.to_bytes()[1..7]);
     assert!(padded_20[7..].iter().all(|&b| b == 0));
 
-    let decoded = decode_input_report(&padded_20, 20).expect("slice 7-byte short frame");
-    assert_eq!(decoded, short_req);
+    let decoded_long = decode_input_report(&padded_20, 20).expect("decode promoted 20B long frame");
+    assert_eq!(decoded_long.report_id(), ReportId::Long);
+    assert!(is_matching_response(&short_req, &decoded_long));
+
+    let mut short_in_20 = vec![0u8; 20];
+    short_in_20[..7].copy_from_slice(&short_req.to_bytes());
+    let decoded_short = decode_input_report(&short_in_20, 20).expect("slice 7-byte short frame");
+    assert_eq!(decoded_short, short_req);
+
+    let long_req = HidppPacket::new(
+        ReportId::Long,
+        0x01,
+        0x00,
+        0x01,
+        DEFAULT_SOFTWARE_ID,
+        &[0x00, 0x00, 0x5A],
+    )
+    .expect("valid long request");
+    let padded_long_20 = encode_padded_output_report(&long_req, 20).expect("exact 20B long");
+    assert_eq!(padded_long_20, long_req.to_bytes());
+
+    let padded_short_64 = encode_padded_output_report(&short_req, 64).expect("pad short to 64B");
+    assert_eq!(padded_short_64.len(), 64);
+    assert_eq!(padded_short_64[0], ReportId::Short.as_byte());
+    assert_eq!(&padded_short_64[1..7], &short_req.to_bytes()[1..7]);
+    assert!(padded_short_64[7..].iter().all(|&b| b == 0));
 
     let very_long = HidppPacket::new(
         ReportId::VeryLong,
@@ -293,6 +325,22 @@ fn sanitizes_paths_usernames_and_serial_numbers() {
     assert!(!redacted_unix.contains("XYZ-9988"));
     assert!(redacted_unix.contains("/Users/<redacted>/Library"));
     assert!(redacted_unix.contains("SERIAL=<redacted>"));
+
+    let redacted_ci_win = redact_sensitive_text(r"opened d:\USERS\Alice\Logs\trace.log");
+    assert!(!redacted_ci_win.contains("Alice"));
+    assert!(redacted_ci_win.contains(r"d:\USERS\<redacted>\Logs\trace.log"));
+
+    let redacted_ci_drive_e = redact_sensitive_text(r"E:\uSeRs\carol");
+    assert!(!redacted_ci_drive_e.contains("carol"));
+    assert!(redacted_ci_drive_e.contains(r"E:\uSeRs\<redacted>"));
+
+    let redacted_ci_serial = redact_sensitive_text("Serial: AB-1234, sErIaL=CD-5678, Sn: EF-9012");
+    assert!(!redacted_ci_serial.contains("AB-1234"));
+    assert!(!redacted_ci_serial.contains("CD-5678"));
+    assert!(!redacted_ci_serial.contains("EF-9012"));
+    assert!(redacted_ci_serial.contains("Serial: <redacted>"));
+    assert!(redacted_ci_serial.contains("sErIaL=<redacted>"));
+    assert!(redacted_ci_serial.contains("Sn: <redacted>"));
 }
 
 #[test]

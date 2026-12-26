@@ -736,17 +736,125 @@ for root_file in sorted(pathlib.Path("crates").rglob("*.rs")):
         continue
     check_thin_root(root_file, root_file.read_text(encoding="utf-8"))
 
-# Hardware safety static guard: forbid DFU/firmware/bootloader IDs & commands in all src/,
-# and forbid unsafe blocks everywhere outside crates/hid-windows/src/win32_ffi.rs.
+def strip_rust_comments_and_strings(text: str) -> str:
+    """Strip // and nested /* ... */ comments plus string/byte-string literals, preserving newlines."""
+    out = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+            continue
+        # Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+        prev = text[i - 1] if i > 0 else ""
+        prev_is_ident = prev.isalnum() or prev == "_"
+        if not prev_is_ident:
+            raw_start = -1
+            if ch == "r":
+                raw_start = i + 1
+            elif ch in ("b", "c") and nxt == "r":
+                raw_start = i + 2
+            if raw_start != -1:
+                j = raw_start
+                while j < n and text[j] == "#":
+                    j += 1
+                if j < n and text[j] == '"':
+                    hashes = j - raw_start
+                    closing = '"' + ("#" * hashes)
+                    out.append('""')
+                    k = j + 1
+                    while k < n:
+                        if text.startswith(closing, k):
+                            k += len(closing)
+                            break
+                        if text[k] == "\n":
+                            out.append("\n")
+                        k += 1
+                    i = k
+                    continue
+            if ch in ("b", "c") and nxt == '"':
+                out.append('""')
+                k = i + 2
+                while k < n:
+                    if text[k] == "\\" and k + 1 < n:
+                        if text[k + 1] == "\n":
+                            out.append("\n")
+                        k += 2
+                        continue
+                    if text[k] == '"':
+                        k += 1
+                        break
+                    if text[k] == "\n":
+                        out.append("\n")
+                    k += 1
+                i = k
+                continue
+        if ch == '"':
+            out.append('""')
+            k = i + 1
+            while k < n:
+                if text[k] == "\\" and k + 1 < n:
+                    if text[k + 1] == "\n":
+                        out.append("\n")
+                    k += 2
+                    continue
+                if text[k] == '"':
+                    k += 1
+                    break
+                if text[k] == "\n":
+                    out.append("\n")
+                k += 1
+            i = k
+            continue
+        if ch == "'":
+            # Skip char literals (including '"', '\'', '\\', '\x41', '\u{...}') without eating lifetimes.
+            if i + 2 < n and text[i + 1] != "\\" and text[i + 1] != "\n" and text[i + 2] == "'":
+                out.append("''")
+                i += 3
+                continue
+            if i + 1 < n and text[i + 1] == "\\":
+                close_idx = text.find("'", i + 3, min(n, i + 16))
+                if close_idx != -1 and "\n" not in text[i:close_idx]:
+                    out.append("''")
+                    i = close_idx + 1
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+# Hardware safety static guard: forbid DFU/firmware/bootloader IDs & commands in all src/
+# (exempting #[cfg(test)] blocks), and forbid `unsafe` and `allow(unsafe_code)` across ALL
+# .rs files under crates/ (including tests/, examples/, benches/, build.rs, and #[cfg(test)])
+# except crates/hid-windows/src/win32_ffi.rs.
 unsafe_allowed_files = {pathlib.Path("crates/hid-windows/src/win32_ffi.rs")}
 forbidden_dfu_patterns = [
     (re.compile(r"\b0x[0_]*(?:c[0-3]|d[01])\b", re.IGNORECASE), "DFU/firmware HID++ feature ID"),
     (re.compile(r"\b(?:dfu_write|flash_firmware|enter_bootloader|firmware_update)\b", re.IGNORECASE), "DFU/firmware command identifier"),
 ]
-unsafe_pattern = (re.compile(r"^\s*unsafe\b|\bunsafe\s*\{"), "unsafe Rust code")
 cfg_test_re = re.compile(r"^#\[\s*cfg\s*\(\s*test\s*\)\s*\](.*)$")
 for src_file in sorted(pathlib.Path("crates").glob("*/src/**/*.rs")):
-    allow_unsafe = src_file in unsafe_allowed_files
     cleaned_source = strip_rust_comments(src_file.read_text(encoding="utf-8"))
     pending_cfg_test = False
     in_cfg_test = False
@@ -793,8 +901,20 @@ for src_file in sorted(pathlib.Path("crates").glob("*/src/**/*.rs")):
         for pat, desc in forbidden_dfu_patterns:
             if pat.search(code):
                 errors.append(f"{src_file}:{line_no}: forbidden {desc}: {code.strip()}")
-        if not allow_unsafe and unsafe_pattern[0].search(code):
-            errors.append(f"{src_file}:{line_no}: forbidden {unsafe_pattern[1]}: {code.strip()}")
+
+unsafe_word_re = re.compile(r"\bunsafe\b")
+allow_unsafe_re = re.compile(r"\ballow\s*\([^)]*\bunsafe_code\b[^)]*\)", re.DOTALL)
+for rs_file in sorted(pathlib.Path("crates").rglob("*.rs")):
+    if rs_file in unsafe_allowed_files:
+        continue
+    no_comments_or_strings = strip_rust_comments_and_strings(rs_file.read_text(encoding="utf-8"))
+    for line_no, code in enumerate(no_comments_or_strings.splitlines(), start=1):
+        if unsafe_word_re.search(code):
+            errors.append(f"{rs_file}:{line_no}: forbidden unsafe Rust code: {code.strip()}")
+    for match in allow_unsafe_re.finditer(no_comments_or_strings):
+        line_no = no_comments_or_strings.count("\n", 0, match.start()) + 1
+        snippet = " ".join(match.group(0).split())
+        errors.append(f"{rs_file}:{line_no}: forbidden allow(unsafe_code) attribute: {snippet}")
 
 if errors:
     for err in errors:

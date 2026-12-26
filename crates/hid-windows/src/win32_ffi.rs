@@ -13,6 +13,7 @@ use crate::collection_filter::{collection_matches_hidpp, HidCollectionInfo, HidR
 use crate::sanitize::sanitize_interface_label;
 
 type Bool = i32;
+type Boolean = u8;
 type Handle = isize;
 type NtStatus = i32;
 
@@ -92,9 +93,12 @@ struct Overlapped {
 #[link(name = "hid")]
 extern "system" {
     fn HidD_GetHidGuid(hid_guid: *mut Guid);
-    fn HidD_GetAttributes(hid_device_object: Handle, attributes: *mut HiddAttributes) -> Bool;
-    fn HidD_GetPreparsedData(hid_device_object: Handle, preparsed_data: *mut *mut c_void) -> Bool;
-    fn HidD_FreePreparsedData(preparsed_data: *mut c_void) -> Bool;
+    fn HidD_GetAttributes(hid_device_object: Handle, attributes: *mut HiddAttributes) -> Boolean;
+    fn HidD_GetPreparsedData(
+        hid_device_object: Handle,
+        preparsed_data: *mut *mut c_void,
+    ) -> Boolean;
+    fn HidD_FreePreparsedData(preparsed_data: *mut c_void) -> Boolean;
     fn HidP_GetCaps(preparsed_data: *mut c_void, capabilities: *mut HidpCaps) -> NtStatus;
 }
 
@@ -151,7 +155,7 @@ extern "system" {
     ) -> Bool;
     fn GetOverlappedResult(
         file: Handle,
-        overlapped: *const Overlapped,
+        overlapped: *mut Overlapped,
         number_of_bytes_transferred: *mut u32,
         wait: Bool,
     ) -> Bool;
@@ -162,7 +166,7 @@ extern "system" {
         name: *const u16,
     ) -> Handle;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
-    fn CancelIoEx(file: Handle, overlapped: *const Overlapped) -> Bool;
+    fn CancelIoEx(file: Handle, overlapped: *mut Overlapped) -> Bool;
     fn CloseHandle(object: Handle) -> Bool;
     fn GetLastError() -> u32;
 }
@@ -292,30 +296,29 @@ impl HidDeviceHandle {
         };
         let len = u32::try_from(data.len())
             .map_err(|_| DomainError::Transport("HID write buffer exceeds u32::MAX".into()))?;
-        let mut written: u32 = 0;
+        let overlapped_ptr: *mut Overlapped = std::ptr::addr_of_mut!(overlapped);
 
         // SAFETY: `handle`, `data`, and `overlapped` (with valid `event`) outlive the operation.
+        // No Rust reference to `overlapped` exists while the kernel holds `overlapped_ptr`.
+        // Per MSDN overlapped guidance, `lpNumberOfBytesWritten` is null and transferred bytes are
+        // always retrieved via `GetOverlappedResult`.
         let ok = unsafe {
             WriteFile(
                 self.handle.raw(),
                 data.as_ptr(),
                 len,
-                &mut written,
-                &mut overlapped,
+                null_mut(),
+                overlapped_ptr,
             )
         };
-        if ok == 0 {
-            let transferred =
-                self.await_overlapped(&overlapped, &event, timeout_ms, "WriteFile")?;
-            if transferred as usize != data.len() {
-                return Err(DomainError::Transport(format!(
-                    "short HID write: expected {} bytes, wrote {transferred}",
-                    data.len()
-                )));
-            }
-        } else if written as usize != data.len() {
+        let transferred = if ok == 0 {
+            self.await_overlapped(overlapped_ptr, &event, timeout_ms, "WriteFile")?
+        } else {
+            self.get_overlapped_transferred(overlapped_ptr, 1, "WriteFile")?
+        };
+        if transferred as usize != data.len() {
             return Err(DomainError::Transport(format!(
-                "short HID write: expected {} bytes, wrote {written}",
+                "short HID write: expected {} bytes, wrote {transferred}",
                 data.len()
             )));
         }
@@ -339,30 +342,54 @@ impl HidDeviceHandle {
         let mut buf = vec![0u8; expected_len];
         let len = u32::try_from(expected_len)
             .map_err(|_| DomainError::Transport("HID read buffer exceeds u32::MAX".into()))?;
-        let mut read_bytes: u32 = 0;
+        let overlapped_ptr: *mut Overlapped = std::ptr::addr_of_mut!(overlapped);
 
         // SAFETY: `handle`, `buf`, and `overlapped` (with valid `event`) outlive the operation.
+        // No Rust reference to `overlapped` exists while the kernel holds `overlapped_ptr`.
+        // Per MSDN overlapped guidance, `lpNumberOfBytesRead` is null and transferred bytes are
+        // always retrieved via `GetOverlappedResult`.
         let ok = unsafe {
             ReadFile(
                 self.handle.raw(),
                 buf.as_mut_ptr(),
                 len,
-                &mut read_bytes,
-                &mut overlapped,
+                null_mut(),
+                overlapped_ptr,
             )
         };
         let final_len = if ok == 0 {
-            self.await_overlapped(&overlapped, &event, timeout_ms, "ReadFile")?
+            self.await_overlapped(overlapped_ptr, &event, timeout_ms, "ReadFile")?
         } else {
-            read_bytes
+            self.get_overlapped_transferred(overlapped_ptr, 1, "ReadFile")?
         };
         buf.truncate(final_len as usize);
         Ok(buf)
     }
 
+    fn get_overlapped_transferred(
+        &self,
+        overlapped_ptr: *mut Overlapped,
+        wait: Bool,
+        op_name: &str,
+    ) -> Result<u32, DomainError> {
+        let mut transferred: u32 = 0;
+        // SAFETY: `overlapped_ptr` is exclusively valid for the active or completed operation.
+        let ok = unsafe {
+            GetOverlappedResult(self.handle.raw(), overlapped_ptr, &mut transferred, wait)
+        };
+        if ok == 0 {
+            // SAFETY: Immediately after `GetOverlappedResult` failure on this thread.
+            let res_err = unsafe { GetLastError() };
+            return Err(DomainError::Transport(format!(
+                "{op_name} GetOverlappedResult failed with Win32 error {res_err}"
+            )));
+        }
+        Ok(transferred)
+    }
+
     fn await_overlapped(
         &self,
-        overlapped: &Overlapped,
+        overlapped_ptr: *mut Overlapped,
         event: &OwnedHandle,
         timeout_ms: u32,
         op_name: &str,
@@ -377,25 +404,14 @@ impl HidDeviceHandle {
         // SAFETY: `event` is a valid manual-reset event handle owned by caller.
         let wait_rc = unsafe { WaitForSingleObject(event.raw(), timeout_ms) };
         if wait_rc == WAIT_OBJECT_0 {
-            let mut transferred: u32 = 0;
-            // SAFETY: Event is signaled so overlapped result is ready.
-            let ok =
-                unsafe { GetOverlappedResult(self.handle.raw(), overlapped, &mut transferred, 0) };
-            if ok == 0 {
-                // SAFETY: Immediately after `GetOverlappedResult` failure.
-                let res_err = unsafe { GetLastError() };
-                return Err(DomainError::Transport(format!(
-                    "{op_name} GetOverlappedResult failed with Win32 error {res_err}"
-                )));
-            }
-            return Ok(transferred);
+            return self.get_overlapped_transferred(overlapped_ptr, 0, op_name);
         }
 
         // SAFETY: Must cancel and drain pending I/O before `overlapped` and caller buffer drop.
         unsafe {
-            let _ = CancelIoEx(self.handle.raw(), overlapped);
+            let _ = CancelIoEx(self.handle.raw(), overlapped_ptr);
             let mut drained: u32 = 0;
-            let _ = GetOverlappedResult(self.handle.raw(), overlapped, &mut drained, 1);
+            let _ = GetOverlappedResult(self.handle.raw(), overlapped_ptr, &mut drained, 1);
         }
 
         if wait_rc == WAIT_TIMEOUT {
@@ -461,13 +477,15 @@ pub(crate) fn enumerate_logitech_hidpp_interfaces() -> Result<Vec<HidCollectionI
                 "SetupDiEnumDeviceInterfaces failed with Win32 error {err}"
             )));
         }
-        member_index = member_index.saturating_add(1);
-
         if let Some(path) = get_interface_device_path(dev_info.raw(), &iface_data)? {
             if let Some(info) = inspect_metadata_only(&path) {
                 results.push(info);
             }
         }
+        let Some(next_index) = member_index.checked_add(1) else {
+            break;
+        };
+        member_index = next_index;
     }
 
     Ok(results)
@@ -477,6 +495,8 @@ fn get_interface_device_path(
     dev_info: Handle,
     iface_data: &SpDeviceInterfaceData,
 ) -> Result<Option<String>, DomainError> {
+    // Win32 SP_DEVICE_INTERFACE_DETAIL_DATA_W cbSize is 8 on 64-bit, 6 on 32-bit.
+    let cb_size: u32 = if size_of::<usize>() == 8 { 8 } else { 6 };
     let mut required_size: u32 = 0;
     // SAFETY: Querying required byte length with null output buffer.
     let ok = unsafe {
@@ -492,17 +512,18 @@ fn get_interface_device_path(
     if ok == 0 {
         // SAFETY: Immediately after failure.
         let err = unsafe { GetLastError() };
-        if err != ERROR_INSUFFICIENT_BUFFER || required_size < 6 {
+        if err != ERROR_INSUFFICIENT_BUFFER {
             return Ok(None);
         }
+    }
+    if required_size < cb_size {
+        return Ok(None);
     }
 
     let u64_len = (required_size as usize).div_ceil(size_of::<u64>());
     let mut aligned_buf = vec![0u64; u64_len];
     let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
-    // Win32 SP_DEVICE_INTERFACE_DETAIL_DATA_W cbSize is 8 on 64-bit, 6 on 32-bit.
-    let cb_size: u32 = if size_of::<usize>() == 8 { 8 } else { 6 };
-    // SAFETY: `aligned_buf` holds at least `required_size >= 6` bytes and is 8-byte aligned.
+    // SAFETY: `aligned_buf` holds at least `required_size >= cb_size` bytes and is 8-byte aligned.
     unsafe {
         buf_ptr.cast::<u32>().write(cb_size);
     }
