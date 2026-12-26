@@ -70,9 +70,9 @@ fn mouse_roundtrip_dpi_8khz_polling_and_buttons() {
         session.read_device_name().expect("device name"),
         "Logitech G PRO X LIGHTSPEED"
     );
-    assert_eq!(session.read_battery().expect("battery").percentage, 84);
+    assert_eq!(session.read_battery().expect("battery").percentage, 87);
 
-    let target_dpi = DpiStage::new(1, 1600, 1200).expect("valid dpi");
+    let target_dpi = DpiStage::new(0, 1600, 1200).expect("valid dpi");
     session.set_dpi(target_dpi).expect("set extended dpi");
     let read_back = session.read_dpi().expect("read dpi");
     assert_eq!(read_back.current(), Some(target_dpi));
@@ -206,15 +206,34 @@ fn safety_onboard_write_reads_and_backs_up_before_emitting_write_frame() {
     assert_eq!(backup.profile.dpi.unwrap().current().unwrap().x, 800);
     assert_eq!(store.list_backups("g-pro-x-lightspeed").unwrap().len(), 1);
 
-    // Exactly two 0x8100 frames must have been sent: read (fn 5) THEN write (fn 6).
+    // 0x8100 sector-based sequence:
+    // fn 0 (getProfilesDescription), 16x fn 5 (256-byte sector read),
+    // 0x8061 fn 1 (validate 4 kHz support),
+    // fn 6 (memoryAddrWrite), 16x fn 7 (memoryWrite), fn 8 (memoryWriteEnd),
+    // 0x8061 fn 3 (apply 4 kHz via ExtendedReportRate).
     let requests = session.transport().recorded_requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].function_id(), 0x05);
-    assert_eq!(requests[1].function_id(), 0x06);
+    let onboard_idx = session
+        .features()
+        .index_of(FeatureId::ONBOARD_PROFILES)
+        .expect("onboard feature index");
+    let onboard_fns: Vec<u8> = requests
+        .iter()
+        .filter(|r| r.feature_index() == onboard_idx)
+        .map(HidppPacket::function_id)
+        .collect();
+    assert_eq!(onboard_fns[0], 0x00);
+    assert_eq!(onboard_fns[1..17], [0x05; 16]);
+    assert_eq!(onboard_fns[17], 0x06);
+    assert_eq!(onboard_fns[18..34], [0x07; 16]);
+    assert_eq!(onboard_fns[34], 0x08);
+    assert_eq!(onboard_fns.len(), 35);
 
     let (_, stored_after) = session.read_onboard_profile(0).expect("read after write");
     assert_eq!(stored_after.dpi.unwrap().current().unwrap().x, 1600);
-    assert_eq!(stored_after.polling_rate, Some(PollingRate::Hz4000));
+    assert_eq!(
+        session.read_polling_rate().expect("4kHz applied"),
+        PollingRate::Hz4000
+    );
 }
 
 #[test]
@@ -235,10 +254,20 @@ fn safety_onboard_write_aborts_with_zero_writes_if_backup_fails() {
         .expect_err("must abort when backup fails");
     assert!(matches!(err, DomainError::BackupFailed(_)));
 
-    // Only the pre-write read (fn 5) ran; NO write frame (fn 6) was emitted.
+    // Only description (fn 0) + 16x read (fn 5) ran; NO write frames (fn 6/7/8) were emitted.
     let requests = session.transport().recorded_requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].function_id(), 0x05);
+    let onboard_idx = session
+        .features()
+        .index_of(FeatureId::ONBOARD_PROFILES)
+        .expect("onboard feature index");
+    let onboard_fns: Vec<u8> = requests
+        .iter()
+        .filter(|r| r.feature_index() == onboard_idx)
+        .map(HidppPacket::function_id)
+        .collect();
+    assert_eq!(onboard_fns[0], 0x00);
+    assert!(onboard_fns[1..].iter().all(|&f| f == 0x05));
+    assert_eq!(onboard_fns.len(), 17);
 
     let (_, still_original) = session.read_onboard_profile(0).expect("read unchanged");
     assert_eq!(still_original.dpi.unwrap().current().unwrap().x, 800);
@@ -420,7 +449,7 @@ fn onboard_decode_rejects_short_report_without_panicking() {
     let short_pkt =
         HidppPacket::new(ReportId::Short, 0x01, 0x05, 0x05, 0x0A, &[0, 1, 2]).expect("short");
     assert!(matches!(
-        hidpp::codec::onboard_profiles::decode_slot(0, &short_pkt),
+        hidpp::codec::onboard_profiles::decode_memory_read_chunk(&short_pkt),
         Err(DomainError::InvalidPacket(_))
     ));
 }

@@ -11,14 +11,22 @@ impl FeatureId {
     pub const ROOT: Self = Self(0x0000);
     /// `IFeatureSet` — enumerate all features supported by a device.
     pub const FEATURE_SET: Self = Self(0x0001);
+    /// `DeviceFwVersion` — hardware model ID, transport bitmask, and entity count.
+    ///
+    /// Strictly read-only; `unitId` bytes are always discarded and never exposed.
+    pub const DEVICE_FW_VERSION: Self = Self(0x0003);
     /// `DeviceName` — marketing name and device type.
     pub const DEVICE_NAME: Self = Self(0x0005);
     /// `BatteryStatus` — percentage and charging status.
     pub const BATTERY_STATUS: Self = Self(0x1000);
+    /// `BatteryVoltage` — raw Li-Po millivolts and external power flags.
+    pub const BATTERY_VOLTAGE: Self = Self(0x1001);
     /// `UnifiedBattery` — modern unified battery readout.
     pub const UNIFIED_BATTERY: Self = Self(0x1004);
     /// `ReprogControlsV4` — button/key remapping and diversion.
     pub const REPROG_CONTROLS_V4: Self = Self(0x1B04);
+    /// `ADCMeasurement` — headset battery voltage measurement and status flags.
+    pub const ADC_MEASUREMENT: Self = Self(0x1F20);
     /// `AdjustableDpi` — mouse DPI stages.
     pub const ADJUSTABLE_DPI: Self = Self(0x2201);
     /// `ExtendedAdjustableDpi` — HERO 2 / independent X/Y DPI.

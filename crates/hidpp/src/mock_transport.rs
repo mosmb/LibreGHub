@@ -3,12 +3,36 @@
 use std::collections::BTreeMap;
 
 use domain::{
-    BatteryStatus, ButtonMapping, ChargingState, DeviceInfo, DomainError, DpiStage, LightingConfig,
-    PollingRate, SidetoneLevel,
+    BatteryStatus, ButtonAction, ButtonMapping, ChargingState, DeviceInfo, DomainError, DpiStage,
+    LightingConfig, PollingRate, SidetoneLevel,
 };
 
+use crate::codec::device_info::{TRANSPORT_BLE, TRANSPORT_EQUAD, TRANSPORT_USB};
+use crate::codec::device_name::HidppDeviceType;
+use crate::codec::lighting::{
+    LightingEffectInfo, LightingZoneInfo, EFFECT_ID_BREATHING, EFFECT_ID_CYCLE, EFFECT_ID_FIXED,
+    EFFECT_ID_OFF,
+};
+use crate::codec::onboard_profiles::{
+    update_sector_crc, OnboardMode, OnboardProfilesDescription, PROFILE_FORMAT_G900,
+    PROFILE_FORMAT_G915,
+};
+use crate::codec::polling_rate::{rate_from_index_8061, rate_to_index_8061};
 use crate::packet::HIDPP_ERROR_INDEX;
 use crate::{DeviceCatalog, FeatureId, HidTransport, HidppPacket, ProtocolVersion, ReportId};
+
+/// Pending `0x8100` sector write transaction buffered inside [`MockTransport`].
+#[derive(Debug, Clone, Default)]
+pub struct MockOnboardWriteTx {
+    /// Target sector index.
+    pub sector: u16,
+    /// Starting byte offset.
+    pub offset: u16,
+    /// Expected byte count.
+    pub count: u16,
+    /// Accumulated payload bytes received across `memoryWrite` packets.
+    pub buffer: Vec<u8>,
+}
 
 /// Simulated hardware state backing a [`MockTransport`].
 #[derive(Debug, Clone)]
@@ -21,19 +45,59 @@ pub struct MockDeviceState {
     pub protocol_version: ProtocolVersion,
     /// Advertised features in deterministic order.
     pub features: Vec<FeatureId>,
-    /// Battery readout.
+    /// Battery readout (used by `0x1000` / `0x1004`).
     pub battery: Option<BatteryStatus>,
+    /// Raw battery voltage in millivolts (used by `0x1001` / `0x1F20`).
+    pub battery_voltage_mv: Option<u16>,
+    /// Raw battery flags byte (used by `0x1001` / `0x1F20`).
+    pub battery_flags: u8,
+    /// HID++ `0x0005` fn `2` device type byte.
+    pub device_type_byte: u8,
+    /// `0x0003` transport bitmask.
+    pub hw_transport_flags: u16,
+    /// `0x0003` 6-byte non-PII hardware model ID.
+    pub hw_model_id: [u8; 6],
+    /// `0x0003` extended model ID byte.
+    pub hw_extended_model_id: u8,
+    /// `0x0003` simulated per-device `unitId` (must NEVER be exposed by codecs).
+    pub hw_unit_id: [u8; 4],
     /// Active DPI stage.
     pub dpi_stage: Option<DpiStage>,
+    /// Active `0x2202` lift-off distance byte (`1` Low, `2` Medium, `3` High).
+    pub dpi_lod: u8,
+    /// Whether `0x2202` advertises independent X/Y DPI.
+    pub dpi_independent_y: bool,
+    /// Whether `0x2202` advertises lift-off distance control.
+    pub dpi_supports_lod: bool,
     /// Active polling rate.
     pub polling_rate: Option<PollingRate>,
-    /// Stored raw onboard profile slot bytes (`slot -> 16-byte snapshot`).
+    /// `0x8060` supported interval bitmask (`bit n` = `n+1` ms).
+    pub supported_rate_mask_8060: u8,
+    /// `0x8061` supported rate index bitmask (`bit idx` = index `0..=6`).
+    pub supported_rate_mask_8061: u16,
+    /// Legacy 16-byte slot map retained for fixture inspection compatibility.
     pub onboard_slots: BTreeMap<u8, [u8; 16]>,
+    /// `0x8100` hardware description.
+    pub onboard_desc: Option<OnboardProfilesDescription>,
+    /// `0x8100` active mode (`Onboard` or `Host`).
+    pub onboard_mode: OnboardMode,
+    /// `0x8100` active profile sector number.
+    pub current_profile_sector: u16,
+    /// `0x8100` active DPI stage index.
+    pub current_dpi_index: u8,
+    /// `0x8100` full flash sectors keyed by sector number.
+    pub onboard_sectors: BTreeMap<u16, Vec<u8>>,
+    /// Active `0x8100` write transaction between fn `6` and fn `8`.
+    pub pending_onboard_write: Option<MockOnboardWriteTx>,
     /// Last applied button mappings keyed by control ID.
     pub button_mappings: BTreeMap<u16, ButtonMapping>,
-    /// Last applied lighting config keyed by zone ID.
+    /// Advertised lighting zones/clusters for `0x8070` / `0x8071`.
+    pub lighting_zones: Vec<LightingZoneInfo>,
+    /// Last applied lighting config payload keyed by zone/cluster ID.
     pub lighting: BTreeMap<u8, Vec<u8>>,
-    /// Headset sidetone level.
+    /// Whether software lighting control was acquired via `0x8070` fn `8` or `0x8071` fn `5`.
+    pub lighting_sw_control: bool,
+    /// Headset sidetone level (`0..=100`).
     pub sidetone: Option<SidetoneLevel>,
     /// Optional forced raw response error code.
     pub inject_protocol_error: Option<u8>,
@@ -42,8 +106,62 @@ pub struct MockDeviceState {
 /// Deterministic mock HID++ 2.0 transport for unit and integration tests.
 #[derive(Debug, Clone)]
 pub struct MockTransport {
-    state: MockDeviceState,
+    state: Box<MockDeviceState>,
     recorded_requests: Vec<HidppPacket>,
+}
+
+fn build_mouse_profile_sector(
+    sector_size: usize,
+    report_rate_ms: u8,
+    active_dpi_idx: u8,
+    dpi_stages: &[u16],
+) -> Vec<u8> {
+    let mut sector = vec![0xAAu8; sector_size];
+    sector[0] = report_rate_ms;
+    sector[1] = active_dpi_idx;
+    sector[2] = 0x00;
+    for i in 0..5 {
+        let base = 3 + i * 2;
+        let val = dpi_stages.get(i).copied().unwrap_or(0);
+        let le = val.to_le_bytes();
+        sector[base] = le[0];
+        sector[base + 1] = le[1];
+    }
+    let _ = update_sector_crc(&mut sector);
+    sector
+}
+
+fn standard_rgb_zones() -> Vec<LightingZoneInfo> {
+    let effects = vec![
+        LightingEffectInfo {
+            index: 0,
+            effect_id: EFFECT_ID_OFF,
+        },
+        LightingEffectInfo {
+            index: 1,
+            effect_id: EFFECT_ID_FIXED,
+        },
+        LightingEffectInfo {
+            index: 2,
+            effect_id: EFFECT_ID_CYCLE,
+        },
+        LightingEffectInfo {
+            index: 3,
+            effect_id: EFFECT_ID_BREATHING,
+        },
+    ];
+    vec![
+        LightingZoneInfo {
+            zone_id: 0,
+            location: 0x0001,
+            effects: effects.clone(),
+        },
+        LightingZoneInfo {
+            zone_id: 1,
+            location: 0x0002,
+            effects,
+        },
+    ]
 }
 
 impl MockTransport {
@@ -51,25 +169,35 @@ impl MockTransport {
     #[must_use]
     pub fn new(state: MockDeviceState) -> Self {
         Self {
-            state,
+            state: Box::new(state),
             recorded_requests: Vec::new(),
         }
     }
 
     /// Returns a pre-configured mock **Logitech G PRO X LIGHTSPEED** mouse.
+    ///
+    /// Feature indices `1..=3` are intentionally `IFeatureSet`, `DeviceName`, and
+    /// `BatteryVoltage` (`0x1001`) so read-only probe tests stay within index `<= 3`.
     #[must_use]
     pub fn g_pro_x_lightspeed() -> Self {
-        let mut onboard_slots = BTreeMap::new();
-        // Slot 0 enabled, stage 0, 800x800 DPI, 1000 Hz (1000 us).
-        let mut slot0 = [0u8; 16];
-        slot0[0] = 0;
-        slot0[1] = 1;
-        slot0[2] = 0;
-        let dpi_bytes = 800u16.to_be_bytes();
-        slot0[3..5].copy_from_slice(&dpi_bytes);
-        slot0[5..7].copy_from_slice(&dpi_bytes);
-        slot0[7..9].copy_from_slice(&1000u16.to_be_bytes());
-        onboard_slots.insert(0, slot0);
+        let mut onboard_sectors = BTreeMap::new();
+        let sector1 = build_mouse_profile_sector(256, 1, 0, &[800, 1600, 3200, 0, 0]);
+        let sector2 = build_mouse_profile_sector(256, 2, 0, &[400, 800, 1200, 0, 0]);
+        onboard_sectors.insert(1, sector1);
+        onboard_sectors.insert(2, sector2);
+
+        let onboard_desc = OnboardProfilesDescription {
+            memory_model_id: 1,
+            profile_format_id: PROFILE_FORMAT_G900,
+            macro_format_id: 1,
+            profile_count: 5,
+            profile_count_oob: 1,
+            button_count: 5,
+            sector_count: 8,
+            sector_size: 256,
+            mechanical_layout: 0,
+            various_info: 0,
+        };
 
         Self::new(MockDeviceState {
             info: DeviceCatalog::g_pro_x_lightspeed(),
@@ -78,7 +206,8 @@ impl MockTransport {
             features: vec![
                 FeatureId::FEATURE_SET,
                 FeatureId::DEVICE_NAME,
-                FeatureId::UNIFIED_BATTERY,
+                FeatureId::BATTERY_VOLTAGE,
+                FeatureId::DEVICE_FW_VERSION,
                 FeatureId::ADJUSTABLE_DPI,
                 FeatureId::EXTENDED_ADJUSTABLE_DPI,
                 FeatureId::REPORT_RATE,
@@ -87,19 +216,39 @@ impl MockTransport {
                 FeatureId::ONBOARD_PROFILES,
             ],
             battery: Some(BatteryStatus {
-                percentage: 84,
+                percentage: 87,
                 next_percentage: None,
                 charging_state: ChargingState::Discharging,
             }),
+            battery_voltage_mv: Some(4043),
+            battery_flags: 0x00,
+            device_type_byte: HidppDeviceType::Mouse.as_byte(),
+            hw_transport_flags: TRANSPORT_USB | TRANSPORT_EQUAD,
+            hw_model_id: [0x40, 0x93, 0x00, 0x00, 0x00, 0x00],
+            hw_extended_model_id: 0,
+            hw_unit_id: [0xDE, 0xAD, 0xBE, 0xEF],
             dpi_stage: Some(DpiStage {
                 index: 0,
                 x: 800,
                 y: 800,
             }),
+            dpi_lod: 2,
+            dpi_independent_y: true,
+            dpi_supports_lod: true,
             polling_rate: Some(PollingRate::Hz1000),
-            onboard_slots,
+            supported_rate_mask_8060: 0b1000_1011,
+            supported_rate_mask_8061: 0x007F,
+            onboard_slots: BTreeMap::new(),
+            onboard_desc: Some(onboard_desc),
+            onboard_mode: OnboardMode::Onboard,
+            current_profile_sector: 1,
+            current_dpi_index: 0,
+            onboard_sectors,
+            pending_onboard_write: None,
             button_mappings: BTreeMap::new(),
+            lighting_zones: Vec::new(),
             lighting: BTreeMap::new(),
+            lighting_sw_control: false,
             sidetone: None,
             inject_protocol_error: None,
         })
@@ -108,12 +257,23 @@ impl MockTransport {
     /// Returns a pre-configured mock **Logitech G915 X LIGHTSPEED TKL** keyboard.
     #[must_use]
     pub fn g915_x_lightspeed_tkl() -> Self {
-        let mut onboard_slots = BTreeMap::new();
-        let mut slot0 = [0u8; 16];
-        slot0[0] = 0;
-        slot0[1] = 1;
-        slot0[7..9].copy_from_slice(&1000u16.to_be_bytes());
-        onboard_slots.insert(0, slot0);
+        let mut onboard_sectors = BTreeMap::new();
+        let mut sector1 = vec![0x55u8; 256];
+        let _ = update_sector_crc(&mut sector1);
+        onboard_sectors.insert(1, sector1);
+
+        let onboard_desc = OnboardProfilesDescription {
+            memory_model_id: 1,
+            profile_format_id: PROFILE_FORMAT_G915,
+            macro_format_id: 1,
+            profile_count: 3,
+            profile_count_oob: 1,
+            button_count: 0,
+            sector_count: 6,
+            sector_size: 256,
+            mechanical_layout: 1,
+            various_info: 0,
+        };
 
         Self::new(MockDeviceState {
             info: DeviceCatalog::g915_x_lightspeed_tkl(),
@@ -122,21 +282,42 @@ impl MockTransport {
             features: vec![
                 FeatureId::FEATURE_SET,
                 FeatureId::DEVICE_NAME,
-                FeatureId::BATTERY_STATUS,
+                FeatureId::UNIFIED_BATTERY,
+                FeatureId::DEVICE_FW_VERSION,
                 FeatureId::REPROG_CONTROLS_V4,
                 FeatureId::RGB_EFFECTS,
                 FeatureId::ONBOARD_PROFILES,
             ],
             battery: Some(BatteryStatus {
                 percentage: 62,
-                next_percentage: Some(50),
+                next_percentage: None,
                 charging_state: ChargingState::Discharging,
             }),
+            battery_voltage_mv: None,
+            battery_flags: 0,
+            device_type_byte: HidppDeviceType::Keyboard.as_byte(),
+            hw_transport_flags: TRANSPORT_USB | TRANSPORT_EQUAD | TRANSPORT_BLE,
+            hw_model_id: [0xB3, 0x78, 0x00, 0x00, 0x00, 0x00],
+            hw_extended_model_id: 0,
+            hw_unit_id: [0xCA, 0xFE, 0xBA, 0xBE],
             dpi_stage: None,
+            dpi_lod: 0,
+            dpi_independent_y: false,
+            dpi_supports_lod: false,
             polling_rate: None,
-            onboard_slots,
+            supported_rate_mask_8060: 0,
+            supported_rate_mask_8061: 0,
+            onboard_slots: BTreeMap::new(),
+            onboard_desc: Some(onboard_desc),
+            onboard_mode: OnboardMode::Onboard,
+            current_profile_sector: 1,
+            current_dpi_index: 0,
+            onboard_sectors,
+            pending_onboard_write: None,
             button_mappings: BTreeMap::new(),
+            lighting_zones: standard_rgb_zones(),
             lighting: BTreeMap::new(),
+            lighting_sw_control: false,
             sidetone: None,
             inject_protocol_error: None,
         })
@@ -152,19 +333,40 @@ impl MockTransport {
             features: vec![
                 FeatureId::FEATURE_SET,
                 FeatureId::DEVICE_NAME,
-                FeatureId::BATTERY_STATUS,
+                FeatureId::ADC_MEASUREMENT,
+                FeatureId::DEVICE_FW_VERSION,
                 FeatureId::SIDETONE,
             ],
             battery: Some(BatteryStatus {
                 percentage: 100,
-                next_percentage: Some(100),
+                next_percentage: None,
                 charging_state: ChargingState::Full,
             }),
+            battery_voltage_mv: Some(4030),
+            battery_flags: 0x07,
+            device_type_byte: HidppDeviceType::Headset.as_byte(),
+            hw_transport_flags: TRANSPORT_USB | TRANSPORT_EQUAD,
+            hw_model_id: [0x0A, 0xAA, 0x00, 0x00, 0x00, 0x00],
+            hw_extended_model_id: 0,
+            hw_unit_id: [0x11, 0x22, 0x33, 0x44],
             dpi_stage: None,
+            dpi_lod: 0,
+            dpi_independent_y: false,
+            dpi_supports_lod: false,
             polling_rate: None,
+            supported_rate_mask_8060: 0,
+            supported_rate_mask_8061: 0,
             onboard_slots: BTreeMap::new(),
+            onboard_desc: None,
+            onboard_mode: OnboardMode::Host,
+            current_profile_sector: 0,
+            current_dpi_index: 0,
+            onboard_sectors: BTreeMap::new(),
+            pending_onboard_write: None,
             button_mappings: BTreeMap::new(),
+            lighting_zones: Vec::new(),
             lighting: BTreeMap::new(),
+            lighting_sw_control: false,
             sidetone: SidetoneLevel::new(40).ok(),
             inject_protocol_error: None,
         })
@@ -172,7 +374,7 @@ impl MockTransport {
 
     /// Returns a read-only snapshot of the simulated device state.
     #[must_use]
-    pub const fn state(&self) -> &MockDeviceState {
+    pub fn state(&self) -> &MockDeviceState {
         &self.state
     }
 
@@ -192,7 +394,7 @@ impl MockTransport {
         self.recorded_requests.clear();
     }
 
-    /// Returns a placeholder helper matching lighting config updates if inspected.
+    /// Returns `true` when lighting data has been applied for the given config's zone.
     #[must_use]
     pub fn has_lighting_zone(&self, config: &LightingConfig) -> bool {
         self.state.lighting.contains_key(&config.zone_id)
@@ -220,8 +422,6 @@ impl MockTransport {
     }
 
     fn error_packet(&self, req: &HidppPacket, code: u8) -> Result<HidppPacket, DomainError> {
-        // HID++ 2.0 error wire layout:
-        // [report_id, device_idx, 0xFF, offending_feature_idx, (fn<<4)|sw, error_code, 0x00]
         let req_fn_sw = ((req.function_id() & 0x0F) << 4) | (req.software_id() & 0x0F);
         let offending_feature = req.feature_index();
         HidppPacket::new(
@@ -281,17 +481,43 @@ impl MockTransport {
                     return self.error_packet(req, 0x03);
                 };
                 let id_bytes = fid.raw().to_be_bytes();
+                let mut resp_payload = vec![id_bytes[0], id_bytes[1], 0x00];
+                if req.report_id() != ReportId::Short {
+                    resp_payload.push(0x01); // feature_version
+                }
                 HidppPacket::new(
                     req.report_id(),
                     self.state.device_index,
                     req.feature_index(),
                     0x01,
                     req.software_id(),
-                    &[id_bytes[0], id_bytes[1], 0x00],
+                    &resp_payload,
                 )
             }
             _ => self.error_packet(req, 0x07),
         }
+    }
+
+    fn handle_device_fw_version(&self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        if req.function_id() != 0x00 {
+            return self.error_packet(req, 0x07);
+        }
+        let tf = self.state.hw_transport_flags.to_be_bytes();
+        let mut p = [0u8; 14];
+        p[0] = 2; // entity_count
+        p[1..5].copy_from_slice(&self.state.hw_unit_id);
+        p[5] = tf[0];
+        p[6] = tf[1];
+        p[7..13].copy_from_slice(&self.state.hw_model_id);
+        p[13] = self.state.hw_extended_model_id;
+        HidppPacket::new(
+            ReportId::Long,
+            self.state.device_index,
+            req.feature_index(),
+            0x00,
+            req.software_id(),
+            &p,
+        )
     }
 
     fn handle_device_name(&self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
@@ -322,38 +548,107 @@ impl MockTransport {
                     slice,
                 )
             }
+            0x02 => HidppPacket::new(
+                req.report_id(),
+                self.state.device_index,
+                req.feature_index(),
+                0x02,
+                req.software_id(),
+                &[self.state.device_type_byte],
+            ),
             _ => self.error_packet(req, 0x07),
         }
     }
 
-    fn handle_battery(&self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
-        let Some(bat) = self.state.battery else {
-            return self.error_packet(req, 0x09);
-        };
-        let state_code = match bat.charging_state {
-            ChargingState::Discharging => 0,
-            ChargingState::Charging => 1,
-            ChargingState::AlmostFull => 2,
-            ChargingState::Full => 3,
-            ChargingState::SlowRecharge => 4,
-            ChargingState::Error => 5,
-        };
-        HidppPacket::new(
-            req.report_id(),
-            self.state.device_index,
-            req.feature_index(),
-            req.function_id(),
-            req.software_id(),
-            &[
-                bat.percentage,
-                bat.next_percentage.unwrap_or(bat.percentage),
-                state_code,
-            ],
-        )
+    fn handle_battery(&self, id: FeatureId, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        match id {
+            FeatureId::BATTERY_STATUS => {
+                let Some(bat) = self.state.battery else {
+                    return self.error_packet(req, 0x09);
+                };
+                let state_code = match bat.charging_state {
+                    ChargingState::Discharging => 0,
+                    ChargingState::Charging => 1,
+                    ChargingState::AlmostFull => 2,
+                    ChargingState::Full => 3,
+                    ChargingState::SlowRecharge => 4,
+                    ChargingState::Error => 5,
+                };
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x00,
+                    req.software_id(),
+                    &[
+                        bat.percentage,
+                        bat.next_percentage.unwrap_or(bat.percentage),
+                        state_code,
+                    ],
+                )
+            }
+            FeatureId::UNIFIED_BATTERY => {
+                let Some(bat) = self.state.battery else {
+                    return self.error_packet(req, 0x09);
+                };
+                let state_code = match bat.charging_state {
+                    ChargingState::Discharging => 0,
+                    ChargingState::Charging => 1,
+                    ChargingState::SlowRecharge => 2,
+                    ChargingState::Full | ChargingState::AlmostFull => 3,
+                    ChargingState::Error => 4,
+                };
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x01,
+                    req.software_id(),
+                    &[bat.percentage, 0x04, state_code],
+                )
+            }
+            FeatureId::BATTERY_VOLTAGE | FeatureId::ADC_MEASUREMENT => {
+                let Some(mv) = self.state.battery_voltage_mv else {
+                    return self.error_packet(req, 0x09);
+                };
+                let b = mv.to_be_bytes();
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x00,
+                    req.software_id(),
+                    &[b[0], b[1], self.state.battery_flags],
+                )
+            }
+            _ => self.error_packet(req, 0x09),
+        }
     }
 
     fn handle_dpi(&mut self, id: FeatureId, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
         match (id, req.function_id()) {
+            (FeatureId::ADJUSTABLE_DPI, 0x00) => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x00,
+                req.software_id(),
+                &[1],
+            ),
+            (FeatureId::ADJUSTABLE_DPI, 0x01) => {
+                // 100..=25600 in steps of 50 (0xE000 | 50 = 0xE032)
+                let min = 100u16.to_be_bytes();
+                let step = (0xE000u16 | 50).to_be_bytes();
+                let max = 25_600u16.to_be_bytes();
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x01,
+                    req.software_id(),
+                    &[0, min[0], min[1], step[0], step[1], max[0], max[1], 0, 0],
+                )
+            }
             (FeatureId::ADJUSTABLE_DPI, 0x02) => {
                 let stage = self.state.dpi_stage.unwrap_or(DpiStage {
                     index: 0,
@@ -361,13 +656,14 @@ impl MockTransport {
                     y: 800,
                 });
                 let b = stage.x.to_be_bytes();
+                let def = 800u16.to_be_bytes();
                 HidppPacket::new(
-                    ReportId::Short,
+                    ReportId::Long,
                     self.state.device_index,
                     req.feature_index(),
                     0x02,
                     req.software_id(),
-                    &[0, b[0], b[1]],
+                    &[0, b[0], b[1], def[0], def[1]],
                 )
             }
             (FeatureId::ADJUSTABLE_DPI, 0x03) => {
@@ -376,7 +672,24 @@ impl MockTransport {
                 self.state.dpi_stage = Some(DpiStage::symmetric(0, val)?);
                 Ok(req.clone())
             }
-            (FeatureId::EXTENDED_ADJUSTABLE_DPI, 0x02) => {
+            (FeatureId::EXTENDED_ADJUSTABLE_DPI, 0x01) => {
+                let mut flags = 0u8;
+                if self.state.dpi_independent_y {
+                    flags |= 0x01;
+                }
+                if self.state.dpi_supports_lod {
+                    flags |= 0x02;
+                }
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x01,
+                    req.software_id(),
+                    &[0, 0, flags],
+                )
+            }
+            (FeatureId::EXTENDED_ADJUSTABLE_DPI, 0x05) => {
                 let stage = self.state.dpi_stage.unwrap_or(DpiStage {
                     index: 0,
                     x: 800,
@@ -384,23 +697,40 @@ impl MockTransport {
                 });
                 let x = stage.x.to_be_bytes();
                 let y = stage.y.to_be_bytes();
+                let def = 800u16.to_be_bytes();
                 HidppPacket::new(
                     ReportId::Long,
                     self.state.device_index,
                     req.feature_index(),
-                    0x02,
+                    0x05,
                     req.software_id(),
-                    &[stage.index, x[0], x[1], y[0], y[1], 0x00],
+                    &[
+                        0,
+                        x[0],
+                        x[1],
+                        def[0],
+                        def[1],
+                        y[0],
+                        y[1],
+                        def[0],
+                        def[1],
+                        self.state.dpi_lod,
+                        2,
+                    ],
                 )
             }
-            (FeatureId::EXTENDED_ADJUSTABLE_DPI, 0x03) => {
+            (FeatureId::EXTENDED_ADJUSTABLE_DPI, 0x06) => {
                 let p = req.payload();
-                let stage = DpiStage::new(
-                    p[1],
-                    u16::from_be_bytes([p[2], p[3]]),
-                    u16::from_be_bytes([p[4], p[5]]),
-                )?;
-                self.state.dpi_stage = Some(stage);
+                let x = u16::from_be_bytes([p[1], p[2]]);
+                let y = u16::from_be_bytes([p[3], p[4]]);
+                let lod = p[5];
+                if self.state.dpi_supports_lod && lod == 0 {
+                    return self.error_packet(req, 0x02);
+                }
+                self.state.dpi_stage = Some(DpiStage::new(0, x, y)?);
+                if self.state.dpi_supports_lod {
+                    self.state.dpi_lod = lod;
+                }
                 Ok(req.clone())
             }
             _ => self.error_packet(req, 0x07),
@@ -413,6 +743,14 @@ impl MockTransport {
         req: &HidppPacket,
     ) -> Result<HidppPacket, DomainError> {
         match (id, req.function_id()) {
+            (FeatureId::REPORT_RATE, 0x00) => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x00,
+                req.software_id(),
+                &[self.state.supported_rate_mask_8060],
+            ),
             (FeatureId::REPORT_RATE, 0x01) => {
                 let ms = match self.state.polling_rate.unwrap_or(PollingRate::Hz1000) {
                     PollingRate::Hz125 => 8,
@@ -421,7 +759,7 @@ impl MockTransport {
                     _ => 1,
                 };
                 HidppPacket::new(
-                    ReportId::Short,
+                    ReportId::Long,
                     self.state.device_index,
                     req.feature_index(),
                     0x01,
@@ -441,34 +779,36 @@ impl MockTransport {
                 Ok(req.clone())
             }
             (FeatureId::EXTENDED_REPORT_RATE, 0x01) => {
-                let us = self
-                    .state
-                    .polling_rate
-                    .unwrap_or(PollingRate::Hz1000)
-                    .interval_us()
-                    .to_be_bytes();
+                let m = self.state.supported_rate_mask_8061.to_be_bytes();
                 HidppPacket::new(
                     ReportId::Long,
                     self.state.device_index,
                     req.feature_index(),
                     0x01,
                     req.software_id(),
-                    &[us[0], us[1]],
+                    &[m[0], m[1]],
                 )
             }
             (FeatureId::EXTENDED_REPORT_RATE, 0x02) => {
-                let p = req.payload();
-                let us = u16::from_be_bytes([p[0], p[1]]);
-                let rate = match us {
-                    8000 => PollingRate::Hz125,
-                    4000 => PollingRate::Hz250,
-                    2000 => PollingRate::Hz500,
-                    1000 => PollingRate::Hz1000,
-                    500 => PollingRate::Hz2000,
-                    250 => PollingRate::Hz4000,
-                    125 => PollingRate::Hz8000,
-                    _ => return self.error_packet(req, 0x03),
+                let idx =
+                    rate_to_index_8061(self.state.polling_rate.unwrap_or(PollingRate::Hz1000));
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x02,
+                    req.software_id(),
+                    &[idx],
+                )
+            }
+            (FeatureId::EXTENDED_REPORT_RATE, 0x03) => {
+                let idx = req.payload()[0];
+                let Ok(rate) = rate_from_index_8061(idx) else {
+                    return self.error_packet(req, 0x02);
                 };
+                if (self.state.supported_rate_mask_8061 & (1u16 << idx)) == 0 {
+                    return self.error_packet(req, 0x02);
+                }
                 self.state.polling_rate = Some(rate);
                 Ok(req.clone())
             }
@@ -477,35 +817,265 @@ impl MockTransport {
     }
 
     fn handle_onboard(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        let p = req.payload();
         match req.function_id() {
+            0x00 => {
+                let Some(desc) = self.state.onboard_desc else {
+                    return self.error_packet(req, 0x09);
+                };
+                let ss = desc.sector_size.to_be_bytes();
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x00,
+                    req.software_id(),
+                    &[
+                        desc.memory_model_id,
+                        desc.profile_format_id,
+                        desc.macro_format_id,
+                        desc.profile_count,
+                        desc.profile_count_oob,
+                        desc.button_count,
+                        desc.sector_count,
+                        ss[0],
+                        ss[1],
+                        desc.mechanical_layout,
+                        desc.various_info,
+                    ],
+                )
+            }
+            0x01 => {
+                let Ok(mode) = OnboardMode::from_byte(p[0]) else {
+                    return self.error_packet(req, 0x02);
+                };
+                self.state.onboard_mode = mode;
+                Ok(req.clone())
+            }
+            0x02 => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x02,
+                req.software_id(),
+                &[self.state.onboard_mode as u8],
+            ),
+            0x03 => {
+                self.state.current_profile_sector = u16::from_be_bytes([p[0], p[1]]);
+                Ok(req.clone())
+            }
+            0x04 => {
+                let s = self.state.current_profile_sector.to_be_bytes();
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x04,
+                    req.software_id(),
+                    &[s[0], s[1]],
+                )
+            }
             0x05 => {
-                let slot = req.payload()[0];
-                let raw = self
-                    .state
-                    .onboard_slots
-                    .get(&slot)
-                    .copied()
-                    .unwrap_or([0u8; 16]);
+                let sector = u16::from_be_bytes([p[0], p[1]]);
+                let offset = usize::from(u16::from_be_bytes([p[2], p[3]]));
+                let Some(data) = self.state.onboard_sectors.get(&sector) else {
+                    return self.error_packet(req, 0x03);
+                };
+                if offset + 16 > data.len() {
+                    return self.error_packet(req, 0x03);
+                }
+                let mut chunk = [0u8; 16];
+                chunk.copy_from_slice(&data[offset..offset + 16]);
                 HidppPacket::new_exact(
                     ReportId::Long,
                     self.state.device_index,
                     req.feature_index(),
                     0x05,
                     req.software_id(),
-                    &raw,
+                    &chunk,
                 )
             }
             0x06 => {
-                let p = req.payload();
-                if p.len() != 16 {
-                    return Err(DomainError::InvalidPacketLength {
-                        expected: 16,
-                        actual: p.len(),
-                    });
+                let sector = u16::from_be_bytes([p[0], p[1]]);
+                let offset = u16::from_be_bytes([p[2], p[3]]);
+                let count = u16::from_be_bytes([p[4], p[5]]);
+                self.state.pending_onboard_write = Some(MockOnboardWriteTx {
+                    sector,
+                    offset,
+                    count,
+                    buffer: Vec::with_capacity(usize::from(count)),
+                });
+                Ok(req.clone())
+            }
+            0x07 => {
+                let Some(tx) = self.state.pending_onboard_write.as_mut() else {
+                    return self.error_packet(req, 0x02);
+                };
+                tx.buffer.extend_from_slice(p);
+                Ok(req.clone())
+            }
+            0x08 => {
+                let Some(tx) = self.state.pending_onboard_write.take() else {
+                    return self.error_packet(req, 0x02);
+                };
+                let sector_len = self
+                    .state
+                    .onboard_desc
+                    .map_or(256, |d| usize::from(d.sector_size));
+                let entry = self
+                    .state
+                    .onboard_sectors
+                    .entry(tx.sector)
+                    .or_insert_with(|| vec![0u8; sector_len]);
+                let start = usize::from(tx.offset);
+                let write_len = usize::from(tx.count).min(tx.buffer.len());
+                if start + write_len > entry.len() {
+                    return self.error_packet(req, 0x03);
                 }
-                let mut raw = [0u8; 16];
-                raw.copy_from_slice(p);
-                self.state.onboard_slots.insert(raw[0], raw);
+                entry[start..start + write_len].copy_from_slice(&tx.buffer[..write_len]);
+                Ok(req.clone())
+            }
+            0x0B => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x0B,
+                req.software_id(),
+                &[self.state.current_dpi_index],
+            ),
+            0x0C => {
+                self.state.current_dpi_index = p[0];
+                Ok(req.clone())
+            }
+            _ => self.error_packet(req, 0x07),
+        }
+    }
+
+    fn handle_rgb_effects(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        let p = req.payload();
+        match req.function_id() {
+            0x00 => match p[2] {
+                0x00 => HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x00,
+                    req.software_id(),
+                    &[0xFF, 0xFF, self.state.lighting_zones.len() as u8],
+                ),
+                0x01 => {
+                    let cluster_id = p[0];
+                    let Some(zone) = self
+                        .state
+                        .lighting_zones
+                        .iter()
+                        .find(|z| z.zone_id == cluster_id)
+                    else {
+                        return self.error_packet(req, 0x03);
+                    };
+                    HidppPacket::new(
+                        ReportId::Long,
+                        self.state.device_index,
+                        req.feature_index(),
+                        0x00,
+                        req.software_id(),
+                        &[cluster_id, 0x00, 0x00, zone.effects.len() as u8],
+                    )
+                }
+                0x02 => {
+                    let cluster_id = p[0];
+                    let eff_idx = p[1];
+                    let Some(zone) = self
+                        .state
+                        .lighting_zones
+                        .iter()
+                        .find(|z| z.zone_id == cluster_id)
+                    else {
+                        return self.error_packet(req, 0x03);
+                    };
+                    let Some(eff) = zone.effects.get(usize::from(eff_idx)) else {
+                        return self.error_packet(req, 0x03);
+                    };
+                    let eid = eff.effect_id.to_be_bytes();
+                    HidppPacket::new(
+                        ReportId::Long,
+                        self.state.device_index,
+                        req.feature_index(),
+                        0x00,
+                        req.software_id(),
+                        &[cluster_id, eff_idx, eid[0], eid[1]],
+                    )
+                }
+                _ => self.error_packet(req, 0x02),
+            },
+            0x01 => {
+                self.state.lighting.insert(p[0], p.to_vec());
+                Ok(req.clone())
+            }
+            0x05 => {
+                self.state.lighting_sw_control = p[0] != 0;
+                Ok(req.clone())
+            }
+            _ => self.error_packet(req, 0x07),
+        }
+    }
+
+    fn handle_color_leds(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        let p = req.payload();
+        match req.function_id() {
+            0x00 => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x00,
+                req.software_id(),
+                &[self.state.lighting_zones.len() as u8],
+            ),
+            0x01 => {
+                let zone_idx = usize::from(p[0]);
+                let Some(zone) = self.state.lighting_zones.get(zone_idx) else {
+                    return self.error_packet(req, 0x03);
+                };
+                let loc = zone.location.to_be_bytes();
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x01,
+                    req.software_id(),
+                    &[zone.zone_id, loc[0], loc[1], zone.effects.len() as u8],
+                )
+            }
+            0x02 => {
+                let zone_id = p[0];
+                let eff_idx = p[1];
+                let Some(zone) = self
+                    .state
+                    .lighting_zones
+                    .iter()
+                    .find(|z| z.zone_id == zone_id)
+                else {
+                    return self.error_packet(req, 0x03);
+                };
+                let Some(eff) = zone.effects.get(usize::from(eff_idx)) else {
+                    return self.error_packet(req, 0x03);
+                };
+                let eid = eff.effect_id.to_be_bytes();
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x02,
+                    req.software_id(),
+                    &[zone_id, eff_idx, eid[0], eid[1]],
+                )
+            }
+            0x03 => {
+                self.state.lighting.insert(p[0], p.to_vec());
+                Ok(req.clone())
+            }
+            0x08 => {
+                self.state.lighting_sw_control = p[0] != 0;
                 Ok(req.clone())
             }
             _ => self.error_packet(req, 0x07),
@@ -515,7 +1085,7 @@ impl MockTransport {
     fn handle_sidetone(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
         match req.function_id() {
             0x00 => {
-                let raw = self.state.sidetone.map_or(0, SidetoneLevel::to_raw_128);
+                let raw = self.state.sidetone.map_or(0, SidetoneLevel::as_percent);
                 HidppPacket::new(
                     ReportId::Long,
                     self.state.device_index,
@@ -526,7 +1096,7 @@ impl MockTransport {
                 )
             }
             0x01 => {
-                self.state.sidetone = Some(SidetoneLevel::from_raw_128(req.payload()[0]));
+                self.state.sidetone = Some(SidetoneLevel::new(req.payload()[0])?);
                 Ok(req.clone())
             }
             _ => self.error_packet(req, 0x07),
@@ -558,8 +1128,12 @@ impl HidTransport for MockTransport {
         match feature_id {
             FeatureId::ROOT => self.handle_root(request),
             FeatureId::FEATURE_SET => self.handle_feature_set(request),
+            FeatureId::DEVICE_FW_VERSION => self.handle_device_fw_version(request),
             FeatureId::DEVICE_NAME => self.handle_device_name(request),
-            FeatureId::BATTERY_STATUS | FeatureId::UNIFIED_BATTERY => self.handle_battery(request),
+            FeatureId::BATTERY_STATUS
+            | FeatureId::BATTERY_VOLTAGE
+            | FeatureId::UNIFIED_BATTERY
+            | FeatureId::ADC_MEASUREMENT => self.handle_battery(feature_id, request),
             FeatureId::ADJUSTABLE_DPI | FeatureId::EXTENDED_ADJUSTABLE_DPI => {
                 self.handle_dpi(feature_id, request)
             }
@@ -569,19 +1143,29 @@ impl HidTransport for MockTransport {
             FeatureId::ONBOARD_PROFILES => self.handle_onboard(request),
             FeatureId::REPROG_CONTROLS_V4 => {
                 let p = request.payload();
-                let cid = u16::from_be_bytes([p[0], p[1]]);
-                let diverted = p[2] & 0x01 != 0;
-                self.state.button_mappings.insert(
-                    cid,
-                    ButtonMapping::new(cid, domain::ButtonAction::Default, diverted),
-                );
-                Ok(request.clone())
+                match request.function_id() {
+                    0x00 => HidppPacket::new(
+                        ReportId::Long,
+                        self.state.device_index,
+                        request.feature_index(),
+                        0x00,
+                        request.software_id(),
+                        &[5],
+                    ),
+                    0x03 => {
+                        let cid = u16::from_be_bytes([p[0], p[1]]);
+                        let diverted = p[2] & 0x01 != 0;
+                        self.state.button_mappings.insert(
+                            cid,
+                            ButtonMapping::new(cid, ButtonAction::Default, diverted),
+                        );
+                        Ok(request.clone())
+                    }
+                    _ => self.error_packet(request, 0x07),
+                }
             }
-            FeatureId::COLOR_LEDS | FeatureId::RGB_EFFECTS => {
-                let p = request.payload();
-                self.state.lighting.insert(p[0], p.to_vec());
-                Ok(request.clone())
-            }
+            FeatureId::COLOR_LEDS => self.handle_color_leds(request),
+            FeatureId::RGB_EFFECTS => self.handle_rgb_effects(request),
             FeatureId::SIDETONE => self.handle_sidetone(request),
             _ => self.error_packet(request, 0x09),
         }

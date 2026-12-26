@@ -89,14 +89,15 @@ pub fn decode_get_feature_count(packet: &HidppPacket) -> Result<u8, DomainError>
         .ok_or_else(|| DomainError::InvalidPacket("missing feature count".into()))
 }
 
-/// Builds an `IFeatureSet::getFeatureId(index)` request (fn `1`).
+/// Builds an `IFeatureSet::getFeatureId(index)` request (fn `1`) using a long report
+/// so `p[3]` (`feature_version`) is reliably returned on real HID++ 2.0 devices (`v1+`).
 pub fn encode_get_feature_id(
     device_index: u8,
     feature_set_index: u8,
     table_index: u8,
 ) -> Result<HidppPacket, DomainError> {
     HidppPacket::new(
-        ReportId::Short,
+        ReportId::Long,
         device_index,
         feature_set_index,
         0x01,

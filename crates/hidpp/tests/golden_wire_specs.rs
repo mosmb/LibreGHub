@@ -1,0 +1,549 @@
+//! Golden wire-frame regression tests for verified Logitech HID++ 2.0 feature codecs.
+
+use domain::{
+    ButtonAction, ButtonMapping, ChargingState, ConnectionMode, DeviceCapability, DeviceKind,
+    DomainError, DpiConfig, DpiStage, LightingConfig, LightingEffect, OnboardBackupStore,
+    OnboardProfile, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UsbId,
+};
+use hidpp::codec::device_info::{
+    decode_get_device_info, encode_get_device_info, TRANSPORT_BLE, TRANSPORT_EQUAD, TRANSPORT_USB,
+};
+use hidpp::codec::device_name::{
+    decode_device_type, decode_name_chunk, encode_get_count, encode_get_device_type,
+    encode_get_name_chunk, HidppDeviceType,
+};
+use hidpp::codec::dpi::{
+    decode_capabilities_2202, decode_dpi_2201, decode_dpi_list_2201, decode_dpi_state_2202,
+    encode_get_dpi_2202, encode_set_dpi_2202,
+};
+use hidpp::codec::lighting::{
+    decode_cluster_count_8071, decode_cluster_effect_count_8071, decode_cluster_effect_id_8071,
+    decode_zone_count_8070, decode_zone_effect_id_8070, decode_zone_info_8070,
+    encode_set_cluster_effect_8071, encode_set_zone_effect_8070, EFFECT_ID_BREATHING,
+    EFFECT_ID_CYCLE, EFFECT_ID_FIXED, EFFECT_ID_OFF,
+};
+use hidpp::codec::onboard_profiles::{
+    crc16_ccitt_false, update_sector_crc, verify_sector_crc, OnboardMode,
+};
+use hidpp::codec::polling_rate::{
+    decode_rate_8060, decode_rate_8061, decode_rate_list_8060, decode_rate_list_8061,
+    encode_set_rate_8061,
+};
+use hidpp::codec::root::encode_get_feature_id;
+use hidpp::codec::{battery, controls, sidetone};
+use hidpp::{
+    DeviceCatalog, DeviceSession, FeatureId, FeatureSafetyPolicy, HidppPacket, MockTransport,
+    ReportId,
+};
+
+#[derive(Default)]
+struct NoopBackupStore {
+    saved: usize,
+}
+
+impl OnboardBackupStore for NoopBackupStore {
+    fn save_backup(&mut self, _backup: &ProfileBackup) -> Result<(), DomainError> {
+        self.saved += 1;
+        Ok(())
+    }
+
+    fn list_backups(&self, _device_id: &str) -> Result<Vec<ProfileBackup>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    fn latest_backup(
+        &self,
+        _device_id: &str,
+        _slot: u8,
+    ) -> Result<Option<ProfileBackup>, DomainError> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn feature_safety_allows_read_only_identity_and_battery_features_never_write() {
+    for id in [
+        FeatureId::DEVICE_FW_VERSION,
+        FeatureId::BATTERY_VOLTAGE,
+        FeatureId::ADC_MEASUREMENT,
+    ] {
+        assert!(
+            FeatureSafetyPolicy::is_readable(id),
+            "{id} must be readable"
+        );
+        assert!(
+            !FeatureSafetyPolicy::is_writable(id),
+            "{id} must NEVER be writable"
+        );
+    }
+}
+
+#[test]
+fn root_get_feature_id_uses_long_report_for_version_byte() {
+    let req = encode_get_feature_id(0x01, 0x01, 0x03).expect("req");
+    assert_eq!(req.report_id(), ReportId::Long);
+    assert_eq!(req.to_bytes().len(), 20);
+    assert_eq!(req.payload()[0], 0x03);
+}
+
+#[test]
+fn device_fw_version_0003_discards_unit_id_completely() {
+    let req = encode_get_device_info(0x01, 0x04).expect("req");
+    assert_eq!(req.report_id(), ReportId::Long);
+    assert_eq!(req.function_id(), 0x00);
+
+    // entity=2, unitId=DEADBEEF (secret), transport=USB|eQuad|BLE (0x000E), model=B37801020304, ext=7
+    let resp = HidppPacket::new(
+        ReportId::Long,
+        0x01,
+        0x04,
+        0x00,
+        0x0A,
+        &[
+            2, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x0E, 0xB3, 0x78, 0x01, 0x02, 0x03, 0x04, 7,
+        ],
+    )
+    .expect("resp");
+
+    let ident = decode_get_device_info(&resp).expect("decode");
+    assert_eq!(ident.entity_count, 2);
+    assert_eq!(
+        ident.transport_flags,
+        TRANSPORT_USB | TRANSPORT_EQUAD | TRANSPORT_BLE
+    );
+    assert_eq!(ident.model_id_hex, "B37801020304");
+    assert_eq!(ident.extended_model_id, 7);
+    assert_eq!(
+        ident.supported_connections(),
+        vec![
+            ConnectionMode::WiredUsb,
+            ConnectionMode::Lightspeed,
+            ConnectionMode::Bluetooth,
+        ]
+    );
+    let debug_repr = format!("{ident:?}");
+    assert!(!debug_repr.to_ascii_uppercase().contains("DEADBEEF"));
+}
+
+#[test]
+fn device_name_0005_uses_long_reports_trims_nul_and_decodes_type() {
+    assert_eq!(encode_get_count(1, 2).unwrap().report_id(), ReportId::Long);
+    assert_eq!(
+        encode_get_name_chunk(1, 2, 0).unwrap().report_id(),
+        ReportId::Long
+    );
+    assert_eq!(
+        encode_get_device_type(1, 2).unwrap().report_id(),
+        ReportId::Long
+    );
+
+    let chunk_resp =
+        HidppPacket::new(ReportId::Long, 1, 2, 1, 0x0A, b"PRO X\0\0\0").expect("chunk");
+    assert_eq!(decode_name_chunk(&chunk_resp, 8).unwrap(), b"PRO X");
+
+    for (raw, expected, kind) in [
+        (0x00, HidppDeviceType::Keyboard, Some(DeviceKind::Keyboard)),
+        (0x03, HidppDeviceType::Mouse, Some(DeviceKind::Mouse)),
+        (0x08, HidppDeviceType::Headset, Some(DeviceKind::Headset)),
+    ] {
+        let type_resp = HidppPacket::new(ReportId::Long, 1, 2, 2, 0x0A, &[raw]).expect("type");
+        let parsed = decode_device_type(&type_resp).expect("decode type");
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.to_device_kind(), kind);
+    }
+}
+
+#[test]
+fn all_four_battery_codecs_match_real_linux_kernel_specs() {
+    // 0x1004 UnifiedBattery: 2=SlowRecharge, 3=Full, 4=Error; p[0]=0 falls back to p[1] bitmask.
+    let u_slow = HidppPacket::new(ReportId::Long, 1, 3, 1, 0x0A, &[0, 0x04, 2]).unwrap();
+    let decoded_slow = battery::decode_status_1004(&u_slow).unwrap();
+    assert_eq!(decoded_slow.percentage, 50);
+    assert_eq!(decoded_slow.charging_state, ChargingState::SlowRecharge);
+
+    let u_full = HidppPacket::new(ReportId::Long, 1, 3, 1, 0x0A, &[100, 0x08, 3]).unwrap();
+    assert_eq!(
+        battery::decode_status_1004(&u_full).unwrap().charging_state,
+        ChargingState::Full
+    );
+
+    let u_err = HidppPacket::new(ReportId::Long, 1, 3, 1, 0x0A, &[0, 0x01, 4]).unwrap();
+    let decoded_err = battery::decode_status_1004(&u_err).unwrap();
+    assert_eq!(decoded_err.percentage, 5);
+    assert_eq!(decoded_err.charging_state, ChargingState::Error);
+
+    // 0x1001 BatteryVoltage: 4043 mV -> 87%, external power flags.
+    let v_dis = HidppPacket::new(ReportId::Long, 1, 3, 0, 0x0A, &[0x0F, 0xCB, 0x00]).unwrap();
+    let bd = battery::decode_voltage_1001(&v_dis).unwrap();
+    assert_eq!(bd.percentage, 87);
+    assert_eq!(bd.charging_state, ChargingState::Discharging);
+
+    let v_chg = HidppPacket::new(ReportId::Long, 1, 3, 0, 0x0A, &[0x10, 0x5A, 0x80]).unwrap();
+    let bc = battery::decode_voltage_1001(&v_chg).unwrap();
+    assert_eq!(bc.percentage, 100);
+    assert_eq!(bc.charging_state, ChargingState::Charging);
+
+    let v_slow = HidppPacket::new(ReportId::Long, 1, 3, 0, 0x0A, &[0x0D, 0xAC, 0x90]).unwrap();
+    let bs = battery::decode_voltage_1001(&v_slow).unwrap();
+    assert_eq!(bs.percentage, 1);
+    assert_eq!(bs.charging_state, ChargingState::SlowRecharge);
+
+    let v_full = HidppPacket::new(ReportId::Long, 1, 3, 0, 0x0A, &[0x10, 0x5A, 0x81]).unwrap();
+    assert_eq!(
+        battery::decode_voltage_1001(&v_full)
+            .unwrap()
+            .charging_state,
+        ChargingState::Full
+    );
+
+    // 0x1F20 ADCMeasurement headset: 4030 mV -> 100%, 3399 mV -> 1%, <3399 -> 0%.
+    let a_full = HidppPacket::new(ReportId::Long, 0xFF, 3, 0, 0x0A, &[0x0F, 0xBE, 0x07]).unwrap();
+    let af = battery::decode_adc_1f20(&a_full).unwrap();
+    assert_eq!(af.percentage, 100);
+    assert_eq!(af.charging_state, ChargingState::Full);
+
+    let a_low = HidppPacket::new(ReportId::Long, 0xFF, 3, 0, 0x0A, &[0x0D, 0x47, 0x01]).unwrap();
+    let al = battery::decode_adc_1f20(&a_low).unwrap();
+    assert_eq!(al.percentage, 1);
+    assert_eq!(al.charging_state, ChargingState::Discharging);
+
+    let a_chg = HidppPacket::new(ReportId::Long, 0xFF, 3, 0, 0x0A, &[0x0D, 0x00, 0x03]).unwrap();
+    let ac = battery::decode_adc_1f20(&a_chg).unwrap();
+    assert_eq!(ac.percentage, 0);
+    assert_eq!(ac.charging_state, ChargingState::Charging);
+}
+
+#[test]
+fn dpi_2201_and_2202_real_wire_layout_and_lod_guard() {
+    // 0x2201 getSensorDpiList: 400, 800, 1000..=3200 step 100 (0xE064), terminated by 0x0000.
+    let list_pkt = HidppPacket::new(
+        ReportId::Long,
+        1,
+        5,
+        1,
+        0x0A,
+        &[
+            0, 0x01, 0x90, 0x03, 0x20, 0x03, 0xE8, 0xE0, 0x64, 0x0C, 0x80, 0x00, 0x00,
+        ],
+    )
+    .unwrap();
+    let spec = decode_dpi_list_2201(&list_pkt).unwrap();
+    assert!(spec.contains(400));
+    assert!(spec.contains(800));
+    assert!(spec.contains(1500));
+    assert!(!spec.contains(1550));
+
+    // 0x2201 fallback to default DPI when current == 0.
+    let get_2201 =
+        HidppPacket::new(ReportId::Long, 1, 5, 2, 0x0A, &[0, 0x00, 0x00, 0x03, 0x20]).unwrap();
+    assert_eq!(decode_dpi_2201(&get_2201, 0).unwrap().x, 800);
+
+    // 0x2202 caps & state & fn 6 encoding.
+    let caps_pkt = HidppPacket::new(ReportId::Long, 1, 6, 1, 0x0A, &[0, 0, 0x03]).unwrap();
+    let caps = decode_capabilities_2202(&caps_pkt).unwrap();
+    assert!(caps.supports_independent_y);
+    assert!(caps.supports_lod);
+
+    let req_get = encode_get_dpi_2202(1, 6, 0).unwrap();
+    assert_eq!(req_get.function_id(), 0x05);
+
+    let state_pkt = HidppPacket::new(
+        ReportId::Long,
+        1,
+        6,
+        5,
+        0x0A,
+        &[
+            0, 0x06, 0x40, 0x03, 0x20, 0x04, 0xB0, 0x03, 0x20, 0x02, 0x02,
+        ],
+    )
+    .unwrap();
+    let state = decode_dpi_state_2202(&state_pkt).unwrap();
+    assert_eq!((state.x, state.y, state.lod), (1600, 1200, 2));
+
+    let stage = DpiStage::new(0, 1600, 1200).unwrap();
+    assert!(encode_set_dpi_2202(1, 6, 0, stage, Some(0)).is_err());
+
+    let set_req = encode_set_dpi_2202(1, 6, 0, stage, Some(2)).unwrap();
+    assert_eq!(set_req.function_id(), 0x06);
+    assert_eq!(&set_req.payload()[..6], &[0, 0x06, 0x40, 0x04, 0xB0, 2]);
+}
+
+#[test]
+fn polling_rate_8060_and_8061_real_wire_formats_and_pre_write_check() {
+    let list_8060 = HidppPacket::new(ReportId::Long, 1, 7, 0, 0x0A, &[0b1000_1011]).unwrap();
+    assert_eq!(
+        decode_rate_list_8060(&list_8060).unwrap(),
+        vec![
+            PollingRate::Hz1000,
+            PollingRate::Hz500,
+            PollingRate::Hz250,
+            PollingRate::Hz125
+        ]
+    );
+    let get_8060 = HidppPacket::new(ReportId::Long, 1, 7, 1, 0x0A, &[4]).unwrap();
+    assert_eq!(decode_rate_8060(&get_8060).unwrap(), PollingRate::Hz250);
+
+    let list_8061 = HidppPacket::new(ReportId::Long, 1, 8, 1, 0x0A, &[0x00, 0x7F]).unwrap();
+    assert_eq!(decode_rate_list_8061(&list_8061).unwrap().len(), 7);
+
+    let get_8061 = HidppPacket::new(ReportId::Long, 1, 8, 2, 0x0A, &[6]).unwrap();
+    assert_eq!(decode_rate_8061(&get_8061).unwrap(), PollingRate::Hz8000);
+
+    let set_8061 = encode_set_rate_8061(1, 8, PollingRate::Hz4000).unwrap();
+    assert_eq!(set_8061.function_id(), 0x03);
+    assert_eq!(set_8061.payload()[0], 5);
+
+    // Unsupported rate must fail before emitting fn 3 write packet.
+    let mut mock = MockTransport::g_pro_x_lightspeed();
+    mock.state_mut().supported_rate_mask_8061 = 0x000F; // only up to 1000 Hz
+    let mut session = DeviceSession::new(mock);
+    session.discover().unwrap();
+    session.transport_mut().clear_recorded_requests();
+    let err = session
+        .set_polling_rate(PollingRate::Hz8000)
+        .expect_err("unadvertised 8 kHz must be rejected");
+    assert!(matches!(err, DomainError::UnsupportedFeature(_)));
+    assert!(session
+        .transport()
+        .recorded_requests()
+        .iter()
+        .all(|r| r.function_id() != 0x03));
+}
+
+#[test]
+fn onboard_profiles_8100_crc_format_allowlist_and_mode_controls() {
+    assert_eq!(crc16_ccitt_false(b"123456789"), 0x29B1);
+
+    let mut sector = vec![0x11u8; 256];
+    update_sector_crc(&mut sector).unwrap();
+    assert!(verify_sector_crc(&sector));
+    sector[12] ^= 0xFF;
+    assert!(!verify_sector_crc(&sector));
+
+    // Mode, active profile sector, and active DPI index on mouse.
+    let mut mouse = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+    mouse.discover().unwrap();
+    assert_eq!(mouse.get_onboard_mode().unwrap(), OnboardMode::Onboard);
+    mouse.set_onboard_mode(OnboardMode::Host).unwrap();
+    assert_eq!(mouse.get_onboard_mode().unwrap(), OnboardMode::Host);
+    mouse.set_current_profile_sector(2).unwrap();
+    assert_eq!(mouse.get_current_profile_sector().unwrap(), 2);
+    mouse.set_current_dpi_index(1).unwrap();
+    assert_eq!(mouse.get_current_dpi_index().unwrap(), 1);
+
+    // G915 keyboard (profile_format_id = 4) MUST fail closed with ZERO write frames.
+    let mut kb = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
+    kb.discover().unwrap();
+    kb.transport_mut().clear_recorded_requests();
+    let mut store = NoopBackupStore::default();
+    let prof = OnboardProfile::new(0, "Blocked".into());
+    let err = kb
+        .write_onboard_profile(&prof, &mut store, 100)
+        .expect_err("format 4 must fail closed");
+    assert!(matches!(err, DomainError::ReadOnlyMode { .. }));
+    assert_eq!(store.saved, 0);
+    assert!(kb
+        .transport()
+        .recorded_requests()
+        .iter()
+        .all(|r| !matches!(r.function_id(), 0x06..=0x08)));
+
+    // Corrupted sector CRC on G PRO X mouse (format 3) MUST fail closed with ZERO write frames.
+    let mut corrupted_mock = MockTransport::g_pro_x_lightspeed();
+    corrupted_mock
+        .state_mut()
+        .onboard_sectors
+        .get_mut(&1)
+        .unwrap()[42] ^= 0x5A;
+    let mut corrupted = DeviceSession::new(corrupted_mock);
+    corrupted.discover().unwrap();
+    corrupted.transport_mut().clear_recorded_requests();
+    let mut valid_profile = OnboardProfile::new(0, "BadCrc".into());
+    valid_profile.dpi =
+        Some(DpiConfig::new(0, vec![DpiStage::symmetric(0, 1200).unwrap()]).unwrap());
+    let err = corrupted
+        .write_onboard_profile(&valid_profile, &mut store, 101)
+        .expect_err("corrupted CRC must fail closed");
+    assert!(matches!(err, DomainError::ReadOnlyMode { .. }));
+    assert_eq!(store.saved, 0);
+    assert!(corrupted
+        .transport()
+        .recorded_requests()
+        .iter()
+        .all(|r| !matches!(r.function_id(), 0x06..=0x08)));
+}
+
+#[test]
+fn lighting_8070_and_8071_exact_13_byte_frames_and_effect_discovery() {
+    let cfg_off = LightingConfig::new(0, LightingEffect::Off, 0).unwrap();
+    let pkt_off = encode_set_zone_effect_8070(1, 5, &cfg_off, 0).unwrap();
+    assert_eq!(pkt_off.function_id(), 0x03);
+    assert_eq!(
+        &pkt_off.payload()[..13],
+        &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+
+    let cfg_static = LightingConfig::new(
+        1,
+        LightingEffect::Static {
+            color: RgbColor::new(100, 200, 50),
+        },
+        100,
+    )
+    .unwrap();
+    let pkt_static = encode_set_cluster_effect_8071(2, 6, &cfg_static, 1).unwrap();
+    assert_eq!(pkt_static.function_id(), 0x01);
+    assert_eq!(
+        &pkt_static.payload()[..13],
+        &[1, 1, 100, 200, 50, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+
+    let cfg_breath = LightingConfig::new(
+        0,
+        LightingEffect::Breathing {
+            color: RgbColor::new(0, 128, 255),
+            period_ms: 0x0A28,
+        },
+        75,
+    )
+    .unwrap();
+    let pkt_breath = encode_set_cluster_effect_8071(2, 6, &cfg_breath, 3).unwrap();
+    assert_eq!(
+        &pkt_breath.payload()[..13],
+        &[0, 3, 0, 128, 255, 0x0A, 0x28, 0x00, 75, 0, 0, 0, 0]
+    );
+
+    let cfg_cycle =
+        LightingConfig::new(0, LightingEffect::ColorCycle { period_ms: 0x1388 }, 100).unwrap();
+    let pkt_cycle = encode_set_zone_effect_8070(1, 5, &cfg_cycle, 2).unwrap();
+    assert_eq!(
+        &pkt_cycle.payload()[..13],
+        &[0, 2, 0, 0, 0, 0, 0, 0x13, 0x88, 0, 0, 0, 0]
+    );
+
+    // Decode helpers check.
+    let z_cnt = HidppPacket::new(ReportId::Long, 1, 5, 0, 0x0A, &[2]).unwrap();
+    assert_eq!(decode_zone_count_8070(&z_cnt).unwrap(), 2);
+    let z_info = HidppPacket::new(ReportId::Long, 1, 5, 1, 0x0A, &[1, 0x00, 0x02, 4]).unwrap();
+    assert_eq!(decode_zone_info_8070(&z_info).unwrap(), (1, 2, 4));
+    let e_info = HidppPacket::new(ReportId::Long, 1, 5, 2, 0x0A, &[1, 3, 0x00, 0x0A]).unwrap();
+    assert_eq!(
+        decode_zone_effect_id_8070(&e_info).unwrap(),
+        EFFECT_ID_BREATHING
+    );
+
+    let c_cnt = HidppPacket::new(ReportId::Long, 2, 6, 0, 0x0A, &[0xFF, 0xFF, 2]).unwrap();
+    assert_eq!(decode_cluster_count_8071(&c_cnt).unwrap(), 2);
+    let c_info = HidppPacket::new(ReportId::Long, 2, 6, 0, 0x0A, &[0, 0, 0, 4]).unwrap();
+    assert_eq!(decode_cluster_effect_count_8071(&c_info).unwrap(), 4);
+    let c_eff = HidppPacket::new(ReportId::Long, 2, 6, 0, 0x0A, &[0, 2, 0x00, 0x03]).unwrap();
+    assert_eq!(
+        decode_cluster_effect_id_8071(&c_eff).unwrap(),
+        EFFECT_ID_CYCLE
+    );
+
+    // Unadvertised effect must be rejected before SW control / write.
+    let mut mock = MockTransport::g915_x_lightspeed_tkl();
+    mock.state_mut().lighting_zones[0]
+        .effects
+        .retain(|e| e.effect_id == EFFECT_ID_OFF || e.effect_id == EFFECT_ID_FIXED);
+    let mut session = DeviceSession::new(mock);
+    session.discover().unwrap();
+    let zones = session.discover_lighting_zones().unwrap();
+    assert_eq!(zones.len(), 2);
+    session.transport_mut().clear_recorded_requests();
+    let err = session
+        .set_lighting(&cfg_cycle)
+        .expect_err("unadvertised ColorCycle must fail");
+    assert!(matches!(err, DomainError::UnsupportedFeature(_)));
+    assert!(session.transport().recorded_requests().is_empty());
+}
+
+#[test]
+fn controls_1b04_and_sidetone_8300_real_wire_encodings() {
+    let remap = ButtonMapping::new(0x0053, ButtonAction::MouseButton(5), false);
+    let pkt = controls::encode_set_mapping(1, 9, &remap).unwrap();
+    assert_eq!(pkt.function_id(), 0x03);
+    assert_eq!(&pkt.payload()[..5], &[0x00, 0x53, 0x02, 0x00, 0x56]);
+
+    let dpi_cycle = ButtonMapping::new(0x0056, ButtonAction::DpiCycle, true);
+    let pkt_dpi = controls::encode_set_mapping(1, 9, &dpi_cycle).unwrap();
+    assert_eq!(&pkt_dpi.payload()[..5], &[0x00, 0x56, 0x03, 0x00, 0xFD]);
+
+    let non_diverted_combo = ButtonMapping::new(
+        0x0053,
+        ButtonAction::KeyCombo {
+            modifiers: 1,
+            usage: 0x04,
+        },
+        false,
+    );
+    assert!(matches!(
+        controls::encode_set_mapping(1, 9, &non_diverted_combo),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+
+    let diverted_combo = ButtonMapping::new(
+        0x0053,
+        ButtonAction::KeyCombo {
+            modifiers: 1,
+            usage: 0x04,
+        },
+        true,
+    );
+    let pkt_div = controls::encode_set_mapping(1, 9, &diverted_combo).unwrap();
+    assert_eq!(&pkt_div.payload()[..5], &[0x00, 0x53, 0x03, 0x00, 0x00]);
+
+    // 0x8300 Sidetone uses exact 0..=100 scale (NOT 0..=128).
+    let level = SidetoneLevel::new(75).unwrap();
+    let set_st = sidetone::encode_set_sidetone(0xFF, 5, level).unwrap();
+    assert_eq!(set_st.function_id(), 0x01);
+    assert_eq!(set_st.payload()[0], 75);
+    assert_eq!(sidetone::decode_sidetone(&set_st).unwrap().as_percent(), 75);
+}
+
+#[test]
+fn identify_device_and_shared_receiver_catalog_matching() {
+    assert!(DeviceCatalog::is_shared_receiver_pid(UsbId::logitech(
+        0xC547
+    )));
+    assert!(DeviceCatalog::is_shared_receiver_pid(UsbId::logitech(
+        0xC52B
+    )));
+    assert!(DeviceCatalog::is_shared_receiver_pid(UsbId::logitech(
+        0xC54F
+    )));
+    assert!(!DeviceCatalog::is_shared_receiver_pid(UsbId::logitech(
+        0xC094
+    )));
+    assert!(DeviceCatalog::find_by_usb_id(UsbId::logitech(0xC09B)).is_some());
+    assert!(DeviceCatalog::find_by_usb_id(UsbId::logitech(0xC356)).is_some());
+
+    let mut mouse = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+    mouse.discover().unwrap();
+    let info = mouse.identify_device();
+    assert_eq!(info.id, "g-pro-x-lightspeed");
+    assert_eq!(info.kind, DeviceKind::Mouse);
+    assert_eq!(info.connection_mode, ConnectionMode::Lightspeed);
+    assert!(info.capabilities.contains(&DeviceCapability::ExtendedDpi));
+    assert!(info
+        .capabilities
+        .contains(&DeviceCapability::HighSpeedPolling));
+    assert!(info
+        .capabilities
+        .contains(&DeviceCapability::OnboardProfiles));
+    assert!(!info.capabilities.contains(&DeviceCapability::RgbLighting));
+
+    let mut hs = DeviceSession::new(MockTransport::g_pro_x_headset());
+    hs.discover().unwrap();
+    let hs_info = hs.identify_device();
+    assert_eq!(hs_info.id, "g-pro-x-headset");
+    assert_eq!(hs_info.kind, DeviceKind::Headset);
+    assert!(hs_info
+        .capabilities
+        .contains(&DeviceCapability::HeadsetSidetone));
+    assert!(hs_info
+        .capabilities
+        .contains(&DeviceCapability::BatteryStatus));
+}

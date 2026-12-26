@@ -2,6 +2,7 @@
 
 pub mod battery;
 pub mod controls;
+pub mod device_info;
 pub mod device_name;
 pub mod dpi;
 pub mod lighting;

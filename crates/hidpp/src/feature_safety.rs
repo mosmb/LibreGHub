@@ -18,10 +18,13 @@ impl FeatureSafetyPolicy {
             id,
             FeatureId::ROOT
                 | FeatureId::FEATURE_SET
+                | FeatureId::DEVICE_FW_VERSION
                 | FeatureId::DEVICE_NAME
                 | FeatureId::BATTERY_STATUS
+                | FeatureId::BATTERY_VOLTAGE
                 | FeatureId::UNIFIED_BATTERY
                 | FeatureId::REPROG_CONTROLS_V4
+                | FeatureId::ADC_MEASUREMENT
                 | FeatureId::ADJUSTABLE_DPI
                 | FeatureId::EXTENDED_ADJUSTABLE_DPI
                 | FeatureId::REPORT_RATE
