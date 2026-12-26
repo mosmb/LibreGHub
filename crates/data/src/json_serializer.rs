@@ -16,6 +16,13 @@ fn write_value(value: &JsonValue, indent: usize, out: &mut String) {
         JsonValue::Null => out.push_str("null"),
         JsonValue::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
         JsonValue::Int(v) => out.push_str(&v.to_string()),
+        JsonValue::Float(v) => {
+            if v.is_finite() {
+                out.push_str(&v.to_string());
+            } else {
+                out.push_str("null");
+            }
+        }
         JsonValue::String(s) => write_escaped_string(s, out),
         JsonValue::Array(items) => {
             if items.is_empty() {
