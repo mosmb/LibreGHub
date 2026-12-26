@@ -153,11 +153,11 @@ libreghub-cli set-polling 4000
 libreghub-cli --device mouse set-profile 2
 
 # Global RGB, headset sidetone, and 0x8081 per-key RGB presets/overrides
-libreghub-cli set-rgb breathing #00FF88 --period 2600 --brightness 80
+libreghub-cli set-rgb breathing "#00FF88" --period 2600 --brightness 80
 libreghub-cli set-sidetone 60
 libreghub-cli set-keys --preset fps
-libreghub-cli set-keys --preset moba --accent #FF3B5C --base #10121C --brightness 80
-libreghub-cli set-keys WASD=#00FFAA ESC=#FF2244 --base #101420
+libreghub-cli set-keys --preset moba --accent "#FF3B5C" --base "#10121C" --brightness 80
+libreghub-cli set-keys WASD=#00FFAA ESC=#FF2244 --base "#101420"
 libreghub-cli set-keys ZQSD=#00FFAA 0x2C=#FFFFFF
 ```
 
