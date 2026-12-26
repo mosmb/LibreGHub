@@ -7,7 +7,7 @@
 
 LibreGHub is an open-source, native Rust Logitech G HUB alternative for Windows. It communicates directly with Logitech G mice and keyboards over USB HID++ 2.0 to configure onboard memory profiles, DPI stages, polling rates up to 8 kHz, button remapping, macros, LIGHTSYNC RGB lighting, and battery status without an account, cloud sync, or telemetry.
 
-> **Project status:** LibreGHub is Pre-V1 and under active development. No compiled Windows release binaries exist yet. The Rust workspace, HID++ 2.0 core engine, deterministic mock transport, and architecture safety checks are in place; the `settings.db` importer and native Windows UI come next.
+> **Project status:** LibreGHub is Pre-V1 and under active development. No official released binaries exist yet; the workspace cross-compiles locally to a standalone Windows GUI binary (`libreghub.exe`) and headless preview renderer (`--render-preview`) for verification prior to hardware testing on Windows 10/11.
 
 ## Why LibreGHub
 
@@ -34,14 +34,14 @@ LibreGHub ships in milestones. Features outside the V1 scope wait until the core
 
 | Scope | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| V1 | HID++ 2.0 protocol engine and mock transport | Planned | Core discovery, validation, and deterministic tests |
-| V1 | DPI stages and polling rate up to 8 kHz | Planned | For supported Logitech G mice |
-| V1 | Onboard memory profiles | Planned | Automatic backup before every write |
-| V1 | Button remapping and macros | Planned | Stored locally or in supported onboard slots |
-| V1 | LIGHTSYNC RGB lighting | Planned | For supported Logitech G mice and keyboards |
-| V1 | Battery status readout | Planned | Wireless LIGHTSPEED and Bluetooth devices |
-| V1 | G HUB `settings.db` importer | Planned | Read-only local SQLite parser |
-| V1 | Native Windows desktop app and system tray | Planned | Target milestone `v0.1.0` |
+| V1 | HID++ 2.0 protocol engine and mock transport | In repo | Core discovery, validation, and deterministic tests |
+| V1 | DPI stages and polling rate up to 8 kHz | In repo | Hardware verification on Windows pending |
+| V1 | Onboard memory profiles | In repo | Automatic backup before every write |
+| V1 | Button remapping and macros | In repo | Stored locally or in supported onboard slots |
+| V1 | LIGHTSYNC RGB lighting | In repo | Hardware verification on Windows pending |
+| V1 | Battery status readout | In repo | Wireless LIGHTSPEED and Bluetooth devices |
+| V1 | G HUB `settings.db` importer | In repo | Read-only local SQLite parser |
+| V1 | Native Windows desktop app and system tray | In repo | Workbench UI, tray popover, `--mock`, and `--render-preview` |
 | V2+ | Headset and microphone EQ / Blue VO!CE | Deferred | Requires a signed Windows APO driver or Equalizer APO bridge |
 | V2+ | Additional peripheral classes | Deferred | Evaluated after V1 ships |
 | Never | Firmware updates and DFU flashing | Out of scope | Excluded permanently for hardware safety |
@@ -66,12 +66,16 @@ The Rust workspace separates UI, domain rules, persistence, and USB protocol cod
 
 ```mermaid
 flowchart LR
-    app["app (composition root)"] --> ui["ui (desktop screens and tray)"]
-    app --> ds["core-designsystem (tokens and components)"]
-    app --> data["data (storage and settings.db import)"]
-    app --> hidpp["hidpp (HID++ 2.0 protocol and transport)"]
+    app["app (Workbench & libreghub.exe)"] --> ui["ui (view models)"]
+    app --> ds["core-designsystem (tokens)"]
+    app --> data["data (storage & settings.db import)"]
+    app --> hidwin["hid-windows (Win32 HID transport)"]
+    app --> hidpp["hidpp (HID++ 2.0 protocol)"]
+    app --> win32["win32-shell (Win32 window & tray)"]
+    hidwin --> hidpp
+    hidwin --> domain["domain (core types and rules)"]
     ui --> ds
-    ui --> domain["domain (core types and rules)"]
+    ui --> domain
     data --> domain
     hidpp --> domain
 ```
@@ -80,10 +84,19 @@ Workspace crates:
 
 - `domain`: pure models and invariants for devices, DPI, polling rates, lighting, profiles, macros, and headset sidetone.
 - `hidpp`: HID++ 2.0 feature discovery, exact packet validation, read-before-write backups, priority device catalog, and deterministic mock transport.
-- `data`: pure-Rust local JSON profile/backup persistence (read-only Logitech G HUB `settings.db` import comes next).
-- `core-designsystem`: design tokens, theme, typography, spacing, radius, motion, and elevation (domain-free).
-- `ui`: presentation state models and safety banners assembled from `domain` and `core-designsystem`.
-- `app`: composition root wiring all layers into a smoke binary over the mock transport.
+- `hid-windows`: isolated native Windows USB HID transport (`unsafe` strictly confined to `win32_ffi.rs`).
+- `win32-shell`: isolated native Windows window, DIB/ClearType surface, System Tray popover, and `GetOpenFileNameW` dialog shell (`unsafe` strictly confined to `win32_gui.rs`).
+- `data`: pure-Rust local JSON profile/backup persistence and read-only Logitech G HUB `settings.db` importer.
+- `core-designsystem`: Workbench Fluent 2 design tokens, theme, typography, spacing, radius, motion, and elevation (domain-free).
+- `ui`: presentation view models, commit bar state machine, import modal state, tray popover view, and safety banners assembled from `domain` and `core-designsystem`.
+- `app`: composition root containing the pure-Rust Workbench renderer, interactive vector schematics, headless PNG preview generator (`--render-preview`), diagnostic CLI (`libreghub-probe`), and standalone `libreghub.exe` binary.
+
+### Building `libreghub.exe` (cross-compile from macOS with `mingw-w64`)
+
+```sh
+cargo build --release --target x86_64-pc-windows-gnu --bin libreghub
+cargo run --bin libreghub -- --render-preview /tmp/libreghub-preview
+```
 
 ## Local verification
 
