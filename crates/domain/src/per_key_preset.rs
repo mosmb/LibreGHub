@@ -5,47 +5,44 @@ use std::str::FromStr;
 
 use crate::DomainError;
 
+const KEY_A: u8 = 0x04;
+const KEY_B: u8 = 0x05;
+const KEY_D: u8 = 0x07;
+const KEY_E: u8 = 0x08;
+const KEY_F: u8 = 0x09;
+const KEY_Q: u8 = 0x14;
+const KEY_R: u8 = 0x15;
+const KEY_S: u8 = 0x16;
+const KEY_W: u8 = 0x1A;
+const KEY_1: u8 = 0x1E;
+const KEY_2: u8 = 0x1F;
+const KEY_3: u8 = 0x20;
+const KEY_4: u8 = 0x21;
+const KEY_SPACE: u8 = 0x2C;
+const KEY_RIGHT: u8 = 0x4F;
+const KEY_LEFT: u8 = 0x50;
+const KEY_DOWN: u8 = 0x51;
+const KEY_UP: u8 = 0x52;
+const KEY_LCTRL: u8 = 0xE0;
+const KEY_LSHIFT: u8 = 0xE1;
+const KEY_LALT: u8 = 0xE2;
+const KEY_LWIN: u8 = 0xE3;
+const KEY_RCTRL: u8 = 0xE4;
+const KEY_RSHIFT: u8 = 0xE5;
+const KEY_RALT: u8 = 0xE6;
+const KEY_RWIN: u8 = 0xE7;
+
 const FPS_WASD_ZQSD_KEYS: &[u8] = &[
-    0x1A, // W (QWERTY) / Z (AZERTY)
-    0x04, // A (QWERTY) / Q (AZERTY)
-    0x16, // S
-    0x07, // D
-    0xE1, // LSHIFT
-    0xE0, // LCTRL
-    0x2C, // SPACE
-    0x15, // R
-    0x08, // E
-    0x09, // F
+    KEY_W, KEY_A, KEY_S, KEY_D, KEY_LSHIFT, KEY_LCTRL, KEY_SPACE, KEY_R, KEY_E, KEY_F,
 ];
 
 const MOBA_QWER_KEYS: &[u8] = &[
-    0x14, // Q
-    0x1A, // W
-    0x08, // E
-    0x15, // R
-    0x07, // D
-    0x09, // F
-    0x1E, // 1
-    0x1F, // 2
-    0x20, // 3
-    0x21, // 4
-    0x05, // B
-    0x2C, // SPACE
+    KEY_Q, KEY_W, KEY_E, KEY_R, KEY_D, KEY_F, KEY_1, KEY_2, KEY_3, KEY_4, KEY_B, KEY_SPACE,
 ];
 
 const ARROWS_MODIFIERS_KEYS: &[u8] = &[
-    0x52, // UP
-    0x50, // LEFT
-    0x51, // DOWN
-    0x4F, // RIGHT
-    0xE0, // LCTRL
-    0xE1, // LSHIFT
-    0xE2, // LALT
-    0xE3, // LWIN
-    0xE4, // RCTRL
-    0xE5, // RSHIFT
-    0xE6, // RALT
-    0xE7, // RWIN
+    KEY_UP, KEY_LEFT, KEY_DOWN, KEY_RIGHT, KEY_LCTRL, KEY_LSHIFT, KEY_LALT, KEY_LWIN, KEY_RCTRL,
+    KEY_RSHIFT, KEY_RALT, KEY_RWIN,
 ];
 
 /// Built-in per-key RGB layout presets for Logitech TKL and full-size keyboards.

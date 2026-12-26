@@ -21,6 +21,9 @@ pub const MAX_BIG_FRAME_KEYS: usize = 13;
 /// Scales an 8-bit color channel by a `0..=100` brightness percentage with rounding.
 #[must_use]
 pub const fn scale_channel(channel: u8, brightness: u8) -> u8 {
+    if brightness >= 100 {
+        return channel;
+    }
     ((channel as u16 * brightness as u16 + 50) / 100) as u8
 }
 
@@ -144,7 +147,6 @@ pub fn encode_per_key_frame_8081(
         ));
     }
 
-    // Deduplicate keys (last color wins) preserving first-seen deterministic order.
     let mut slot_by_key = [usize::MAX; 256];
     let mut deduped: Vec<KeyLedColor> = Vec::with_capacity(frame.entries.len());
     for entry in &frame.entries {
@@ -162,7 +164,6 @@ pub fn encode_per_key_frame_8081(
         }
     }
 
-    // Group keys sharing the same scaled RGB color in deterministic first-seen color order.
     let mut groups: Vec<(RgbColor, Vec<u8>)> = Vec::new();
     for entry in deduped {
         if let Some((_, keys)) = groups.iter_mut().find(|(c, _)| *c == entry.color) {

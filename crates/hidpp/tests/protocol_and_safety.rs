@@ -600,7 +600,6 @@ fn per_key_lighting_8081_session_preflight_zero_8100_and_safety() {
         FeatureId::PER_KEY_LIGHTING
     ));
 
-    // All 7 keyboards advertise PerKeyRgb; mice and headsets do not.
     for kb_id in [
         "g915-x-lightspeed-tkl",
         "g915-x-lightspeed",
@@ -626,7 +625,6 @@ fn per_key_lighting_8081_session_preflight_zero_8100_and_safety() {
         .capabilities
         .contains(&DeviceCapability::PerKeyRgb));
 
-    // Session with 0x8071 + 0x8081 sends SW control pre-flight once, then 0x8081 frames + commit, zero 0x8100.
     let mut session = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
     session.discover().unwrap();
     assert!(session.supports_per_key_lighting());
@@ -666,7 +664,6 @@ fn per_key_lighting_8081_session_preflight_zero_8100_and_safety() {
     assert_eq!(reqs.last().unwrap().function_id(), 0x07);
     assert!(reqs.iter().all(|r| r.feature_index() != onboard_idx));
 
-    // Session without 0x8071 skips pre-flight cleanly.
     let mut no_8071 = MockTransport::g915_x_lightspeed_tkl();
     no_8071
         .state_mut()
@@ -691,7 +688,6 @@ fn per_key_lighting_8081_session_preflight_zero_8100_and_safety() {
     assert_eq!(reqs_only[0].function_id(), 0x01);
     assert_eq!(reqs_only[1].function_id(), 0x07);
 
-    // Read-only latch blocks with 0 TX.
     let mut ro_session = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
     assert!(matches!(
         ro_session.set_per_key_lighting(&single),
@@ -700,7 +696,6 @@ fn per_key_lighting_8081_session_preflight_zero_8100_and_safety() {
     assert!(ro_session.is_read_only());
     assert!(ro_session.transport().recorded_requests().is_empty());
 
-    // Absent 0x8081 returns UnsupportedFeature with 0 TX.
     let mut mouse = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
     mouse.discover().unwrap();
     assert!(!mouse.supports_per_key_lighting());
@@ -710,4 +705,69 @@ fn per_key_lighting_8081_session_preflight_zero_8100_and_safety() {
         Err(DomainError::UnsupportedFeature(_))
     ));
     assert!(mouse.transport().recorded_requests().is_empty());
+
+    let empty = PerKeyLightingFrame {
+        entries: Vec::new(),
+        brightness: 100,
+    };
+    session.transport_mut().clear_recorded_requests();
+    assert!(matches!(
+        session.set_per_key_lighting(&empty),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(session.transport().recorded_requests().is_empty());
+
+    session.transport_mut().clear_recorded_requests();
+    session.transport_mut().state_mut().inject_protocol_error = Some(0x08);
+    assert_eq!(
+        session.set_per_key_lighting(&single),
+        Err(DomainError::Protocol {
+            code: 0x08,
+            message: "device busy".into(),
+        })
+    );
+    let err_reqs = session.transport().recorded_requests();
+    assert_eq!(err_reqs.len(), 1);
+    assert_eq!(err_reqs[0].feature_index(), rgb_idx);
+    assert_eq!(err_reqs[0].function_id(), 0x05);
+    assert!(err_reqs.iter().all(|r| r.feature_index() != perkey_idx));
+
+    let mut staging_mock = MockTransport::g915_x_lightspeed_tkl();
+    let bad_small = HidppPacket::new_exact(
+        ReportId::Long,
+        0x02,
+        perkey_idx,
+        0x01,
+        0x0A,
+        &[0x1A, 1, 2, 3, 0x00, 4, 5, 6, 0xFF, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let bad_small_resp = hidpp::HidTransport::exchange(&mut staging_mock, &bad_small).unwrap();
+    assert_eq!(
+        bad_small_resp.check_error(),
+        Err(DomainError::Protocol {
+            code: 0x02,
+            message: "invalid argument".into(),
+        })
+    );
+    assert!(staging_mock.state().per_key_staging.is_empty());
+
+    let bad_big = HidppPacket::new_exact(
+        ReportId::Long,
+        0x02,
+        perkey_idx,
+        0x06,
+        0x0A,
+        &[10, 20, 30, 0x1A, 0x00, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let bad_big_resp = hidpp::HidTransport::exchange(&mut staging_mock, &bad_big).unwrap();
+    assert_eq!(
+        bad_big_resp.check_error(),
+        Err(DomainError::Protocol {
+            code: 0x02,
+            message: "invalid argument".into(),
+        })
+    );
+    assert!(staging_mock.state().per_key_staging.is_empty());
 }
