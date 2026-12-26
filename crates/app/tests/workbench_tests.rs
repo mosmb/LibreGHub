@@ -4,7 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use app::{render_all_previews, WorkbenchController, PREVIEW_FILES};
-use domain::PollingRate;
+use domain::{DeviceKind, LightingConfig, LightingEffect, PollingRate, RgbColor, UsbId};
+use hidpp::{codec::onboard_profiles, DeviceSession, MockTransport};
 use win32_shell::{HostMetrics, ShellCallbacks, ShellEvent, WindowKind};
 
 #[test]
@@ -240,4 +241,280 @@ fn dpi_slider_drag_supports_25600_dpi_and_numeric_readouts_disable_ellipsis() {
         .map(|s| s.x)
         .expect("active dpi stage");
     assert_eq!(active_dpi, 25_600);
+}
+
+#[test]
+fn live_session_hydration_identifies_all_devices_and_disambiguates_ids() {
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+
+    let mouse = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+    let mut kb_transport = MockTransport::g915_x_lightspeed_tkl();
+    kb_transport.state_mut().info.usb_id = UsbId::new(0x046D, 0xC547);
+    kb_transport.state_mut().info.kind = DeviceKind::Mouse;
+    let kb = DeviceSession::new(kb_transport);
+    let hs = DeviceSession::new(MockTransport::g_pro_x_headset());
+    let dup_mouse = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+
+    controller.add_hydrated_mock_session(mouse);
+    controller.add_hydrated_mock_session(kb);
+    controller.add_hydrated_mock_session(hs);
+    controller.add_hydrated_mock_session(dup_mouse);
+
+    assert_eq!(controller.devices.len(), 4);
+    assert_eq!(controller.devices[0].summary.id, "g-pro-x-lightspeed");
+    assert_eq!(controller.devices[0].summary.kind, DeviceKind::Mouse);
+    assert_eq!(
+        controller.devices[0].protocol_guard_label,
+        "HID++ 4.5 verified"
+    );
+    assert!(controller.devices[0].identity_pill.contains("idx 0x01"));
+    assert_eq!(controller.devices[0].panel.slots.len(), 2);
+
+    assert_eq!(controller.devices[1].summary.id, "g915-x-lightspeed-tkl");
+    assert_eq!(controller.devices[1].summary.kind, DeviceKind::Keyboard);
+    assert_eq!(
+        controller.devices[1].protocol_guard_label,
+        "HID++ 4.5 verified"
+    );
+    assert!(!controller.devices[1].panel.lighting.is_empty());
+
+    assert_eq!(controller.devices[2].summary.id, "g-pro-x-headset");
+    assert_eq!(controller.devices[2].summary.kind, DeviceKind::Headset);
+    assert_eq!(
+        controller.devices[2].protocol_guard_label,
+        "HID++ 4.2 verified"
+    );
+    assert_eq!(
+        controller.devices[2].panel.sidetone.map(|s| s.as_percent()),
+        Some(40)
+    );
+
+    assert_eq!(controller.devices[3].summary.id, "g-pro-x-lightspeed-2");
+
+    let mut fallback_transport = MockTransport::g915_x_lightspeed_tkl();
+    fallback_transport.state_mut().onboard_sectors.clear();
+    controller.add_hydrated_mock_session(DeviceSession::new(fallback_transport));
+    let fallback_dev = controller.devices.last().expect("fallback keyboard");
+    assert_eq!(fallback_dev.panel.slots.len(), 1);
+    assert_eq!(fallback_dev.panel.slots[0].name, "Live Profile");
+    assert!(!fallback_dev.panel.lighting.is_empty());
+}
+
+#[test]
+fn commit_on_format_four_keyboard_uses_live_rgb_and_never_writes_flash() {
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+    controller
+        .add_hydrated_mock_session(DeviceSession::new(MockTransport::g915_x_lightspeed_tkl()));
+    controller.select_device("g915-x-lightspeed-tkl");
+
+    let new_cfg = LightingConfig::new(
+        0,
+        LightingEffect::Breathing {
+            color: RgbColor::new(52, 211, 153),
+            period_ms: 2600,
+        },
+        80,
+    )
+    .expect("valid lighting config");
+    controller
+        .active_device_mut()
+        .expect("keyboard active")
+        .panel
+        .set_lighting(vec![new_cfg])
+        .expect("stage lighting");
+    controller.clear_mock_recorded_requests("g915-x-lightspeed-tkl");
+
+    controller.commit_active_onboard();
+
+    let kb = controller.active_device().expect("keyboard active");
+    assert!(!kb.panel.is_dirty);
+    assert!(kb
+        .panel
+        .last_backup_label
+        .as_deref()
+        .is_some_and(|l| l.starts_with("slot-0-ts-")));
+
+    let reqs = controller
+        .mock_recorded_requests("g915-x-lightspeed-tkl")
+        .expect("recorded requests");
+    assert!(reqs
+        .iter()
+        .any(|r| r.feature_index() == 6 && r.function_id() == 0x05));
+    assert!(reqs
+        .iter()
+        .any(|r| r.feature_index() == 6 && r.function_id() == 0x01));
+    assert!(reqs.iter().all(|r| {
+        !(r.feature_index() == 7 && matches!(r.function_id(), 0x01 | 0x06 | 0x07 | 0x08))
+    }));
+}
+
+#[test]
+fn commit_on_format_three_mouse_reads_backs_up_and_writes_valid_crc_sector() {
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+    controller.add_hydrated_mock_session(DeviceSession::new(MockTransport::g_pro_x_lightspeed()));
+    controller.select_device("g-pro-x-lightspeed");
+
+    controller
+        .active_device_mut()
+        .expect("mouse active")
+        .panel
+        .set_polling_rate(PollingRate::Hz4000)
+        .expect("stage 4kHz");
+    controller.clear_mock_recorded_requests("g-pro-x-lightspeed");
+
+    controller.commit_active_onboard();
+
+    let mouse = controller.active_device().expect("mouse active");
+    assert!(!mouse.panel.is_dirty);
+    assert!(mouse
+        .panel
+        .last_backup_label
+        .as_deref()
+        .is_some_and(|l| l.starts_with("slot-0-ts-")));
+
+    let reqs = controller
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .expect("recorded requests");
+    let first_read = reqs
+        .iter()
+        .position(|r| r.feature_index() == 10 && r.function_id() == 0x05)
+        .expect("memoryRead before write");
+    let addr_write = reqs
+        .iter()
+        .position(|r| r.feature_index() == 10 && r.function_id() == 0x06)
+        .expect("memoryAddrWrite");
+    let write_end = reqs
+        .iter()
+        .position(|r| r.feature_index() == 10 && r.function_id() == 0x08)
+        .expect("memoryWriteEnd");
+    assert!(first_read < addr_write);
+    assert!(addr_write < write_end);
+
+    let mut written = Vec::new();
+    for req in reqs {
+        if req.feature_index() == 10 && req.function_id() == 0x07 {
+            written.extend_from_slice(&req.payload()[..16]);
+        }
+    }
+    assert_eq!(written.len(), 256);
+    assert!(onboard_profiles::verify_sector_crc(&written));
+}
+
+#[test]
+fn tray_quick_actions_send_verified_commands_and_respect_read_only() {
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+    controller.add_hydrated_mock_session(DeviceSession::new(MockTransport::g_pro_x_lightspeed()));
+    controller
+        .add_hydrated_mock_session(DeviceSession::new(MockTransport::g915_x_lightspeed_tkl()));
+
+    let metrics = HostMetrics {
+        memory_mb: Some(12.0),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let pop_h = controller.desired_popover_height();
+    let (_frame, hits) =
+        app::workbench::renderer::render_tray_popover(&controller, 352, pop_h, metrics);
+    let _ = controller.render_popover(352, pop_h, metrics);
+
+    let slot_rect = hits
+        .iter()
+        .find_map(|r| match &r.target {
+            app::workbench::HitTarget::TraySelectSlot { device_id, slot }
+                if device_id == "g-pro-x-lightspeed" && *slot == 1 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("tray slot 1 hit");
+    let dpi_rect = hits
+        .iter()
+        .find_map(|r| match &r.target {
+            app::workbench::HitTarget::TraySelectDpi {
+                device_id,
+                stage_index,
+            } if device_id == "g-pro-x-lightspeed" && *stage_index == 1 => Some(r.rect),
+            _ => None,
+        })
+        .expect("tray dpi hit");
+    let rgb_rect = hits
+        .iter()
+        .find_map(|r| match &r.target {
+            app::workbench::HitTarget::TrayToggleRgb { device_id }
+                if device_id == "g915-x-lightspeed-tkl" =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("tray rgb hit");
+
+    controller.clear_mock_recorded_requests("g-pro-x-lightspeed");
+    controller.clear_mock_recorded_requests("g915-x-lightspeed-tkl");
+
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::TrayPopover,
+        x: slot_rect.x + slot_rect.w * 0.5,
+        y: slot_rect.y + slot_rect.h * 0.5,
+    });
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::TrayPopover,
+        x: dpi_rect.x + dpi_rect.w * 0.5,
+        y: dpi_rect.y + dpi_rect.h * 0.5,
+    });
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::TrayPopover,
+        x: rgb_rect.x + rgb_rect.w * 0.5,
+        y: rgb_rect.y + rgb_rect.h * 0.5,
+    });
+
+    let mouse_reqs = controller
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .expect("mouse requests");
+    assert!(mouse_reqs.iter().any(|r| {
+        r.feature_index() == 10 && r.function_id() == 0x03 && r.payload()[..2] == [0x00, 0x02]
+    }));
+    assert!(mouse_reqs
+        .iter()
+        .any(|r| r.feature_index() == 10 && r.function_id() == 0x0C && r.payload()[0] == 1));
+
+    let kb_reqs = controller
+        .mock_recorded_requests("g915-x-lightspeed-tkl")
+        .expect("kb requests");
+    assert!(kb_reqs
+        .iter()
+        .any(|r| r.feature_index() == 6 && r.function_id() == 0x01));
+
+    controller.select_device("g-pro-x-lightspeed");
+    controller.lock_active_read_only("locked for test");
+    controller.select_device("g915-x-lightspeed-tkl");
+    controller.lock_active_read_only("locked for test");
+    controller.clear_mock_recorded_requests("g-pro-x-lightspeed");
+    controller.clear_mock_recorded_requests("g915-x-lightspeed-tkl");
+
+    let _ = controller.render_popover(352, pop_h, metrics);
+    for rect in [slot_rect, dpi_rect, rgb_rect] {
+        let _ = controller.handle_event(ShellEvent::PointerDown {
+            window: WindowKind::TrayPopover,
+            x: rect.x + rect.w * 0.5,
+            y: rect.y + rect.h * 0.5,
+        });
+    }
+    assert!(controller
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .expect("mouse requests")
+        .is_empty());
+    assert!(controller
+        .mock_recorded_requests("g915-x-lightspeed-tkl")
+        .expect("kb requests")
+        .is_empty());
 }

@@ -7,8 +7,9 @@ use std::env;
 use std::process::ExitCode;
 
 use data::{serialize_json, JsonValue};
+use domain::{PollingRate, SidetoneLevel};
 use hid_windows::{redact_sensitive_text, sanitize_device_label, WindowsHidTransport};
-use hidpp::{DeviceSession, FeatureSafetyPolicy, HidTransport, MockTransport};
+use hidpp::{DeviceSession, FeatureId, FeatureSafetyPolicy, HidTransport, MockTransport};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbeFeature {
@@ -20,14 +21,48 @@ struct ProbeFeature {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeOnboardProfiles {
+    memory_model_id: u8,
+    profile_format_id: u8,
+    writable_format: bool,
+    profile_count: u8,
+    sector_count: u8,
+    sector_size: u16,
+    mode: Option<String>,
+    active_profile_sector: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeLightingZone {
+    zone_id: u8,
+    location_hex: String,
+    effect_ids_hex: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbeDevice {
     name: String,
+    device_kind: String,
     usb_id: String,
+    model_id_hex: Option<String>,
+    transport_flags_hex: Option<String>,
     interface_label: String,
+    has_sibling_short: bool,
     device_index_hex: String,
     protocol_version: Option<String>,
     battery_percent: Option<u8>,
     charging_state: Option<String>,
+    battery_feature: Option<String>,
+    current_dpi_x: Option<u16>,
+    current_dpi_y: Option<u16>,
+    dpi_independent_y: Option<bool>,
+    dpi_supports_lod: Option<bool>,
+    dpi_supported_summary: Option<String>,
+    polling_rate_hz: Option<u16>,
+    supported_polling_rates_hz: Vec<u16>,
+    onboard_profiles: Option<ProbeOnboardProfiles>,
+    lighting_zones: Vec<ProbeLightingZone>,
+    sidetone_percent: Option<u8>,
     read_only_mode: bool,
     read_only_reason: Option<String>,
     features: Vec<ProbeFeature>,
@@ -109,7 +144,8 @@ fn run_mock_probe() -> ProbeReport {
 
     let mut devices = Vec::with_capacity(fixtures.len());
     for (transport, iface_label) in fixtures {
-        devices.push(probe_session(transport, iface_label));
+        let mut session = DeviceSession::new(transport);
+        devices.push(probe_session_in_place(&mut session, iface_label, false));
     }
 
     ProbeReport {
@@ -146,6 +182,7 @@ fn run_live_probe() -> ProbeReport {
     }
 
     for iface in &interfaces {
+        let has_sibling_short = iface.sibling_short_path.is_some();
         match WindowsHidTransport::probe_device_indices(iface) {
             Ok(indices) if indices.is_empty() => {
                 notes.push(format!(
@@ -157,7 +194,12 @@ fn run_live_probe() -> ProbeReport {
                 for (dev_idx, _ver) in indices {
                     match WindowsHidTransport::open(iface, dev_idx) {
                         Ok(transport) => {
-                            devices.push(probe_session(transport, &iface.safe_label));
+                            let mut session = DeviceSession::new(transport);
+                            devices.push(probe_session_in_place(
+                                &mut session,
+                                &iface.safe_label,
+                                has_sibling_short,
+                            ));
                         }
                         Err(err) => {
                             notes.push(format!(
@@ -189,11 +231,15 @@ fn run_live_probe() -> ProbeReport {
     }
 }
 
-fn probe_session<T: HidTransport>(transport: T, interface_label: &str) -> ProbeDevice {
-    let device_index = transport.device_index();
-    let usb_id = transport.device_info().usb_id.to_string();
-    let fallback_name = sanitize_device_label(&transport.device_info().name);
-    let mut session = DeviceSession::new(transport);
+fn probe_session_in_place<T: HidTransport>(
+    session: &mut DeviceSession<T>,
+    interface_label: &str,
+    has_sibling_short: bool,
+) -> ProbeDevice {
+    let device_index = session.transport().device_index();
+    let usb_id = session.transport().device_info().usb_id.to_string();
+    let fallback_name = sanitize_device_label(&session.transport().device_info().name);
+    let fallback_kind = format!("{:?}", session.transport().device_info().kind);
 
     match session.discover() {
         Ok(table) => {
@@ -208,23 +254,166 @@ fn probe_session<T: HidTransport>(transport: T, interface_label: &str) -> ProbeD
                 })
                 .collect();
 
-            let name = session
-                .read_device_name()
-                .map(|raw| sanitize_device_label(&raw))
-                .unwrap_or(fallback_name);
-            let battery = session.read_battery().ok();
+            let has_fw_info = session
+                .features()
+                .index_of(FeatureId::DEVICE_FW_VERSION)
+                .is_some();
+            let has_ext_dpi = session
+                .features()
+                .index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI)
+                .is_some();
+            let has_std_dpi = session
+                .features()
+                .index_of(FeatureId::ADJUSTABLE_DPI)
+                .is_some();
+            let has_rate = session
+                .features()
+                .index_of(FeatureId::EXTENDED_REPORT_RATE)
+                .is_some()
+                || session
+                    .features()
+                    .index_of(FeatureId::REPORT_RATE)
+                    .is_some();
+            let has_onboard = session
+                .features()
+                .index_of(FeatureId::ONBOARD_PROFILES)
+                .is_some();
+            let has_lighting = session
+                .features()
+                .index_of(FeatureId::RGB_EFFECTS)
+                .is_some()
+                || session.features().index_of(FeatureId::COLOR_LEDS).is_some();
+            let has_sidetone = session.features().index_of(FeatureId::SIDETONE).is_some();
+
+            let identified = session.identify_device();
+            let name = sanitize_device_label(&identified.name);
+            let device_kind = format!("{:?}", identified.kind);
+            let hw = if has_fw_info {
+                session.read_hardware_identity().ok()
+            } else {
+                None
+            };
+            let model_id_hex = hw.as_ref().map(|h| h.model_id_hex.clone());
+            let transport_flags_hex = hw.as_ref().map(|h| format!("0x{:04X}", h.transport_flags));
+
+            let battery_pair = session.read_battery_with_source().ok();
+            let battery_feature = battery_pair.as_ref().map(|(fid, _)| fid.to_string());
+            let battery_percent = battery_pair.as_ref().map(|(_, b)| b.percentage);
+            let charging_state = battery_pair
+                .as_ref()
+                .map(|(_, b)| format!("{:?}", b.charging_state));
+
+            let dpi_stage = if has_ext_dpi || has_std_dpi {
+                session.read_dpi().ok().and_then(|cfg| cfg.current())
+            } else {
+                None
+            };
+            let dpi_caps = if has_ext_dpi {
+                session.read_dpi_capabilities().ok()
+            } else {
+                None
+            };
+            let dpi_supported_summary = if let Some(caps) = dpi_caps {
+                Some(format!(
+                    "0x2202 (independent_y={}, lod={})",
+                    caps.supports_independent_y, caps.supports_lod
+                ))
+            } else if has_std_dpi {
+                Some("0x2201".to_string())
+            } else {
+                None
+            };
+
+            let polling_rate_hz = if has_rate {
+                session.read_polling_rate().ok().map(PollingRate::as_hz)
+            } else {
+                None
+            };
+            let supported_polling_rates_hz = if has_rate {
+                session
+                    .read_supported_polling_rates()
+                    .ok()
+                    .map(|list| list.into_iter().map(PollingRate::as_hz).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            let onboard_profiles = if has_onboard {
+                session.read_onboard_description().ok().map(|desc| {
+                    let mode = session.get_onboard_mode().ok().map(|m| format!("{m:?}"));
+                    let active_profile_sector = session.get_current_profile_sector().ok();
+                    ProbeOnboardProfiles {
+                        memory_model_id: desc.memory_model_id,
+                        profile_format_id: desc.profile_format_id,
+                        writable_format: desc.is_writable_format(),
+                        profile_count: desc.profile_count,
+                        sector_count: desc.sector_count,
+                        sector_size: desc.sector_size,
+                        mode,
+                        active_profile_sector,
+                    }
+                })
+            } else {
+                None
+            };
+
+            let lighting_zones = if has_lighting {
+                session
+                    .discover_lighting_zones()
+                    .ok()
+                    .map(|zones| {
+                        zones
+                            .into_iter()
+                            .map(|z| ProbeLightingZone {
+                                zone_id: z.zone_id,
+                                location_hex: format!("0x{:04X}", z.location),
+                                effect_ids_hex: z
+                                    .effects
+                                    .into_iter()
+                                    .map(|e| format!("0x{:04X}", e.effect_id))
+                                    .collect(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            let sidetone_percent = if has_sidetone {
+                session.read_sidetone().ok().map(SidetoneLevel::as_percent)
+            } else {
+                None
+            };
+
             let protocol_version = session
                 .protocol_version()
                 .map(|v| format!("{}.{}", v.major, v.minor));
 
             ProbeDevice {
                 name,
+                device_kind,
                 usb_id,
+                model_id_hex,
+                transport_flags_hex,
                 interface_label: interface_label.to_string(),
+                has_sibling_short,
                 device_index_hex: format!("0x{device_index:02X}"),
                 protocol_version,
-                battery_percent: battery.map(|b| b.percentage),
-                charging_state: battery.map(|b| format!("{:?}", b.charging_state)),
+                battery_percent,
+                charging_state,
+                battery_feature,
+                current_dpi_x: dpi_stage.map(|s| s.x),
+                current_dpi_y: dpi_stage.map(|s| s.y),
+                dpi_independent_y: dpi_caps.map(|c| c.supports_independent_y),
+                dpi_supports_lod: dpi_caps.map(|c| c.supports_lod),
+                dpi_supported_summary,
+                polling_rate_hz,
+                supported_polling_rates_hz,
+                onboard_profiles,
+                lighting_zones,
+                sidetone_percent,
                 read_only_mode: session.is_read_only(),
                 read_only_reason: session.read_only_reason().map(redact_sensitive_text),
                 features,
@@ -233,12 +422,27 @@ fn probe_session<T: HidTransport>(transport: T, interface_label: &str) -> ProbeD
         }
         Err(err) => ProbeDevice {
             name: fallback_name,
+            device_kind: fallback_kind,
             usb_id,
+            model_id_hex: None,
+            transport_flags_hex: None,
             interface_label: interface_label.to_string(),
+            has_sibling_short,
             device_index_hex: format!("0x{device_index:02X}"),
             protocol_version: None,
             battery_percent: None,
             charging_state: None,
+            battery_feature: None,
+            current_dpi_x: None,
+            current_dpi_y: None,
+            dpi_independent_y: None,
+            dpi_supports_lod: None,
+            dpi_supported_summary: None,
+            polling_rate_hz: None,
+            supported_polling_rates_hz: Vec::new(),
+            onboard_profiles: None,
+            lighting_zones: Vec::new(),
+            sidetone_percent: None,
             read_only_mode: true,
             read_only_reason: session.read_only_reason().map(redact_sensitive_text),
             features: Vec::new(),
@@ -262,24 +466,80 @@ fn format_text_report(report: &ProbeReport) -> String {
     for dev in &report.devices {
         out.push('\n');
         out.push_str(&format!(
-            "- {} ({}, idx {})\n",
-            dev.name, dev.usb_id, dev.device_index_hex
+            "- {} [{}] ({}, idx {})\n",
+            dev.name, dev.device_kind, dev.usb_id, dev.device_index_hex
         ));
-        out.push_str(&format!("  interface: {}\n", dev.interface_label));
+        if let Some(model) = &dev.model_id_hex {
+            let flags = dev.transport_flags_hex.as_deref().unwrap_or("n/a");
+            out.push_str(&format!("  model_id:  {model} (transport {flags})\n"));
+        }
+        out.push_str(&format!(
+            "  interface: {} (sibling_short: {})\n",
+            dev.interface_label, dev.has_sibling_short
+        ));
         out.push_str(&format!(
             "  protocol:  {}\n",
             dev.protocol_version.as_deref().unwrap_or("unknown")
         ));
-        match (dev.battery_percent, dev.charging_state.as_deref()) {
-            (Some(pct), Some(state)) => {
-                out.push_str(&format!("  battery:   {pct}% ({state})\n"));
+        match (
+            dev.battery_percent,
+            dev.charging_state.as_deref(),
+            dev.battery_feature.as_deref(),
+        ) {
+            (Some(pct), Some(state), Some(feat)) => {
+                out.push_str(&format!("  battery:   {pct}% ({state}, via {feat})\n"));
             }
-            (Some(pct), None) => {
-                out.push_str(&format!("  battery:   {pct}%\n"));
+            (Some(pct), Some(state), None) => {
+                out.push_str(&format!("  battery:   {pct}% ({state})\n"));
             }
             _ => {
                 out.push_str("  battery:   n/a\n");
             }
+        }
+        if let (Some(dx), Some(dy)) = (dev.current_dpi_x, dev.current_dpi_y) {
+            let summary = dev.dpi_supported_summary.as_deref().unwrap_or("unknown");
+            out.push_str(&format!("  dpi:       {dx}x{dy} [{summary}]\n"));
+        }
+        if let Some(hz) = dev.polling_rate_hz {
+            out.push_str(&format!(
+                "  polling:   {hz} Hz (supported: {:?})\n",
+                dev.supported_polling_rates_hz
+            ));
+        }
+        if let Some(ob) = &dev.onboard_profiles {
+            let mode = ob.mode.as_deref().unwrap_or("n/a");
+            let active = ob
+                .active_profile_sector
+                .map_or_else(|| "n/a".to_string(), |s| format!("0x{s:04X}"));
+            out.push_str(&format!(
+                "  onboard:   model={} format={} writable={} profiles={} sectors={}x{}B mode={} active={}\n",
+                ob.memory_model_id,
+                ob.profile_format_id,
+                ob.writable_format,
+                ob.profile_count,
+                ob.sector_count,
+                ob.sector_size,
+                mode,
+                active
+            ));
+        }
+        if !dev.lighting_zones.is_empty() {
+            let zones_desc: Vec<String> = dev
+                .lighting_zones
+                .iter()
+                .map(|z| {
+                    format!(
+                        "z{}(loc={}, effects=[{}])",
+                        z.zone_id,
+                        z.location_hex,
+                        z.effect_ids_hex.join(",")
+                    )
+                })
+                .collect();
+            out.push_str(&format!("  lighting:  {}\n", zones_desc.join(", ")));
+        }
+        if let Some(pct) = dev.sidetone_percent {
+            out.push_str(&format!("  sidetone:  {pct}%\n"));
         }
         if let Some(reason) = &dev.read_only_reason {
             out.push_str(&format!("  safety:    read-only ({reason})\n"));
@@ -339,12 +599,86 @@ fn format_json_report(report: &ProbeReport) -> String {
                 })
                 .collect();
 
+            let rates_json = dev
+                .supported_polling_rates_hz
+                .iter()
+                .map(|&hz| JsonValue::Int(i64::from(hz)))
+                .collect();
+
+            let onboard_json = dev.onboard_profiles.as_ref().map_or(JsonValue::Null, |ob| {
+                JsonValue::Object(vec![
+                    (
+                        "memory_model_id".into(),
+                        JsonValue::Int(i64::from(ob.memory_model_id)),
+                    ),
+                    (
+                        "profile_format_id".into(),
+                        JsonValue::Int(i64::from(ob.profile_format_id)),
+                    ),
+                    (
+                        "writable_format".into(),
+                        JsonValue::Bool(ob.writable_format),
+                    ),
+                    (
+                        "profile_count".into(),
+                        JsonValue::Int(i64::from(ob.profile_count)),
+                    ),
+                    (
+                        "sector_count".into(),
+                        JsonValue::Int(i64::from(ob.sector_count)),
+                    ),
+                    (
+                        "sector_size".into(),
+                        JsonValue::Int(i64::from(ob.sector_size)),
+                    ),
+                    ("mode".into(), opt_str(&ob.mode)),
+                    (
+                        "active_profile_sector".into(),
+                        ob.active_profile_sector
+                            .map_or(JsonValue::Null, |s| JsonValue::Int(i64::from(s))),
+                    ),
+                ])
+            });
+
+            let lighting_json = dev
+                .lighting_zones
+                .iter()
+                .map(|zone| {
+                    let effects = zone
+                        .effect_ids_hex
+                        .iter()
+                        .map(|eid| JsonValue::String(eid.clone()))
+                        .collect();
+                    JsonValue::Object(vec![
+                        ("zone_id".into(), JsonValue::Int(i64::from(zone.zone_id))),
+                        (
+                            "location_hex".into(),
+                            JsonValue::String(zone.location_hex.clone()),
+                        ),
+                        ("effect_ids_hex".into(), JsonValue::Array(effects)),
+                    ])
+                })
+                .collect();
+
             JsonValue::Object(vec![
                 ("name".into(), JsonValue::String(dev.name.clone())),
+                (
+                    "device_kind".into(),
+                    JsonValue::String(dev.device_kind.clone()),
+                ),
                 ("usb_id".into(), JsonValue::String(dev.usb_id.clone())),
+                ("model_id_hex".into(), opt_str(&dev.model_id_hex)),
+                (
+                    "transport_flags_hex".into(),
+                    opt_str(&dev.transport_flags_hex),
+                ),
                 (
                     "interface".into(),
                     JsonValue::String(dev.interface_label.clone()),
+                ),
+                (
+                    "has_sibling_short".into(),
+                    JsonValue::Bool(dev.has_sibling_short),
                 ),
                 (
                     "device_index".into(),
@@ -357,6 +691,47 @@ fn format_json_report(report: &ProbeReport) -> String {
                         .map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
                 ),
                 ("charging_state".into(), opt_str(&dev.charging_state)),
+                ("battery_feature".into(), opt_str(&dev.battery_feature)),
+                (
+                    "current_dpi_x".into(),
+                    dev.current_dpi_x
+                        .map_or(JsonValue::Null, |v| JsonValue::Int(i64::from(v))),
+                ),
+                (
+                    "current_dpi_y".into(),
+                    dev.current_dpi_y
+                        .map_or(JsonValue::Null, |v| JsonValue::Int(i64::from(v))),
+                ),
+                (
+                    "dpi_independent_y".into(),
+                    dev.dpi_independent_y
+                        .map_or(JsonValue::Null, JsonValue::Bool),
+                ),
+                (
+                    "dpi_supports_lod".into(),
+                    dev.dpi_supports_lod
+                        .map_or(JsonValue::Null, JsonValue::Bool),
+                ),
+                (
+                    "dpi_supported_summary".into(),
+                    opt_str(&dev.dpi_supported_summary),
+                ),
+                (
+                    "polling_rate_hz".into(),
+                    dev.polling_rate_hz
+                        .map_or(JsonValue::Null, |v| JsonValue::Int(i64::from(v))),
+                ),
+                (
+                    "supported_polling_rates_hz".into(),
+                    JsonValue::Array(rates_json),
+                ),
+                ("onboard_profiles".into(), onboard_json),
+                ("lighting_zones".into(), JsonValue::Array(lighting_json)),
+                (
+                    "sidetone_percent".into(),
+                    dev.sidetone_percent
+                        .map_or(JsonValue::Null, |v| JsonValue::Int(i64::from(v))),
+                ),
                 ("read_only_mode".into(), JsonValue::Bool(dev.read_only_mode)),
                 ("read_only_reason".into(), opt_str(&dev.read_only_reason)),
                 ("error".into(), opt_str(&dev.error)),
@@ -396,6 +771,28 @@ mod tests {
     use super::*;
     use data::parse_json;
 
+    fn is_allowed_read_only_call(feature_id: FeatureId, fn_id: u8) -> bool {
+        matches!(
+            (feature_id, fn_id),
+            (FeatureId::ROOT, 0x00 | 0x01)
+                | (FeatureId::FEATURE_SET, 0x00 | 0x01)
+                | (FeatureId::DEVICE_FW_VERSION, 0x00)
+                | (FeatureId::DEVICE_NAME, 0x00..=0x02)
+                | (FeatureId::BATTERY_STATUS, 0x00)
+                | (FeatureId::BATTERY_VOLTAGE, 0x00)
+                | (FeatureId::UNIFIED_BATTERY, 0x01)
+                | (FeatureId::ADC_MEASUREMENT, 0x00)
+                | (FeatureId::ADJUSTABLE_DPI, 0x00..=0x02)
+                | (FeatureId::EXTENDED_ADJUSTABLE_DPI, 0x01 | 0x05)
+                | (FeatureId::REPORT_RATE, 0x00 | 0x01)
+                | (FeatureId::EXTENDED_REPORT_RATE, 0x01 | 0x02)
+                | (FeatureId::COLOR_LEDS, 0x00..=0x02)
+                | (FeatureId::RGB_EFFECTS, 0x00)
+                | (FeatureId::ONBOARD_PROFILES, 0x00 | 0x02 | 0x04)
+                | (FeatureId::SIDETONE, 0x00)
+        )
+    }
+
     #[test]
     fn mock_probe_reports_all_three_devices_read_only() {
         let report = run_mock_probe();
@@ -409,8 +806,14 @@ mod tests {
         assert!(text.contains("Logitech G915 X LIGHTSPEED TKL"));
         assert!(text.contains("Logitech G PRO X"));
         assert!(text.contains("No write commands were sent."));
+        for forbidden in ["DEADBEEF", "CAFEBABE", "11223344", "deadbeef", "cafebabe"] {
+            assert!(!text.contains(forbidden));
+        }
 
         let json_str = format_json_report(&report);
+        for forbidden in ["DEADBEEF", "CAFEBABE", "11223344", "deadbeef", "cafebabe"] {
+            assert!(!json_str.contains(forbidden));
+        }
         let parsed = parse_json(&json_str).expect("valid JSON output");
         assert_eq!(
             parsed.get("read_only").and_then(JsonValue::as_bool),
@@ -421,22 +824,95 @@ mod tests {
             .and_then(JsonValue::as_array)
             .expect("devices array");
         assert_eq!(devices.len(), 3);
+
+        let mouse = &devices[0];
+        assert_eq!(
+            mouse.get("model_id_hex").and_then(JsonValue::as_str),
+            Some("409300000000")
+        );
+        assert_eq!(
+            mouse.get("battery_feature").and_then(JsonValue::as_str),
+            Some("0x1001")
+        );
+        assert_eq!(
+            mouse.get("current_dpi_x").and_then(JsonValue::as_i64),
+            Some(800)
+        );
+        assert!(mouse
+            .get("supported_polling_rates_hz")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|r| !r.is_empty()));
+        assert_eq!(
+            mouse
+                .get("onboard_profiles")
+                .and_then(|v| v.get("writable_format"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        let kb = &devices[1];
+        assert_eq!(
+            kb.get("battery_feature").and_then(JsonValue::as_str),
+            Some("0x1004")
+        );
+        assert!(kb
+            .get("lighting_zones")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|z| !z.is_empty()));
+        assert_eq!(
+            kb.get("onboard_profiles")
+                .and_then(|v| v.get("writable_format"))
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        let hs = &devices[2];
+        assert_eq!(
+            hs.get("battery_feature").and_then(JsonValue::as_str),
+            Some("0x1F20")
+        );
+        assert_eq!(
+            hs.get("sidetone_percent").and_then(JsonValue::as_i64),
+            Some(40)
+        );
     }
 
     #[test]
     fn mock_probe_emits_zero_write_commands() {
-        let transport = MockTransport::g_pro_x_lightspeed();
-        let mut session = DeviceSession::new(transport);
-        let _ = session.discover().expect("discover");
-        let _ = session.read_device_name().expect("name");
-        let _ = session.read_battery().expect("battery");
-        // Verify only IRoot (0x00), IFeatureSet (0x01), DeviceName (0x02), and Battery (0x03) were called.
-        for req in session.transport().recorded_requests() {
-            assert!(
-                req.feature_index() <= 3,
-                "unexpected feature index {} during read-only probe",
-                req.feature_index()
-            );
+        let fixtures = [
+            (
+                MockTransport::g_pro_x_lightspeed(),
+                "046d:c547 up=0xFF00 u=0x0002 in=20 out=20 (mock)",
+            ),
+            (
+                MockTransport::g915_x_lightspeed_tkl(),
+                "046d:c54b up=0xFF00 u=0x0002 in=20 out=20 (mock)",
+            ),
+            (
+                MockTransport::g_pro_x_headset(),
+                "046d:0aaa up=0xFF00 u=0x0002 in=20 out=20 (mock)",
+            ),
+        ];
+
+        for (transport, label) in fixtures {
+            let mut session = DeviceSession::new(transport);
+            let _ = probe_session_in_place(&mut session, label, false);
+            for req in session.transport().recorded_requests() {
+                let fid = match req.feature_index() {
+                    0 => FeatureId::ROOT,
+                    idx => session
+                        .features()
+                        .iter()
+                        .find(|entry| entry.index == idx)
+                        .map(|entry| entry.feature_id)
+                        .unwrap_or_else(|| panic!("unknown feature index {idx}")),
+                };
+                assert!(
+                    is_allowed_read_only_call(fid, req.function_id()),
+                    "non-read-only request emitted during probe: feature={fid} fn=0x{:02X}",
+                    req.function_id()
+                );
+            }
         }
     }
 }
