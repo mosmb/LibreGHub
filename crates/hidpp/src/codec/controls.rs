@@ -1,4 +1,8 @@
 //! `ReprogControlsV4` (`0x1B04`) button and key remapping codec.
+//!
+//! **Prototype note:** The `0x1B04` (`ReprogControlsV4`) `setCidReporting`
+//! byte layout is a mock-aligned prototype and must be validated against live
+//! Windows USB captures in Unit 5 before enabling writes on real hardware.
 
 use domain::{ButtonAction, ButtonMapping, DomainError};
 

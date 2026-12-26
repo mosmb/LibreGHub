@@ -1,10 +1,12 @@
 //! Atomic local JSON file-backed [`OnboardBackupStore`].
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use domain::{DomainError, OnboardBackupStore, ProfileBackup};
 
+use crate::path_safety::{sanitize_segment, write_temp_file};
 use crate::{backup_from_json, backup_to_json, parse_json, serialize_json};
 
 /// Persists onboard memory backups as local JSON files under a root directory.
@@ -34,19 +36,30 @@ impl OnboardBackupStore for FileBackupStore {
         fs::create_dir_all(&dir)
             .map_err(|err| DomainError::BackupFailed(format!("create dir failed: {err}")))?;
 
-        let filename = format!(
-            "slot-{}-ts-{}.json",
-            backup.slot, backup.captured_at_epoch_secs
-        );
-        let final_path = dir.join(&filename);
-        let tmp_path = dir.join(format!("{filename}.tmp"));
+        let stem = format!("slot-{}-ts-{}", backup.slot, backup.captured_at_epoch_secs);
         let encoded = serialize_json(&backup_to_json(backup));
+        let tmp_path = write_temp_file(&dir, &stem, encoded.as_bytes(), DomainError::BackupFailed)?;
 
-        fs::write(&tmp_path, encoded.as_bytes())
-            .map_err(|err| DomainError::BackupFailed(format!("write temp backup failed: {err}")))?;
-        fs::rename(&tmp_path, &final_path)
-            .map_err(|err| DomainError::BackupFailed(format!("commit backup failed: {err}")))?;
-        Ok(())
+        let mut seq: u64 = 0;
+        loop {
+            let filename = format!("{stem}-{seq:04}.json");
+            let final_path = dir.join(&filename);
+            match fs::hard_link(&tmp_path, &final_path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Ok(());
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    seq = seq.saturating_add(1);
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(DomainError::BackupFailed(format!(
+                        "commit backup failed: {err}"
+                    )));
+                }
+            }
+        }
     }
 
     fn list_backups(&self, device_id: &str) -> Result<Vec<ProfileBackup>, DomainError> {
@@ -85,17 +98,4 @@ fn read_backup(path: &Path) -> Result<ProfileBackup, DomainError> {
         .map_err(|err| DomainError::Storage(format!("read backup failed: {err}")))?;
     let json = parse_json(&raw)?;
     backup_from_json(&json)
-}
-
-fn sanitize_segment(segment: &str) -> Result<(), DomainError> {
-    let valid = !segment.is_empty()
-        && segment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if !valid {
-        return Err(DomainError::Validation(format!(
-            "invalid device id segment '{segment}'"
-        )));
-    }
-    Ok(())
 }

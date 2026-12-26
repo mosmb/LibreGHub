@@ -1,4 +1,8 @@
 //! `AdjustableDpi` (`0x2201`) and `ExtendedAdjustableDpi` (`0x2202`) codecs.
+//!
+//! **Prototype note:** The `0x2202` (`ExtendedAdjustableDpi`) byte layout is a
+//! mock-aligned prototype and must be validated against live Windows USB captures
+//! in Unit 5 before enabling writes on real hardware.
 
 use domain::{DomainError, DpiConfig, DpiStage};
 

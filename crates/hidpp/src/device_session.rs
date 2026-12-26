@@ -79,33 +79,50 @@ impl<T: HidTransport> DeviceSession<T> {
     }
 
     /// Verifies HID++ 2.0 protocol support and discovers all advertised features.
+    ///
+    /// Feature entries and protocol version are committed atomically only after
+    /// full discovery succeeds. Any failure clears partial state and latches the
+    /// session into fail-closed read-only mode.
     pub fn discover(&mut self) -> Result<&FeatureTable, DomainError> {
+        match self.discover_inner() {
+            Ok((version, features)) => {
+                self.protocol_version = Some(version);
+                self.features = features;
+                Ok(&self.features)
+            }
+            Err(err) => {
+                self.protocol_version = None;
+                self.features = FeatureTable::new();
+                if self.read_only_reason.is_none() {
+                    let reason = match &err {
+                        DomainError::ReadOnlyMode { reason } => reason.clone(),
+                        other => format!("discovery failed: {other}"),
+                    };
+                    self.latch_read_only(reason);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn discover_inner(&mut self) -> Result<(ProtocolVersion, FeatureTable), DomainError> {
         let dev_idx = self.transport.device_index();
         let ping_req = root::encode_ping(dev_idx, PING_TOKEN)?;
         let ping_resp = self.exchange_checked(&ping_req)?;
-        let version = match root::decode_ping(&ping_resp, PING_TOKEN) {
-            Ok(v) => v,
-            Err(err) => {
-                self.latch_read_only(format!("protocol ping failed: {err}"));
-                return Err(err);
-            }
-        };
+        let version = root::decode_ping(&ping_resp, PING_TOKEN)?;
         if !version.supports_hidpp20() {
             let reason = format!(
                 "unsupported HID++ protocol {}.{}; staying read-only",
                 version.major, version.minor
             );
-            self.latch_read_only(reason.clone());
             return Err(DomainError::ReadOnlyMode { reason });
         }
-        self.protocol_version = Some(version);
 
         let fset_req = root::encode_get_feature(dev_idx, FeatureId::FEATURE_SET)?;
         let fset_resp = self.exchange_checked(&fset_req)?;
         let (fset_idx, _, _) = root::decode_get_feature(&fset_resp)?;
         if fset_idx == 0 {
             let reason = "device did not expose IFeatureSet (0x0001)".to_string();
-            self.latch_read_only(reason.clone());
             return Err(DomainError::ReadOnlyMode { reason });
         }
 
@@ -113,15 +130,15 @@ impl<T: HidTransport> DeviceSession<T> {
         let count_resp = self.exchange_checked(&count_req)?;
         let count = root::decode_get_feature_count(&count_resp)?;
 
-        self.features = FeatureTable::new();
+        let mut features = FeatureTable::new();
         for idx in 1..=count {
             let id_req = root::encode_get_feature_id(dev_idx, fset_idx, idx)?;
             let id_resp = self.exchange_checked(&id_req)?;
             let entry = root::decode_get_feature_id(idx, &id_resp)?;
-            self.features.insert(entry);
+            features.insert(entry);
         }
 
-        Ok(&self.features)
+        Ok((version, features))
     }
 
     /// Reads the marketing device name via `0x0005`.
@@ -352,6 +369,8 @@ impl<T: HidTransport> DeviceSession<T> {
     ///
     /// Unrecognized or non-allow-listed feature IDs always fail closed, latch the
     /// session into read-only mode, and emit zero packets.
+    /// `ONBOARD_PROFILES` (`0x8100`) is explicitly rejected here so callers must
+    /// go through [`Self::write_onboard_profile`], which enforces read-and-backup first.
     pub fn write_feature_checked(
         &mut self,
         feature_id: FeatureId,
@@ -359,6 +378,11 @@ impl<T: HidTransport> DeviceSession<T> {
         function_id: u8,
         params: &[u8],
     ) -> Result<HidppPacket, DomainError> {
+        if feature_id == FeatureId::ONBOARD_PROFILES {
+            return Err(DomainError::ReadOnlyMode {
+                reason: "ONBOARD_PROFILES (0x8100) writes must use write_onboard_profile to enforce pre-write backup".into(),
+            });
+        }
         let idx = self.require_writable_feature_index(feature_id)?;
         let packet = HidppPacket::new(
             report_id,
