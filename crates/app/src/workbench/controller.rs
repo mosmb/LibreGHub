@@ -341,7 +341,7 @@ impl WorkbenchController {
                     .map(str::to_string)
                     .or_else(|| discover_err.map(|e| e.to_string()));
                 let protocol_guard_label = if let Some(reason) = &ro_reason {
-                    format!("Fail-closed ({reason})")
+                    format_fail_closed_guard(reason)
                 } else {
                     "HID++ 2.0 packet length checked".to_string()
                 };
@@ -427,7 +427,7 @@ impl WorkbenchController {
             dev.summary.is_read_only = true;
             dev.summary.metric_label = "Read-only".to_string();
             dev.summary.status_color = theme.colors.read_only;
-            dev.protocol_guard_label = format!("Fail-closed ({reason})");
+            dev.protocol_guard_label = format_fail_closed_guard(&reason);
         }
     }
 
@@ -1231,6 +1231,33 @@ fn build_mock_import_report(source_path: &str) -> ImportReport {
         ),
     });
     report
+}
+
+fn format_fail_closed_guard(reason: &str) -> String {
+    if let Some(hex) = extract_feature_hex(reason) {
+        format!("Fail-closed ({hex})")
+    } else {
+        "Fail-closed (HID++ unverified)".to_string()
+    }
+}
+
+fn extract_feature_hex(reason: &str) -> Option<&str> {
+    let bytes = reason.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+            let start = i + 2;
+            let mut end = start;
+            while end < bytes.len() && end - start < 4 && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            if end > start {
+                return Some(&reason[i..end]);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn resolve_backup_dir() -> PathBuf {

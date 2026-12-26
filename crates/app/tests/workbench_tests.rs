@@ -60,11 +60,25 @@ fn read_only_safety_lock_disables_all_write_controls() {
     let frame = controller.render_main(1040, 680, metrics);
     assert_eq!(frame.framebuffer.width, 1040);
     assert_eq!(frame.framebuffer.height, 680);
-    assert!(controller
-        .active_device()
-        .expect("active device")
-        .protocol_guard_label
-        .contains("unrecognized feature 0x8100 schema version"));
+    let active = controller.active_device().expect("active device");
+    assert_eq!(active.protocol_guard_label, "Fail-closed (0x8100)");
+    assert!(active.panel.safety_banner.as_ref().is_some_and(|b| b
+        .detail
+        .contains("unrecognized feature 0x8100 schema version")));
+    assert!(matches!(
+        &active.panel.commit_bar,
+        ui::CommitBarState::WriteLocked { reason }
+            if reason == "unrecognized feature 0x8100 schema version"
+    ));
+
+    controller.lock_active_read_only("device protocol probe failed");
+    assert_eq!(
+        controller
+            .active_device()
+            .expect("active device")
+            .protocol_guard_label,
+        "Fail-closed (HID++ unverified)"
+    );
 
     let dev = controller.active_device_mut().expect("active device");
     assert!(dev.panel.set_polling_rate(PollingRate::Hz2000).is_err());

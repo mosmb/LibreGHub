@@ -52,6 +52,13 @@ fn draw_text_cmd(canvas: &mut Canvas, cmd: &TextDrawCmd) {
     let line_h = (cmd.size_px * 1.32).max(cmd.size_px + 2.0);
     let lines = if cmd.wrap {
         wrap_lines(&cmd.text, cmd.rect.w, cmd.size_px, cmd.monospace)
+    } else if !cmd.no_ellipsis {
+        vec![ellipsize_line(
+            &cmd.text,
+            cmd.rect.w,
+            cmd.size_px,
+            cmd.monospace,
+        )]
     } else {
         vec![cmd.text.clone()]
     };
@@ -72,7 +79,7 @@ fn draw_text_cmd(canvas: &mut Canvas, cmd: &TextDrawCmd) {
         let mut x = match cmd.align {
             TextAlign::Left => cmd.rect.x,
             TextAlign::Center => cmd.rect.x + ((cmd.rect.w - lw) * 0.5).max(0.0),
-            TextAlign::Right => cmd.rect.right() - lw,
+            TextAlign::Right => (cmd.rect.right() - lw).max(cmd.rect.x),
         };
         let unit = cmd.size_px / 14.0;
         for ch in line.chars() {
@@ -143,6 +150,32 @@ fn draw_stroke(
     color: ShellColor,
 ) {
     canvas.draw_line(x0, y0, x1, y1, thickness, color);
+}
+
+fn ellipsize_line(text: &str, max_width: f32, size_px: f32, monospace: bool) -> String {
+    if measure_text_width(text, size_px, monospace) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "...";
+    let ellipsis_w = measure_text_width(ellipsis, size_px, monospace);
+    if ellipsis_w >= max_width {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        if measure_text_width(&candidate, size_px, monospace) + ellipsis_w > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() {
+        ellipsis.to_string()
+    } else {
+        format!("{trimmed}{ellipsis}")
+    }
 }
 
 fn wrap_lines(text: &str, max_width: f32, size_px: f32, monospace: bool) -> Vec<String> {
