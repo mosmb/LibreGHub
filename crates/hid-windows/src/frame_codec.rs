@@ -8,6 +8,16 @@ use crate::collection_filter::is_hidpp_report_len;
 
 /// Encodes a validated HID++ packet and zero-pads it to the exact Windows
 /// `caps.OutputReportByteLength` required by `WriteFile`.
+///
+/// On 20-byte Long-only collections (such as Logitech LIGHTSPEED/Unifying receivers on
+/// `UsagePage 0xFF00 / Usage 0x0002`), Windows `hidclass.sys` rejects `0x10` (`ReportId::Short`)
+/// with `ERROR_INVALID_PARAMETER (87)`. When `output_report_len == 20` and the packet uses
+/// `ReportId::Short`, byte 0 is promoted to `ReportId::Long` (`0x11`) with payload bytes `7..20`
+/// zero-padded, which is valid for HID++ 2.0 devices on both Long-only and combined collections.
+///
+/// For `output_report_len == 64`, `ReportId::Short` and `ReportId::Long` are intentionally not
+/// promoted to `ReportId::VeryLong` (`0x12`), because 64-byte-max collections may expose `0x11`
+/// alongside `0x12` and not all HID++ 2.0 devices accept `0x12` for short/long commands.
 pub fn encode_padded_output_report(
     packet: &HidppPacket,
     output_report_len: usize,
@@ -26,6 +36,9 @@ pub fn encode_padded_output_report(
     }
     let mut padded = vec![0u8; output_report_len];
     padded[..wire.len()].copy_from_slice(&wire);
+    if output_report_len == ReportId::Long.frame_len() && packet.report_id() == ReportId::Short {
+        padded[0] = ReportId::Long.as_byte();
+    }
     Ok(padded)
 }
 
