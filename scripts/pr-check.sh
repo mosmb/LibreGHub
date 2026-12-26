@@ -497,7 +497,8 @@ expected_deps = {
     "hid-windows": {"domain", "hidpp"},
     "data": {"domain"},
     "ui": {"domain", "core-designsystem"},
-    "app": {"domain", "hidpp", "hid-windows", "data", "core-designsystem", "ui"},
+    "win32-shell": set(),
+    "app": {"domain", "hidpp", "hid-windows", "data", "core-designsystem", "ui", "win32-shell"},
 }
 
 meta_raw = subprocess.check_output(
@@ -847,8 +848,11 @@ def strip_rust_comments_and_strings(text: str) -> str:
 # Hardware safety static guard: forbid DFU/firmware/bootloader IDs & commands in all src/
 # (exempting #[cfg(test)] blocks), and forbid `unsafe` and `allow(unsafe_code)` across ALL
 # .rs files under crates/ (including tests/, examples/, benches/, build.rs, and #[cfg(test)])
-# except crates/hid-windows/src/win32_ffi.rs.
-unsafe_allowed_files = {pathlib.Path("crates/hid-windows/src/win32_ffi.rs")}
+# except crates/hid-windows/src/win32_ffi.rs and crates/win32-shell/src/win32_gui.rs.
+unsafe_allowed_files = {
+    pathlib.Path("crates/hid-windows/src/win32_ffi.rs"),
+    pathlib.Path("crates/win32-shell/src/win32_gui.rs"),
+}
 forbidden_dfu_patterns = [
     (re.compile(r"\b0x[0_]*(?:c[0-3]|d[01])\b", re.IGNORECASE), "DFU/firmware HID++ feature ID"),
     (re.compile(r"\b(?:dfu_write|flash_firmware|enter_bootloader|firmware_update)\b", re.IGNORECASE), "DFU/firmware command identifier"),

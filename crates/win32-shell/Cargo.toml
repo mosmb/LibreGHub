@@ -1,0 +1,16 @@
+[package]
+name = "win32-shell"
+description = "Isolated zero-dependency native Win32 window, DIB/ClearType surface, System Tray, and file picker shell."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints.rust]
+# Only win32_gui.rs opts in with #![allow(unsafe_code)]; every other file stays denied.
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"

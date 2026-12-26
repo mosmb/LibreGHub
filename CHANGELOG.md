@@ -10,6 +10,9 @@ No release binaries exist yet. LibreGHub is Pre-V1.
 
 ### Added
 
+- Standalone native Windows desktop application `libreghub.exe` (`crates/app/src/bin/libreghub.rs`) implementing the native Workbench UI with zero external crate dependencies, GUI subsystem on Windows release, live `hid-windows` discovery, `--mock` mode, and headless `--render-preview <dir>` PNG export (7 screenshots).
+- Isolated native Win32 desktop shell crate (`crates/win32-shell`) with all Win32/GDI `unsafe` confined strictly to `win32_gui.rs`, RAII handle guards, Per-Monitor DPI v2, `DWMWA_USE_IMMUTABLE_DARK_MODE`, top-down `CreateDIBSection` + ClearType `DrawTextW`, System Tray icon/popover/context menu, `GetOpenFileNameW` picker, `K32GetProcessMemoryInfo`, and `SPI_GETCLIENTAREAANIMATION` reduced-motion support.
+- Pure-Rust Workbench 2D anti-aliased renderer, vector hardware schematics (G PRO X LIGHTSPEED mouse, G915 X LIGHTSPEED TKL keycap matrix with live LIGHTSYNC RGB, G PRO X headset acoustic waves), vector stroke font, and uncompressed PNG encoder (`crates/app/src/workbench/`).
 - Isolated native Windows HID++ transport crate (`crates/hid-windows`) with zero external dependencies, all Win32 FFI `unsafe` code confined to `win32_ffi.rs` with RAII handle guards and overlapped I/O cancellation timeouts, pure-Rust collection filtering (`VID 0x046D`, `UsagePage 0xFF00`/`0xFF43`), report-length padding/slicing, device-index probing, and sanitization helpers.
 - Read-only diagnostic CLI `libreghub-probe` (`crates/app/src/bin/libreghub-probe.rs`) supporting `--mock` and `--json`, cross-compilable to a standalone Windows `libreghub-probe.exe` via `.cargo/config.toml` and `mingw-w64`.
 - Scoped `unsafe` allowlist (only `crates/hid-windows/src/win32_ffi.rs`), `hid-windows` crate boundary rules, and optional `x86_64-pc-windows-gnu` clippy check in `scripts/pr-check.sh`.
