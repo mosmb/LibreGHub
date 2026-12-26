@@ -449,7 +449,6 @@ fn set_profile_switches_mode_and_slot_without_flash_writes() {
         .iter()
         .any(|p| p.feature_index() == onboard_idx_mouse && p.function_id() == 0x03));
 
-    // Format 4 G915 keyboard: switch active slot without ever flashing sectors.
     let kb_opts = parse_args(&["--device", "g915", "set-profile", "3", "--json"]).unwrap();
     let kb_out = execute_cli(&kb_opts, &mut backend);
     assert_eq!(kb_out.exit_code, EXIT_OK);
@@ -457,7 +456,6 @@ fn set_profile_switches_mode_and_slot_without_flash_writes() {
     let kb_reqs = backend.recorded_requests(1).unwrap();
     assert_eq!(count_onboard_flash_writes(kb_reqs, onboard_idx_kb), 0);
 
-    // Out-of-bounds slot for 3-profile G915 fails cleanly with zero writes.
     backend.clear_recorded_requests(1);
     let oob_opts = parse_args(&["--device", "g915", "set-profile", "4", "--json"]).unwrap();
     let oob_out = execute_cli(&oob_opts, &mut backend);
@@ -522,4 +520,141 @@ fn read_only_devices_block_all_writes_with_zero_tx_and_redact_serials() {
     let list_out = execute_cli(&list_opts, &mut backend);
     assert_eq!(list_out.exit_code, EXIT_OK);
     assert!(!list_out.stdout.contains("TEST999"));
+}
+
+fn feature_index_of(transport: &MockTransport, id: FeatureId) -> Option<u8> {
+    transport
+        .state()
+        .features
+        .iter()
+        .position(|&f| f == id)
+        .map(|pos| pos as u8 + 1)
+}
+
+#[test]
+fn set_dpi_lod_rejected_with_zero_write_tx_on_2201_only_mouse() {
+    let mut mouse = MockTransport::g_pro_x_lightspeed();
+    mouse
+        .state_mut()
+        .features
+        .retain(|&f| f != FeatureId::EXTENDED_ADJUSTABLE_DPI);
+    let dpi_2201_idx = feature_index_of(&mouse, FeatureId::ADJUSTABLE_DPI).unwrap();
+
+    let mut backend = MockCliBackend::from_sessions("mock", vec![DeviceSession::new(mouse)]);
+    backend.clear_recorded_requests(0);
+
+    let opts = parse_args(&["set-dpi", "1600", "--lod", "low", "--json"]).unwrap();
+    let out = execute_cli(&opts, &mut backend);
+    assert_eq!(out.exit_code, EXIT_RUNTIME);
+    let err = parse_err_json(&out.stdout);
+    assert!(err.contains("0x2202"), "got: {err}");
+
+    let reqs = backend.recorded_requests(0).unwrap();
+    assert_eq!(
+        reqs.iter()
+            .filter(|p| p.feature_index() == dpi_2201_idx && p.function_id() == 0x03)
+            .count(),
+        0,
+        "expected 0 write TX on 0x2201-only mouse"
+    );
+    assert!(reqs.is_empty(), "expected 0 total TX, got {reqs:?}");
+}
+
+#[test]
+fn set_dpi_lod_rejected_with_zero_write_tx_when_sensor_lacks_lod() {
+    let mut mouse = MockTransport::g_pro_x_lightspeed();
+    mouse.state_mut().dpi_supports_lod = false;
+    let dpi_2201_idx = feature_index_of(&mouse, FeatureId::ADJUSTABLE_DPI).unwrap();
+    let dpi_2202_idx = feature_index_of(&mouse, FeatureId::EXTENDED_ADJUSTABLE_DPI).unwrap();
+
+    let mut backend = MockCliBackend::from_sessions("mock", vec![DeviceSession::new(mouse)]);
+    backend.clear_recorded_requests(0);
+
+    let opts = parse_args(&["set-dpi", "1600", "--lod", "medium", "--json"]).unwrap();
+    let out = execute_cli(&opts, &mut backend);
+    assert_eq!(out.exit_code, EXIT_RUNTIME);
+    let err = parse_err_json(&out.stdout);
+    assert!(err.to_ascii_lowercase().contains("lod"), "got: {err}");
+
+    let reqs = backend.recorded_requests(0).unwrap();
+    assert_eq!(
+        reqs.iter()
+            .filter(
+                |p| (p.feature_index() == dpi_2202_idx && p.function_id() == 0x06)
+                    || (p.feature_index() == dpi_2201_idx && p.function_id() == 0x03)
+            )
+            .count(),
+        0,
+        "expected 0 DPI write TX when !supports_lod, got {reqs:?}"
+    );
+}
+
+#[test]
+fn set_dpi_asymmetric_rejected_and_symmetric_encodes_zero_y_when_no_independent_y() {
+    let mut mouse = MockTransport::g_pro_x_lightspeed();
+    mouse.state_mut().dpi_independent_y = false;
+    mouse.state_mut().dpi_supports_lod = true;
+    let dpi_2201_idx = feature_index_of(&mouse, FeatureId::ADJUSTABLE_DPI).unwrap();
+    let dpi_2202_idx = feature_index_of(&mouse, FeatureId::EXTENDED_ADJUSTABLE_DPI).unwrap();
+
+    let mut backend = MockCliBackend::from_sessions("mock", vec![DeviceSession::new(mouse)]);
+
+    for argv in [
+        &["set-dpi", "1600x1200", "--json"][..],
+        &["set-dpi", "1600x1200", "--lod", "low", "--json"][..],
+    ] {
+        backend.clear_recorded_requests(0);
+        let opts = parse_args(argv).unwrap();
+        let out = execute_cli(&opts, &mut backend);
+        assert_eq!(out.exit_code, EXIT_RUNTIME, "expected exit 1 for {argv:?}");
+        let err = parse_err_json(&out.stdout);
+        assert!(
+            err.to_ascii_lowercase().contains("independent"),
+            "got: {err}"
+        );
+
+        let reqs = backend.recorded_requests(0).unwrap();
+        assert_eq!(
+            reqs.iter()
+                .filter(
+                    |p| (p.feature_index() == dpi_2202_idx && p.function_id() == 0x06)
+                        || (p.feature_index() == dpi_2201_idx && p.function_id() == 0x03)
+                )
+                .count(),
+            0,
+            "expected 0 DPI write TX for {argv:?}, got {reqs:?}"
+        );
+    }
+
+    backend.clear_recorded_requests(0);
+    let sym_opts = parse_args(&["set-dpi", "1600", "--lod", "low", "--json"]).unwrap();
+    let sym_out = execute_cli(&sym_opts, &mut backend);
+    assert_eq!(
+        sym_out.exit_code, EXIT_OK,
+        "stdout={} stderr={}",
+        sym_out.stdout, sym_out.stderr
+    );
+    let sym_json = parse_ok_json(&sym_out.stdout);
+    assert_eq!(
+        sym_json.get("dpi_x").and_then(JsonValue::as_i64),
+        Some(1600)
+    );
+    assert_eq!(
+        sym_json.get("dpi_y").and_then(JsonValue::as_i64),
+        Some(1600)
+    );
+    assert_eq!(sym_json.get("lod").and_then(JsonValue::as_str), Some("low"));
+
+    let write_pkts: Vec<_> = backend
+        .recorded_requests(0)
+        .unwrap()
+        .iter()
+        .filter(|p| p.feature_index() == dpi_2202_idx && p.function_id() == 0x06)
+        .collect();
+    assert_eq!(write_pkts.len(), 1, "expected exactly 1 0x2202 write TX");
+    let payload = write_pkts[0].payload();
+    assert_eq!(payload[0], 0x00);
+    assert_eq!(&payload[1..3], &1600u16.to_be_bytes());
+    assert_eq!(&payload[3..5], &[0x00, 0x00]);
+    assert_eq!(payload[5], LodLevel::Low.as_wire_byte());
 }

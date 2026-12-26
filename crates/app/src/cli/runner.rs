@@ -121,7 +121,6 @@ pub fn resolve_device_selector(
     }
     let lower = needle.to_ascii_lowercase();
 
-    // 1. Exact id match.
     let id_matches: Vec<usize> = devices
         .iter()
         .enumerate()
@@ -132,7 +131,6 @@ pub fn resolve_device_selector(
         return Ok(id_matches[0]);
     }
 
-    // 2. 1-based index.
     if let Ok(one_based) = needle.parse::<usize>() {
         if one_based >= 1 && one_based <= devices.len() {
             return Ok(one_based - 1);
@@ -144,7 +142,6 @@ pub fn resolve_device_selector(
         ));
     }
 
-    // 3. Exact kind match.
     if let Some(target_kind) = match lower.as_str() {
         "mouse" => Some(DeviceKind::Mouse),
         "keyboard" => Some(DeviceKind::Keyboard),
@@ -165,7 +162,6 @@ pub fn resolve_device_selector(
         );
     }
 
-    // 4. Case-insensitive name substring match.
     let name_matches: Vec<usize> = devices
         .iter()
         .enumerate()
