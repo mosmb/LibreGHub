@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/domain",
+    "crates/hidpp",
+    "crates/data",
+    "crates/core-designsystem",
+    "crates/ui",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+repository = "https://github.com/mosmb/LibreGHub"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"

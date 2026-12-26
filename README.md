@@ -7,7 +7,7 @@
 
 LibreGHub is an open-source, native Rust Logitech G HUB alternative for Windows. It communicates directly with Logitech G mice and keyboards over USB HID++ 2.0 to configure onboard memory profiles, DPI stages, polling rates up to 8 kHz, button remapping, macros, LIGHTSYNC RGB lighting, and battery status without an account, cloud sync, or telemetry.
 
-> **Project status:** LibreGHub is Pre-V1 and under active development. No compiled release binaries exist yet. This repository currently holds project documentation, governance, issue templates, and local verification checks. The Rust workspace and HID++ 2.0 protocol crate arrive in the next milestone.
+> **Project status:** LibreGHub is Pre-V1 and under active development. No compiled Windows release binaries exist yet. The Rust workspace, HID++ 2.0 core engine, deterministic mock transport, and architecture safety checks are in place; the `settings.db` importer and native Windows UI come next.
 
 ## Why LibreGHub
 
@@ -62,7 +62,7 @@ See [SECURITY.md](SECURITY.md) for the full hardware safety policy and vulnerabi
 
 ## Architecture
 
-The upcoming Rust workspace separates UI, domain rules, persistence, and USB protocol code into small crates with strict dependency direction. Crate roots (`lib.rs`) only declare and re-export modules, and each domain type lives in its own file.
+The Rust workspace separates UI, domain rules, persistence, and USB protocol code into small crates with strict dependency direction. Crate roots (`lib.rs`) only declare and re-export modules, and each domain type lives in its own file.
 
 ```mermaid
 flowchart LR
@@ -76,14 +76,14 @@ flowchart LR
     hidpp --> domain
 ```
 
-No `Cargo.toml` or Rust source files exist on `main` yet. Planned crates:
+Workspace crates:
 
-- `domain`: pure models and invariants for devices, DPI, polling rates, lighting, profiles, and macros.
-- `hidpp`: HID++ 2.0 feature discovery, packet validation, read-before-write backups, and mock transport for tests.
-- `data`: local configuration storage and read-only Logitech G HUB `settings.db` import.
-- `core-designsystem`: design tokens, theme, typography, motion, and reusable domain-free UI components.
-- `ui`: desktop screens and system tray views assembled from `core-designsystem`.
-- `app`: composition root that wires concrete transports and storage into the UI.
+- `domain`: pure models and invariants for devices, DPI, polling rates, lighting, profiles, macros, and headset sidetone.
+- `hidpp`: HID++ 2.0 feature discovery, exact packet validation, read-before-write backups, priority device catalog, and deterministic mock transport.
+- `data`: pure-Rust local JSON profile/backup persistence (read-only Logitech G HUB `settings.db` import comes next).
+- `core-designsystem`: design tokens, theme, typography, spacing, radius, motion, and elevation (domain-free).
+- `ui`: presentation state models and safety banners assembled from `domain` and `core-designsystem`.
+- `app`: composition root wiring all layers into a smoke binary over the mock transport.
 
 ## Local verification
 

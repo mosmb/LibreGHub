@@ -1,0 +1,254 @@
+//! Minimal pure-Rust JSON parser for profile and backup files.
+
+use domain::DomainError;
+
+use crate::JsonValue;
+
+const MAX_DEPTH: usize = 32;
+
+/// Parses a UTF-8 JSON document into a [`JsonValue`].
+pub fn parse_json(input: &str) -> Result<JsonValue, DomainError> {
+    let mut parser = Parser {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    let value = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(DomainError::Storage(format!(
+            "unexpected trailing JSON content at byte {}",
+            parser.pos
+        )));
+    }
+    Ok(value)
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect(&mut self, expected: u8) -> Result<(), DomainError> {
+        match self.peek() {
+            Some(b) if b == expected => {
+                self.pos += 1;
+                Ok(())
+            }
+            other => Err(DomainError::Storage(format!(
+                "expected '{}' at byte {}, got {:?}",
+                expected as char, self.pos, other
+            ))),
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, DomainError> {
+        if depth > MAX_DEPTH {
+            return Err(DomainError::Storage("JSON nesting depth exceeded".into()));
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'"') => self.parse_string().map(JsonValue::String),
+            Some(b't') => {
+                self.consume_literal(b"true")?;
+                Ok(JsonValue::Bool(true))
+            }
+            Some(b'f') => {
+                self.consume_literal(b"false")?;
+                Ok(JsonValue::Bool(false))
+            }
+            Some(b'n') => {
+                self.consume_literal(b"null")?;
+                Ok(JsonValue::Null)
+            }
+            Some(b'-' | b'0'..=b'9') => self.parse_int(),
+            other => Err(DomainError::Storage(format!(
+                "unexpected JSON token {:?} at byte {}",
+                other, self.pos
+            ))),
+        }
+    }
+
+    fn consume_literal(&mut self, lit: &[u8]) -> Result<(), DomainError> {
+        let end = self.pos + lit.len();
+        if self.bytes.get(self.pos..end) == Some(lit) {
+            self.pos = end;
+            Ok(())
+        } else {
+            Err(DomainError::Storage(format!(
+                "invalid JSON literal at byte {}",
+                self.pos
+            )))
+        }
+    }
+
+    fn parse_int(&mut self) -> Result<JsonValue, DomainError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return Err(DomainError::Storage(format!(
+                "invalid integer at byte {start}"
+            )));
+        }
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| DomainError::Storage("invalid UTF-8 in integer".into()))?;
+        let value = slice
+            .parse::<i64>()
+            .map_err(|_| DomainError::Storage(format!("integer out of range: {slice}")))?;
+        Ok(JsonValue::Int(value))
+    }
+
+    fn parse_string(&mut self) -> Result<String, DomainError> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = self
+                        .peek()
+                        .ok_or_else(|| DomainError::Storage("unterminated escape".into()))?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let end = self.pos + 4;
+                            let hex_bytes = self.bytes.get(self.pos..end).ok_or_else(|| {
+                                DomainError::Storage("short unicode escape".into())
+                            })?;
+                            let hex = std::str::from_utf8(hex_bytes).map_err(|_| {
+                                DomainError::Storage("invalid unicode escape".into())
+                            })?;
+                            let code = u32::from_str_radix(hex, 16)
+                                .map_err(|_| DomainError::Storage("invalid unicode hex".into()))?;
+                            let ch = char::from_u32(code).ok_or_else(|| {
+                                DomainError::Storage("invalid unicode scalar".into())
+                            })?;
+                            out.push(ch);
+                            self.pos = end;
+                        }
+                        other => {
+                            return Err(DomainError::Storage(format!(
+                                "unsupported escape '\\{}'",
+                                other as char
+                            )))
+                        }
+                    }
+                }
+                other => {
+                    // Preserve multi-byte UTF-8 sequences verbatim.
+                    if other < 0x80 {
+                        out.push(other as char);
+                    } else {
+                        let start = self.pos - 1;
+                        let width = if other & 0xE0 == 0xC0 {
+                            2
+                        } else if other & 0xF0 == 0xE0 {
+                            3
+                        } else if other & 0xF8 == 0xF0 {
+                            4
+                        } else {
+                            return Err(DomainError::Storage("invalid UTF-8 lead byte".into()));
+                        };
+                        let end = start + width;
+                        let slice = self.bytes.get(start..end).ok_or_else(|| {
+                            DomainError::Storage("truncated UTF-8 sequence".into())
+                        })?;
+                        let s = std::str::from_utf8(slice)
+                            .map_err(|_| DomainError::Storage("invalid UTF-8 in string".into()))?;
+                        out.push_str(s);
+                        self.pos = end;
+                    }
+                }
+            }
+        }
+        Err(DomainError::Storage("unterminated JSON string".into()))
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, DomainError> {
+        self.expect(b'[')?;
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                other => {
+                    return Err(DomainError::Storage(format!(
+                        "expected ',' or ']' in array at byte {}, got {:?}",
+                        self.pos, other
+                    )))
+                }
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, DomainError> {
+        self.expect(b'{')?;
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            self.expect(b':')?;
+            let value = self.parse_value(depth)?;
+            entries.push((key, value));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(entries));
+                }
+                other => {
+                    return Err(DomainError::Storage(format!(
+                        "expected ',' or '}}' in object at byte {}, got {:?}",
+                        self.pos, other
+                    )))
+                }
+            }
+        }
+    }
+}

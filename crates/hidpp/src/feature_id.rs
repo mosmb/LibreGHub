@@ -1,0 +1,52 @@
+//! Typed 16-bit HID++ 2.0 feature identifier.
+
+use std::fmt;
+
+/// A 16-bit HID++ 2.0 feature identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FeatureId(pub u16);
+
+impl FeatureId {
+    /// `IRoot` — feature lookup and ping.
+    pub const ROOT: Self = Self(0x0000);
+    /// `IFeatureSet` — enumerate all features supported by a device.
+    pub const FEATURE_SET: Self = Self(0x0001);
+    /// `DeviceName` — marketing name and device type.
+    pub const DEVICE_NAME: Self = Self(0x0005);
+    /// `BatteryStatus` — percentage and charging status.
+    pub const BATTERY_STATUS: Self = Self(0x1000);
+    /// `UnifiedBattery` — modern unified battery readout.
+    pub const UNIFIED_BATTERY: Self = Self(0x1004);
+    /// `ReprogControlsV4` — button/key remapping and diversion.
+    pub const REPROG_CONTROLS_V4: Self = Self(0x1B04);
+    /// `AdjustableDpi` — mouse DPI stages.
+    pub const ADJUSTABLE_DPI: Self = Self(0x2201);
+    /// `ExtendedAdjustableDpi` — HERO 2 / independent X/Y DPI.
+    pub const EXTENDED_ADJUSTABLE_DPI: Self = Self(0x2202);
+    /// `ReportRate` — standard polling rates up to 1000 Hz.
+    pub const REPORT_RATE: Self = Self(0x8060);
+    /// `ExtendedReportRate` — high-speed polling rates up to 8000 Hz.
+    pub const EXTENDED_REPORT_RATE: Self = Self(0x8061);
+    /// `ColorLeds` — basic LED zones and effects.
+    pub const COLOR_LEDS: Self = Self(0x8070);
+    /// `RgbEffects` — LIGHTSYNC RGB effects.
+    pub const RGB_EFFECTS: Self = Self(0x8071);
+    /// `OnboardProfiles` — hardware onboard memory profiles.
+    pub const ONBOARD_PROFILES: Self = Self(0x8100);
+    /// `Sidetone` — headset microphone monitoring level.
+    ///
+    /// Note: `0x8310` is hardware Equalizer in HID++ 2.0 and is deferred to V2.
+    pub const SIDETONE: Self = Self(0x8300);
+
+    /// Returns the raw 16-bit identifier.
+    #[must_use]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+}
+
+impl fmt::Display for FeatureId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "0x{:04X}", self.0)
+    }
+}
