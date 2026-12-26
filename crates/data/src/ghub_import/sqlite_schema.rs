@@ -181,9 +181,18 @@ fn read_first_identifier(s: &str) -> Result<(String, bool), DomainError> {
         ));
     }
 
-    let end = s
-        .find(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ','))
-        .unwrap_or(s.len());
+    let bytes = s.as_bytes();
+    let mut end = 0usize;
+    while end < bytes.len() {
+        let ch = bytes[end];
+        if ch.is_ascii_whitespace()
+            || matches!(ch, b'(' | b',')
+            || matches!(bytes.get(end..end + 2), Some(b"--" | b"/*"))
+        {
+            break;
+        }
+        end += 1;
+    }
     let name = &s[..end];
     if name.is_empty() {
         return Err(DomainError::Storage(

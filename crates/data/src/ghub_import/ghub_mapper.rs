@@ -18,19 +18,19 @@ pub fn map_ghub_json(root: &JsonValue, source_label: String, source_bytes: usize
     let mut profiles_out = Vec::new();
 
     let cards = extract_collection(root, "cards");
-    let mut cards_by_id: HashMap<String, &JsonValue> = HashMap::new();
-    let mut cards_by_profile: HashMap<String, Vec<&JsonValue>> = HashMap::new();
-    let mut referenced_or_mapped_cards: HashSet<String> = HashSet::new();
+    let mut cards_by_id: HashMap<String, usize> = HashMap::new();
+    let mut cards_by_profile: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut referenced_or_mapped_cards: HashSet<usize> = HashSet::new();
 
-    for card in &cards {
+    for (idx, card) in cards.iter().enumerate() {
         if let Some(id) = card.get("id").and_then(JsonValue::as_str) {
-            cards_by_id.insert(id.to_string(), card);
+            cards_by_id.insert(id.to_string(), idx);
         }
         if let Some(pid) = first_str(card, &["profileId", "profile_id"]) {
             cards_by_profile
                 .entry(pid.to_string())
                 .or_default()
-                .push(card);
+                .push(idx);
         }
     }
 
@@ -58,28 +58,47 @@ pub fn map_ghub_json(root: &JsonValue, source_label: String, source_bytes: usize
             .and_then(JsonValue::as_bool)
             .unwrap_or(true);
 
-        let mut linked_cards = Vec::new();
-        let mut seen_card_ids = HashSet::new();
+        let mut linked_cards: Vec<(Option<usize>, &JsonValue)> = Vec::new();
+        let mut seen_card_indices: HashSet<usize> = HashSet::new();
+        let mut seen_card_ids: HashSet<String> = HashSet::new();
 
         if let Some(pid) = profile_id {
             if let Some(list) = cards_by_profile.get(pid) {
-                for &card in list {
-                    push_unique_card(card, &mut linked_cards, &mut seen_card_ids);
+                for &idx in list {
+                    push_unique_card(
+                        Some(idx),
+                        cards[idx],
+                        &mut linked_cards,
+                        &mut seen_card_indices,
+                        &mut seen_card_ids,
+                    );
                 }
             }
         }
         if let Some(refs) = raw_profile.get("assignments").and_then(JsonValue::as_array) {
             for entry in refs {
                 if let Some(cid) = first_str(entry, &["cardId", "card_id"]) {
-                    if let Some(&card) = cards_by_id.get(cid) {
-                        push_unique_card(card, &mut linked_cards, &mut seen_card_ids);
+                    if let Some(&idx) = cards_by_id.get(cid) {
+                        push_unique_card(
+                            Some(idx),
+                            cards[idx],
+                            &mut linked_cards,
+                            &mut seen_card_indices,
+                            &mut seen_card_ids,
+                        );
                     }
                 }
             }
         }
         if let Some(embedded) = raw_profile.get("cards").and_then(JsonValue::as_array) {
             for card in embedded {
-                push_unique_card(card, &mut linked_cards, &mut seen_card_ids);
+                push_unique_card(
+                    None,
+                    card,
+                    &mut linked_cards,
+                    &mut seen_card_indices,
+                    &mut seen_card_ids,
+                );
             }
         }
 
@@ -90,12 +109,12 @@ pub fn map_ghub_json(root: &JsonValue, source_label: String, source_bytes: usize
         .or_else(|| {
             linked_cards
                 .iter()
-                .find_map(|card| first_str(card, &["deviceModel", "deviceSignature", "model"]))
+                .find_map(|(_, card)| first_str(card, &["deviceModel", "deviceSignature", "model"]))
         });
         let raw_type = first_str(raw_profile, &["deviceType", "category"]).or_else(|| {
             linked_cards
                 .iter()
-                .find_map(|card| first_str(card, &["deviceType", "category"]))
+                .find_map(|(_, card)| first_str(card, &["deviceType", "category"]))
         });
 
         let matched = match_ghub_device(raw_model, raw_type);
@@ -124,9 +143,9 @@ pub fn map_ghub_json(root: &JsonValue, source_label: String, source_bytes: usize
             }
         }
 
-        for card in linked_cards {
-            if let Some(cid) = card.get("id").and_then(JsonValue::as_str) {
-                referenced_or_mapped_cards.insert(cid.to_string());
+        for (card_idx, card) in linked_cards {
+            if let Some(idx) = card_idx {
+                referenced_or_mapped_cards.insert(idx);
             }
             apply_card(card, &name, &mut profile, &mut warnings, &mut skipped_count);
         }
@@ -141,13 +160,11 @@ pub fn map_ghub_json(root: &JsonValue, source_label: String, source_bytes: usize
     }
 
     // Warn about unlinked V2-only or unrecognized top-level cards.
-    for card in &cards {
-        let card_id = card.get("id").and_then(JsonValue::as_str);
-        if let Some(id) = card_id {
-            if referenced_or_mapped_cards.contains(id) {
-                continue;
-            }
+    for (idx, card) in cards.iter().enumerate() {
+        if referenced_or_mapped_cards.contains(&idx) {
+            continue;
         }
+        let card_id = card.get("id").and_then(JsonValue::as_str);
         let attr = first_str(card, &["attribute", "type", "category"]).unwrap_or("UNKNOWN");
         if !is_supported_card_attribute(attr) {
             skipped_count += 1;
@@ -181,16 +198,23 @@ fn extract_collection<'a>(root: &'a JsonValue, key: &str) -> Vec<&'a JsonValue> 
 }
 
 fn push_unique_card<'a>(
+    card_idx: Option<usize>,
     card: &'a JsonValue,
-    out: &mut Vec<&'a JsonValue>,
+    out: &mut Vec<(Option<usize>, &'a JsonValue)>,
+    seen_indices: &mut HashSet<usize>,
     seen_ids: &mut HashSet<String>,
 ) {
+    if let Some(idx) = card_idx {
+        if !seen_indices.insert(idx) {
+            return;
+        }
+    }
     if let Some(id) = card.get("id").and_then(JsonValue::as_str) {
         if !seen_ids.insert(id.to_string()) {
             return;
         }
     }
-    out.push(card);
+    out.push((card_idx, card));
 }
 
 fn is_supported_card_attribute(attr: &str) -> bool {
@@ -235,6 +259,8 @@ fn apply_card(
                 }
             } else if let Some(mapping) = parse_assignment(card, profile_name, warnings) {
                 profile.button_mappings.push(mapping);
+            } else {
+                *skipped_count += 1;
             }
         }
         _ => {
@@ -359,7 +385,21 @@ fn parse_lighting_settings(
     profile_name: &str,
     warnings: &mut Vec<ImportWarning>,
 ) -> Option<LightingConfig> {
-    let zone_id = first_number_u16(settings, &["zoneId", "zone_id"]).unwrap_or(0) as u8;
+    let zone_id = match first_number_u16(settings, &["zoneId", "zone_id"]) {
+        None => 0,
+        Some(raw) => match u8::try_from(raw) {
+            Ok(id) => id,
+            Err(_) => {
+                warnings.push(ImportWarning::invalid_field(
+                    format!(
+                        "Skipped lighting config with out-of-range zoneId {raw} (expected 0..=255)."
+                    ),
+                    Some(profile_name.to_string()),
+                ));
+                return None;
+            }
+        },
+    };
     let brightness = parse_brightness(settings).unwrap_or(100);
     let mode = first_str(settings, &["effect", "mode"])
         .unwrap_or("FIXED")
@@ -442,7 +482,13 @@ fn parse_assignment(
     profile_name: &str,
     warnings: &mut Vec<ImportWarning>,
 ) -> Option<ButtonMapping> {
-    let control_id = resolve_control_id(item)?;
+    let Some(control_id) = resolve_control_id(item) else {
+        warnings.push(ImportWarning::invalid_field(
+            "Skipped assignment missing valid controlId or slotId.",
+            Some(profile_name.to_string()),
+        ));
+        return None;
+    };
     let diverted = item
         .get("diverted")
         .and_then(JsonValue::as_bool)
@@ -470,20 +516,40 @@ fn parse_assignment(
                 "DISABLED" => ButtonAction::Disabled,
                 "DPI_CYCLE" => ButtonAction::DpiCycle,
                 "MOUSE_BUTTON" => {
-                    let btn = first_number_u16(obj, &["button", "index"])
-                        .and_then(|v| u8::try_from(v).ok())?;
+                    let Some(btn) = first_number_u16(obj, &["button", "index"])
+                        .and_then(|v| u8::try_from(v).ok())
+                    else {
+                        warnings.push(ImportWarning::invalid_field(
+                            "Skipped MOUSE_BUTTON assignment missing valid button index.",
+                            Some(profile_name.to_string()),
+                        ));
+                        return None;
+                    };
                     ButtonAction::MouseButton(btn)
                 }
                 "KEY" | "KEY_COMBO" => {
                     let modifiers = first_number_u16(obj, &["modifiers"])
                         .and_then(|v| u8::try_from(v).ok())
                         .unwrap_or(0);
-                    let usage = first_number_u16(obj, &["usage", "code"])
-                        .and_then(|v| u8::try_from(v).ok())?;
+                    let Some(usage) = first_number_u16(obj, &["usage", "code"])
+                        .and_then(|v| u8::try_from(v).ok())
+                    else {
+                        warnings.push(ImportWarning::invalid_field(
+                            "Skipped KEY_COMBO assignment missing valid usage code.",
+                            Some(profile_name.to_string()),
+                        ));
+                        return None;
+                    };
                     ButtonAction::KeyCombo { modifiers, usage }
                 }
                 "MACRO" | "MACRO_REF" => {
-                    let id = first_str(obj, &["id", "macroId"])?;
+                    let Some(id) = first_str(obj, &["id", "macroId"]) else {
+                        warnings.push(ImportWarning::invalid_field(
+                            "Skipped MACRO assignment missing macro id.",
+                            Some(profile_name.to_string()),
+                        ));
+                        return None;
+                    };
                     ButtonAction::MacroRef(id.to_string())
                 }
                 other => {
