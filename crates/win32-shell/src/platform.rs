@@ -56,3 +56,29 @@ pub fn query_reduced_motion() -> bool {
         false
     }
 }
+
+/// Queries whether LibreGHub is configured to launch automatically at Windows sign-in.
+#[must_use]
+pub fn query_start_with_windows() -> bool {
+    #[cfg(windows)]
+    {
+        crate::win32_gui::query_start_with_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Enables or disables automatic minimized launch at Windows sign-in.
+pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        crate::win32_gui::set_start_with_windows(enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Start with Windows is only available on Windows.".to_string())
+    }
+}
