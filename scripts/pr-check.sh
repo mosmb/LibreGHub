@@ -932,6 +932,7 @@ PY
   cargo fmt --check
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace
+  cargo run --quiet --bin libreghub-probe -- --self-test
   if rustup target list --installed 2>/dev/null | grep -qx "x86_64-pc-windows-gnu"; then
     echo "Checking Windows cross-compile target (x86_64-pc-windows-gnu)."
     cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings

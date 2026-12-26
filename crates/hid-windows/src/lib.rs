@@ -6,6 +6,7 @@ pub mod collection_filter;
 pub mod device_probe;
 pub mod frame_codec;
 pub mod sanitize;
+pub mod virtual_bus;
 #[cfg(windows)]
 mod win32_ffi;
 pub mod windows_transport;
@@ -27,4 +28,8 @@ pub use frame_codec::{
     is_retryable_hidpp_error, RETRY_BACKOFF_MS,
 };
 pub use sanitize::{redact_sensitive_text, sanitize_device_label, sanitize_interface_label};
+pub use virtual_bus::{
+    RawWireFrame, VirtualHidBus, VirtualHidResponder, VirtualHidTransport, VirtualUsbDevice,
+    WireChannel, WireExchangeRecord,
+};
 pub use windows_transport::{WindowsHidTransport, DEFAULT_IO_TIMEOUT_MS};
