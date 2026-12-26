@@ -11,15 +11,20 @@ mod win32_ffi;
 pub mod windows_transport;
 
 pub use collection_filter::{
-    classify_usb_device, collection_matches_hidpp, filter_hidpp_collections, is_hidpp_report_len,
-    is_hidpp_usage_page, preferred_report_id_for_caps, HidCollectionInfo, HidReportCaps,
-    DIRECT_DEVICE_INDEX, LOGITECH_VID, MAX_RECEIVER_SLOTS, USAGE_PAGE_GENERIC_DESKTOP,
-    USAGE_PAGE_HIDPP_SHORT_LONG, USAGE_PAGE_HIDPP_VENDOR,
+    classify_usb_device, collection_matches_hidpp, deduplicate_hidpp_collections,
+    filter_hidpp_collections, is_hidpp_report_len, is_hidpp_usage_page, is_shared_receiver_usb_id,
+    is_verified_shared_receiver_usb_id, physical_interface_group_key, preferred_report_id_for_caps,
+    HidCollectionInfo, HidReportCaps, DIRECT_DEVICE_INDEX, LOGITECH_VID, MAX_RECEIVER_SLOTS,
+    USAGE_PAGE_GENERIC_DESKTOP, USAGE_PAGE_HIDPP_SHORT_LONG, USAGE_PAGE_HIDPP_VENDOR,
 };
 pub use device_probe::{
     candidate_device_indices, is_receiver_usb_id, probe_responsive_indices,
     CANDIDATE_DEVICE_INDICES,
 };
-pub use frame_codec::{decode_input_report, encode_padded_output_report, is_matching_response};
+pub use frame_codec::{
+    decode_input_report, encode_padded_output_report, exchange_with_retries,
+    exchange_with_retry_policy, is_busy_hidpp_error, is_matching_response,
+    is_retryable_hidpp_error, RETRY_BACKOFF_MS,
+};
 pub use sanitize::{redact_sensitive_text, sanitize_device_label, sanitize_interface_label};
 pub use windows_transport::{WindowsHidTransport, DEFAULT_IO_TIMEOUT_MS};
