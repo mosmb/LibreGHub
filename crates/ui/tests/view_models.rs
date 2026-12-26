@@ -2,14 +2,15 @@
 
 use core_designsystem::{ColorToken, DesignTheme};
 use domain::{
-    BatteryStatus, ButtonAction, ButtonMapping, ChargingState, ConnectionMode, DeviceCapability,
-    DeviceInfo, DeviceKind, DomainError, DpiConfig, DpiStage, ImportReport, ImportWarning,
-    ImportedProfile, LightingConfig, LightingEffect, OnboardProfile, PollingRate, RgbColor,
-    SidetoneLevel, UsbId,
+    AppProfileRule, AutoSwitchConfig, BatteryStatus, ButtonAction, ButtonMapping, ChargingState,
+    ConnectionMode, DeviceCapability, DeviceInfo, DeviceKind, DomainError, DpiConfig, DpiStage,
+    ImportReport, ImportWarning, ImportedProfile, LightingConfig, LightingEffect, OnboardProfile,
+    PollingRate, RgbColor, SidetoneLevel, UsbId,
 };
 use ui::{
-    AppViewState, BannerSeverity, CommitBarState, ControlPanelState, DeviceSummaryView,
-    ImportModalPhase, ImportModalState, ImportPreviewView, SafetyBanner, TrayPopoverView,
+    AppViewState, AutoSwitchViewState, BannerSeverity, CommitBarState, ControlPanelState,
+    DeviceSummaryView, ImportModalPhase, ImportModalState, ImportPreviewView, SafetyBanner,
+    TrayPopoverView,
 };
 
 fn sample_mouse(high_speed_polling: bool) -> DeviceInfo {
@@ -1146,4 +1147,184 @@ fn device_summary_and_tray_popover_fail_closed_and_guard_inputs() {
     assert_eq!(all_off.status_label, "Memory: 0.0 MB");
     assert_eq!(all_off.rows[0].rgb_enabled, Some(false));
     assert_eq!(all_off.rows[0].rgb_brightness, Some(10));
+}
+
+#[test]
+fn auto_switch_view_state_formats_status_colors_and_rule_summaries() {
+    let theme = DesignTheme::dark_default();
+    let mut cfg = AutoSwitchConfig {
+        enabled: true,
+        restore_default_on_exit: true,
+        rules: Vec::new(),
+    };
+    cfg.upsert_rule(
+        AppProfileRule::new(
+            "cs2-rule",
+            "cs2.exe",
+            "Counter-Strike 2",
+            "g-pro-x-lightspeed",
+            Some(1),
+            Some(DpiStage::symmetric(0, 800).unwrap()),
+            Some(PollingRate::Hz2000),
+            None,
+            true,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    cfg.upsert_rule(
+        AppProfileRule::new(
+            "aim-rule",
+            "aimlab.exe",
+            "   ",
+            "*",
+            None,
+            Some(DpiStage::new(1, 1600, 1200).unwrap()),
+            None,
+            Some(
+                LightingConfig::new(
+                    0,
+                    LightingEffect::Static {
+                        color: RgbColor::new(56, 189, 248),
+                    },
+                    80,
+                )
+                .unwrap(),
+            ),
+            true,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    cfg.upsert_rule(
+        AppProfileRule::new(
+            "breathing-rule",
+            "blender.exe",
+            "Blender",
+            "g915-x-lightspeed-tkl",
+            None,
+            None,
+            None,
+            Some(
+                LightingConfig::new(
+                    1,
+                    LightingEffect::Breathing {
+                        color: RgbColor::new(52, 211, 153),
+                        period_ms: 2000,
+                    },
+                    65,
+                )
+                .unwrap(),
+            ),
+            true,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    cfg.upsert_rule(
+        AppProfileRule::new(
+            "cycle-rule",
+            "obs64.exe",
+            "OBS Studio",
+            "g915-x-lightspeed-tkl",
+            None,
+            None,
+            None,
+            Some(
+                LightingConfig::new(0, LightingEffect::ColorCycle { period_ms: 4000 }, 50).unwrap(),
+            ),
+            true,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    cfg.upsert_rule(
+        AppProfileRule::new(
+            "disabled-rule",
+            "vlc.exe",
+            "VLC",
+            "g915-x-lightspeed-tkl",
+            None,
+            None,
+            None,
+            Some(LightingConfig::new(0, LightingEffect::Off, 0).unwrap()),
+            false,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let active =
+        AutoSwitchViewState::from_config(&cfg, Some("cs2.exe"), Some("cs2-rule"), true, &theme);
+    assert!(active.enabled);
+    assert!(active.restore_default_on_exit);
+    assert!(active.start_with_windows);
+    assert_eq!(active.foreground_process.as_deref(), Some("cs2.exe"));
+    assert_eq!(active.active_rule_id.as_deref(), Some("cs2-rule"));
+    assert_eq!(active.status_label, "Active: Counter-Strike 2");
+    assert_eq!(active.status_color, theme.colors.success);
+    assert_eq!(active.rules.len(), 5);
+    assert_eq!(active.rules[0].summary_label, "Slot 2 · 800 DPI · 2000 Hz");
+    assert!(active.rules[0].is_active);
+    assert_eq!(active.rules[0].badge_color, theme.colors.success);
+    assert_eq!(active.rules[1].summary_label, "1600×1200 DPI · RGB #38BDF8");
+    assert!(!active.rules[1].is_active);
+    assert_eq!(active.rules[1].badge_color, theme.colors.accent);
+    assert_eq!(active.rules[2].summary_label, "RGB Breathing #34D399");
+    assert_eq!(active.rules[3].summary_label, "RGB Cycle");
+    assert_eq!(active.rules[4].summary_label, "RGB Off");
+    assert!(!active.rules[4].is_active);
+    assert_eq!(active.rules[4].badge_color, theme.colors.text_tertiary);
+
+    let fallback_active =
+        AutoSwitchViewState::from_config(&cfg, Some("aimlab.exe"), Some("aim-rule"), false, &theme);
+    assert_eq!(fallback_active.status_label, "Active: aimlab.exe");
+    assert_eq!(fallback_active.status_color, theme.colors.success);
+
+    let watching =
+        AutoSwitchViewState::from_config(&cfg, Some("explorer.exe"), None, false, &theme);
+    assert_eq!(watching.active_rule_id, None);
+    assert_eq!(watching.status_label, "Watching foreground app");
+    assert_eq!(watching.status_color, theme.colors.accent);
+
+    let unknown_active = AutoSwitchViewState::from_config(
+        &cfg,
+        Some("unknown.exe"),
+        Some("missing-rule"),
+        false,
+        &theme,
+    );
+    assert_eq!(unknown_active.active_rule_id, None);
+    assert_eq!(unknown_active.status_label, "Watching foreground app");
+    assert_eq!(unknown_active.status_color, theme.colors.accent);
+
+    let disabled_active = AutoSwitchViewState::from_config(
+        &cfg,
+        Some("vlc.exe"),
+        Some("disabled-rule"),
+        false,
+        &theme,
+    );
+    assert_eq!(disabled_active.active_rule_id, None);
+    assert_eq!(disabled_active.status_label, "Watching foreground app");
+    assert_eq!(disabled_active.status_color, theme.colors.accent);
+
+    let mut paused_cfg = cfg;
+    paused_cfg.enabled = false;
+    let paused = AutoSwitchViewState::from_config(
+        &paused_cfg,
+        Some("cs2.exe"),
+        Some("cs2-rule"),
+        true,
+        &theme,
+    );
+    assert!(!paused.enabled);
+    assert_eq!(paused.active_rule_id, None);
+    assert_eq!(paused.status_label, "Auto-switch paused");
+    assert_eq!(paused.status_color, theme.colors.text_tertiary);
+    assert!(paused.rules.iter().all(|r| !r.is_active));
+    assert!(paused
+        .rules
+        .iter()
+        .all(|r| r.badge_color == theme.colors.text_tertiary));
 }

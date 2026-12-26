@@ -1,5 +1,8 @@
 //! Pure domain models, invariants, and ports for LibreGHub.
 
+pub mod app_profile_rule;
+pub mod auto_switch_config;
+pub mod auto_switch_store;
 pub mod battery_status;
 pub mod button_action;
 pub mod button_mapping;
@@ -27,6 +30,9 @@ pub mod rgb_color;
 pub mod sidetone_level;
 pub mod usb_id;
 
+pub use app_profile_rule::{normalize_process_name, AppProfileRule};
+pub use auto_switch_config::AutoSwitchConfig;
+pub use auto_switch_store::AutoSwitchStore;
 pub use battery_status::BatteryStatus;
 pub use button_action::ButtonAction;
 pub use button_mapping::ButtonMapping;
