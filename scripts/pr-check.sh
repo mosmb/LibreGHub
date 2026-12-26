@@ -494,9 +494,10 @@ expected_deps = {
     "domain": set(),
     "core-designsystem": set(),
     "hidpp": {"domain"},
+    "hid-windows": {"domain", "hidpp"},
     "data": {"domain"},
     "ui": {"domain", "core-designsystem"},
-    "app": {"domain", "hidpp", "data", "core-designsystem", "ui"},
+    "app": {"domain", "hidpp", "hid-windows", "data", "core-designsystem", "ui"},
 }
 
 meta_raw = subprocess.check_output(
@@ -735,14 +736,17 @@ for root_file in sorted(pathlib.Path("crates").rglob("*.rs")):
         continue
     check_thin_root(root_file, root_file.read_text(encoding="utf-8"))
 
-# Hardware safety static guard: forbid DFU/firmware/bootloader IDs & commands and unsafe blocks in src/.
-forbidden_safety_patterns = [
+# Hardware safety static guard: forbid DFU/firmware/bootloader IDs & commands in all src/,
+# and forbid unsafe blocks everywhere outside crates/hid-windows/src/win32_ffi.rs.
+unsafe_allowed_files = {pathlib.Path("crates/hid-windows/src/win32_ffi.rs")}
+forbidden_dfu_patterns = [
     (re.compile(r"\b0x[0_]*(?:c[0-3]|d[01])\b", re.IGNORECASE), "DFU/firmware HID++ feature ID"),
     (re.compile(r"\b(?:dfu_write|flash_firmware|enter_bootloader|firmware_update)\b", re.IGNORECASE), "DFU/firmware command identifier"),
-    (re.compile(r"^\s*unsafe\b|\bunsafe\s*\{"), "unsafe Rust code"),
 ]
+unsafe_pattern = (re.compile(r"^\s*unsafe\b|\bunsafe\s*\{"), "unsafe Rust code")
 cfg_test_re = re.compile(r"^#\[\s*cfg\s*\(\s*test\s*\)\s*\](.*)$")
 for src_file in sorted(pathlib.Path("crates").glob("*/src/**/*.rs")):
+    allow_unsafe = src_file in unsafe_allowed_files
     cleaned_source = strip_rust_comments(src_file.read_text(encoding="utf-8"))
     pending_cfg_test = False
     in_cfg_test = False
@@ -786,9 +790,11 @@ for src_file in sorted(pathlib.Path("crates").glob("*/src/**/*.rs")):
                 in_cfg_test = False
                 brace_depth = 0
             continue
-        for pat, desc in forbidden_safety_patterns:
+        for pat, desc in forbidden_dfu_patterns:
             if pat.search(code):
                 errors.append(f"{src_file}:{line_no}: forbidden {desc}: {code.strip()}")
+        if not allow_unsafe and unsafe_pattern[0].search(code):
+            errors.append(f"{src_file}:{line_no}: forbidden {unsafe_pattern[1]}: {code.strip()}")
 
 if errors:
     for err in errors:
@@ -802,6 +808,10 @@ PY
   cargo fmt --check
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace
+  if rustup target list --installed 2>/dev/null | grep -qx "x86_64-pc-windows-gnu"; then
+    echo "Checking Windows cross-compile target (x86_64-pc-windows-gnu)."
+    cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings
+  fi
   echo "OK: Cargo checks passed."
 else
   echo "INFO: Cargo.toml not found yet; skipping cargo fmt/clippy/test."
