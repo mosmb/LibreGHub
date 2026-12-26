@@ -3,17 +3,25 @@
 use domain::{DomainError, UsbId};
 use hidpp::{DeviceCatalog, ProtocolVersion};
 
+use crate::collection_filter::is_shared_receiver_usb_id;
+
 /// Complete set of HID++ device indices probed by LibreGHub (`0xFF` direct + slots `1..=6`).
 pub const CANDIDATE_DEVICE_INDICES: [u8; 7] = [0xFF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
 
-/// Returns `true` when `usb_id` matches a known Logitech wireless receiver PID.
+/// Dedicated Logitech wireless headset dongle PIDs that answer primarily on direct index `0xFF`.
+const HEADSET_WIRELESS_DONGLE_PIDS: [u16; 3] = [0x0ABA, 0x0AB5, 0x0AFB];
+
+fn is_headset_wireless_dongle(usb_id: UsbId) -> bool {
+    usb_id.is_logitech() && HEADSET_WIRELESS_DONGLE_PIDS.contains(&usb_id.pid)
+}
+
+/// Returns `true` when `usb_id` matches a known Logitech wireless receiver or headset dongle PID.
 #[must_use]
 pub fn is_receiver_usb_id(usb_id: UsbId) -> bool {
     if !usb_id.is_logitech() {
         return false;
     }
-    // Standard Unifying / Nano / LIGHTSPEED / Bolt receiver PID range.
-    if (0xC52B..=0xC54F).contains(&usb_id.pid) {
+    if is_shared_receiver_usb_id(usb_id) || is_headset_wireless_dongle(usb_id) {
         return true;
     }
     DeviceCatalog::priority_v1_devices()
@@ -24,7 +32,9 @@ pub fn is_receiver_usb_id(usb_id: UsbId) -> bool {
 /// Returns candidate HID++ device indices ordered for fast probing on the given USB ID.
 #[must_use]
 pub fn candidate_device_indices(usb_id: UsbId) -> Vec<u8> {
-    if is_receiver_usb_id(usb_id) {
+    if is_headset_wireless_dongle(usb_id) {
+        vec![0xFF, 0x01, 0x02]
+    } else if is_receiver_usb_id(usb_id) {
         vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xFF]
     } else {
         CANDIDATE_DEVICE_INDICES.to_vec()
