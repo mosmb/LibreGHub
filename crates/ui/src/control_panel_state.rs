@@ -172,6 +172,14 @@ impl ControlPanelState {
             .find(|profile| profile.slot == self.active_slot)
     }
 
+    /// Returns the last committed snapshot of the active onboard profile slot, if loaded.
+    #[must_use]
+    pub fn committed_active_profile(&self) -> Option<&OnboardProfile> {
+        self.committed_slots
+            .iter()
+            .find(|profile| profile.slot == self.active_slot)
+    }
+
     /// Locks the panel into read-only safety mode and disables all mutations.
     pub fn set_read_only(&mut self, reason: impl Into<String>, theme: &DesignTheme) {
         let reason = reason.into();
@@ -435,6 +443,23 @@ impl ControlPanelState {
         self.commit_bar = CommitBarState::Saved {
             backup_label: label,
         };
+    }
+
+    /// Updates the committed snapshot and clears `Dirty` after a direct hardware tray action.
+    pub fn sync_committed_snapshot(&mut self) {
+        if self.is_read_only || !matches!(self.commit_bar, CommitBarState::Dirty) {
+            return;
+        }
+        self.committed_slots.clone_from(&self.slots);
+        self.committed_active_slot = self.active_slot;
+        self.committed_dpi.clone_from(&self.dpi);
+        self.committed_polling_rate = self.polling_rate;
+        self.committed_lighting.clone_from(&self.lighting);
+        self.committed_button_mappings
+            .clone_from(&self.button_mappings);
+        self.committed_sidetone = self.sidetone;
+        self.is_dirty = false;
+        self.commit_bar = self.resting_commit_bar();
     }
 
     /// Records a failed backup or write while preserving dirty edits for retry or revert.
