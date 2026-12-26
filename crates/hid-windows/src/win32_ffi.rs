@@ -9,7 +9,9 @@ use std::ptr::{null, null_mut};
 
 use domain::{DomainError, UsbId};
 
-use crate::collection_filter::{collection_matches_hidpp, HidCollectionInfo, HidReportCaps};
+use crate::collection_filter::{
+    collection_matches_hidpp, deduplicate_hidpp_collections, HidCollectionInfo, HidReportCaps,
+};
 use crate::sanitize::sanitize_interface_label;
 
 type Bool = i32;
@@ -30,11 +32,16 @@ const FILE_SHARE_WRITE: u32 = 0x0000_0002;
 const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
-const ERROR_NO_MORE_ITEMS: u32 = 259;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_GEN_FAILURE: u32 = 31;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_NO_MORE_ITEMS: u32 = 259;
 const ERROR_IO_PENDING: u32 = 997;
+const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
 const WAIT_OBJECT_0: u32 = 0;
+const WAIT_OBJECT_1: u32 = 1;
 const WAIT_TIMEOUT: u32 = 258;
+const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -99,6 +106,7 @@ extern "system" {
         preparsed_data: *mut *mut c_void,
     ) -> Boolean;
     fn HidD_FreePreparsedData(preparsed_data: *mut c_void) -> Boolean;
+    fn HidD_SetNumInputBuffers(hid_device_object: Handle, number_buffers: u32) -> Boolean;
     fn HidP_GetCaps(preparsed_data: *mut c_void, capabilities: *mut HidpCaps) -> NtStatus;
 }
 
@@ -166,6 +174,12 @@ extern "system" {
         name: *const u16,
     ) -> Handle;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    fn WaitForMultipleObjects(
+        count: u32,
+        handles: *const Handle,
+        wait_all: Bool,
+        milliseconds: u32,
+    ) -> u32;
     fn CancelIoEx(file: Handle, overlapped: *mut Overlapped) -> Bool;
     fn CloseHandle(object: Handle) -> Bool;
     fn GetLastError() -> u32;
@@ -255,20 +269,78 @@ impl Drop for OwnedPreparsedData {
     }
 }
 
+/// Maximum stale queued input reports drained before sending a new request.
+pub(crate) const MAX_DRAIN_REPORTS: usize = 32;
+
+/// RAII guard that cancels and synchronously drains an active overlapped read on drop.
+struct PendingReadGuard {
+    handle: Handle,
+    overlapped_ptr: *mut Overlapped,
+    active: bool,
+}
+
+impl PendingReadGuard {
+    /// Cancels and synchronously drains an active overlapped read, returning the byte count if a
+    /// report completed before cancellation took effect.
+    fn cancel_and_drain(&mut self) -> Option<usize> {
+        if !self.active {
+            return None;
+        }
+        // SAFETY: Callers declare `PendingReadGuard` after the `Overlapped` struct and its
+        // I/O buffer, so both remain valid until `CancelIoEx` + blocking `GetOverlappedResult`
+        // finish draining the kernel request.
+        let (ok, drained) = unsafe {
+            let _ = CancelIoEx(self.handle, self.overlapped_ptr);
+            let mut transferred: u32 = 0;
+            let res = GetOverlappedResult(self.handle, self.overlapped_ptr, &mut transferred, 1);
+            (res, transferred)
+        };
+        self.active = false;
+        if ok != 0 && drained > 0 {
+            Some(drained as usize)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for PendingReadGuard {
+    fn drop(&mut self) {
+        let _ = self.cancel_and_drain();
+    }
+}
+
+/// Identifies which handle produced a report returned by [`read_either_overlapped`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadSource {
+    Primary,
+    Secondary,
+}
+
 /// Open Win32 HID device handle configured for overlapped I/O.
 pub(crate) struct HidDeviceHandle {
     handle: OwnedHandle,
 }
 
 impl HidDeviceHandle {
-    /// Opens an existing HID interface path with `FILE_FLAG_OVERLAPPED`.
+    /// Opens an existing HID interface path with `GENERIC_READ | GENERIC_WRITE` and
+    /// `FILE_FLAG_OVERLAPPED`.
     pub(crate) fn open_overlapped(path: &str) -> Result<Self, DomainError> {
+        Self::open_overlapped_with_access(path, GENERIC_READ | GENERIC_WRITE)
+    }
+
+    /// Opens an existing HID interface path for overlapped reads (used for sibling short handles).
+    pub(crate) fn open_overlapped_read_only(path: &str) -> Result<Self, DomainError> {
+        Self::open_overlapped_with_access(path, GENERIC_READ)
+    }
+
+    fn open_overlapped_with_access(path: &str, desired_access: u32) -> Result<Self, DomainError> {
         let wide = encode_wide_nul(path);
         // SAFETY: `wide` is null-terminated UTF-16 and lives across the call.
         let raw = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
+                desired_access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 null(),
                 OPEN_EXISTING,
@@ -279,9 +351,28 @@ impl HidDeviceHandle {
         let handle = OwnedHandle::new(raw).ok_or_else(|| {
             // SAFETY: Called immediately after `CreateFileW` failure on this thread.
             let err = unsafe { GetLastError() };
-            DomainError::Transport(format!("CreateFileW failed with Win32 error {err}"))
+            DomainError::Transport(format_win32_error("CreateFileW", err))
         })?;
+        // SAFETY: `handle` is an exclusively owned valid HID device handle.
+        // Called immediately after open as a best-effort ring buffer expansion; driver refusal
+        // is ignored so devices with fixed queue depths still open normally.
+        unsafe {
+            if HidD_SetNumInputBuffers(handle.raw(), 256) == 0 {
+                let _ = HidD_SetNumInputBuffers(handle.raw(), 64);
+            }
+        }
         Ok(Self { handle })
+    }
+
+    /// Discards up to `max_reports` stale queued input reports using 0 ms overlapped reads,
+    /// avoiding undocumented synchronous `HidD_FlushQueue` ioctls on overlapped handles.
+    pub(crate) fn drain_pending_input_reports(&self, expected_len: usize, max_reports: usize) {
+        for _ in 0..max_reports {
+            match self.read_overlapped(expected_len, 0) {
+                Ok(bytes) if !bytes.is_empty() => continue,
+                Ok(_) | Err(_) => break,
+            }
+        }
     }
 
     /// Writes `data` using overlapped I/O with cancellation on timeout.
@@ -380,8 +471,9 @@ impl HidDeviceHandle {
         if ok == 0 {
             // SAFETY: Immediately after `GetOverlappedResult` failure on this thread.
             let res_err = unsafe { GetLastError() };
-            return Err(DomainError::Transport(format!(
-                "{op_name} GetOverlappedResult failed with Win32 error {res_err}"
+            return Err(DomainError::Transport(format_win32_error(
+                &format!("{op_name} GetOverlappedResult"),
+                res_err,
             )));
         }
         Ok(transferred)
@@ -397,15 +489,19 @@ impl HidDeviceHandle {
         // SAFETY: Called immediately after `ReadFile`/`WriteFile` returned 0 on this thread.
         let err = unsafe { GetLastError() };
         if err != ERROR_IO_PENDING {
-            return Err(DomainError::Transport(format!(
-                "{op_name} failed with Win32 error {err}"
-            )));
+            return Err(DomainError::Transport(format_win32_error(op_name, err)));
         }
         // SAFETY: `event` is a valid manual-reset event handle owned by caller.
         let wait_rc = unsafe { WaitForSingleObject(event.raw(), timeout_ms) };
         if wait_rc == WAIT_OBJECT_0 {
-            return self.get_overlapped_transferred(overlapped_ptr, 0, op_name);
+            return self.get_overlapped_transferred(overlapped_ptr, 1, op_name);
         }
+        let wait_err = if wait_rc == WAIT_FAILED {
+            // SAFETY: Captured immediately after `WaitForSingleObject` failure before draining.
+            Some(unsafe { GetLastError() })
+        } else {
+            None
+        };
 
         // SAFETY: Must cancel and drain pending I/O before `overlapped` and caller buffer drop.
         unsafe {
@@ -414,7 +510,12 @@ impl HidDeviceHandle {
             let _ = GetOverlappedResult(self.handle.raw(), overlapped_ptr, &mut drained, 1);
         }
 
-        if wait_rc == WAIT_TIMEOUT {
+        if let Some(err) = wait_err {
+            Err(DomainError::Transport(format_win32_error(
+                &format!("{op_name} WaitForSingleObject"),
+                err,
+            )))
+        } else if wait_rc == WAIT_TIMEOUT {
             Err(DomainError::Transport(format!(
                 "{op_name} timed out after {timeout_ms} ms"
             )))
@@ -423,6 +524,231 @@ impl HidDeviceHandle {
                 "{op_name} WaitForSingleObject returned {wait_rc}"
             )))
         }
+    }
+}
+
+/// Reads concurrently from `primary` and an optional `secondary` sibling Short collection handle,
+/// returning every report that completed (1 or 2 frames) so neither handle drops a reply when both
+/// receive data around the same instant.
+///
+/// Both overlapped operations are guaranteed to be canceled and synchronously drained via
+/// [`PendingReadGuard`] before any stack `Overlapped` struct or heap buffer is dropped.
+pub(crate) fn read_either_overlapped(
+    primary: &HidDeviceHandle,
+    primary_len: usize,
+    secondary_opt: Option<&HidDeviceHandle>,
+    secondary_len: usize,
+    timeout_ms: u32,
+) -> Result<Vec<(ReadSource, Vec<u8>)>, DomainError> {
+    let Some(secondary) = secondary_opt else {
+        return primary
+            .read_overlapped(primary_len, timeout_ms)
+            .map(|bytes| vec![(ReadSource::Primary, bytes)]);
+    };
+
+    let primary_u32 = u32::try_from(primary_len)
+        .map_err(|_| DomainError::Transport("HID primary read buffer exceeds u32::MAX".into()))?;
+    let secondary_u32 = u32::try_from(secondary_len)
+        .map_err(|_| DomainError::Transport("HID secondary read buffer exceeds u32::MAX".into()))?;
+
+    // Declaration order guarantees drop order: guards -> Overlapped -> buffers -> events.
+    let ev_primary = create_manual_reset_event()?;
+    let ev_secondary = create_manual_reset_event()?;
+    let mut buf_primary = vec![0u8; primary_len];
+    let mut buf_secondary = vec![0u8; secondary_len];
+    let mut ov_primary = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        h_event: ev_primary.raw(),
+    };
+    let mut ov_secondary = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        h_event: ev_secondary.raw(),
+    };
+    let ov_primary_ptr: *mut Overlapped = std::ptr::addr_of_mut!(ov_primary);
+    let ov_secondary_ptr: *mut Overlapped = std::ptr::addr_of_mut!(ov_secondary);
+    let mut guard_primary = PendingReadGuard {
+        handle: primary.handle.raw(),
+        overlapped_ptr: ov_primary_ptr,
+        active: false,
+    };
+    let mut guard_secondary = PendingReadGuard {
+        handle: secondary.handle.raw(),
+        overlapped_ptr: ov_secondary_ptr,
+        active: false,
+    };
+
+    // SAFETY: `primary`, `buf_primary`, and `ov_primary` (with valid `ev_primary`) outlive the
+    // request. No Rust reference to `ov_primary` exists while the kernel holds `ov_primary_ptr`.
+    let ok_primary = unsafe {
+        ReadFile(
+            primary.handle.raw(),
+            buf_primary.as_mut_ptr(),
+            primary_u32,
+            null_mut(),
+            ov_primary_ptr,
+        )
+    };
+    if ok_primary != 0 {
+        let final_len = primary.get_overlapped_transferred(ov_primary_ptr, 1, "ReadFile")?;
+        buf_primary.truncate(final_len as usize);
+        return Ok(vec![(ReadSource::Primary, buf_primary)]);
+    }
+    // SAFETY: Called immediately after `ReadFile` returned 0 on this thread.
+    let err_primary = unsafe { GetLastError() };
+    if err_primary != ERROR_IO_PENDING {
+        return Err(DomainError::Transport(format_win32_error(
+            "ReadFile",
+            err_primary,
+        )));
+    }
+    guard_primary.active = true;
+
+    // SAFETY: `secondary`, `buf_secondary`, and `ov_secondary` (with valid `ev_secondary`)
+    // outlive the request. No Rust reference to `ov_secondary` exists while pending.
+    let ok_secondary = unsafe {
+        ReadFile(
+            secondary.handle.raw(),
+            buf_secondary.as_mut_ptr(),
+            secondary_u32,
+            null_mut(),
+            ov_secondary_ptr,
+        )
+    };
+    let wait_on_secondary = if ok_secondary != 0 {
+        let final_len = secondary.get_overlapped_transferred(ov_secondary_ptr, 1, "ReadFile")?;
+        buf_secondary.truncate(final_len as usize);
+        let mut frames = vec![(ReadSource::Secondary, buf_secondary)];
+        if let Some(p_len) = guard_primary.cancel_and_drain() {
+            buf_primary.truncate(p_len);
+            frames.push((ReadSource::Primary, buf_primary));
+        }
+        return Ok(frames);
+    } else {
+        // SAFETY: Called immediately after `ReadFile` returned 0 on this thread.
+        let err_secondary = unsafe { GetLastError() };
+        if err_secondary == ERROR_IO_PENDING {
+            guard_secondary.active = true;
+            true
+        } else if matches!(
+            err_secondary,
+            ERROR_DEVICE_NOT_CONNECTED | ERROR_GEN_FAILURE
+        ) {
+            return Err(DomainError::Transport(format_win32_error(
+                "ReadFile",
+                err_secondary,
+            )));
+        } else {
+            false
+        }
+    };
+
+    if !wait_on_secondary {
+        // SAFETY: `ev_primary` is valid and owned by this frame.
+        let wait_rc = unsafe { WaitForSingleObject(ev_primary.raw(), timeout_ms) };
+        if wait_rc == WAIT_OBJECT_0 {
+            let res = primary.get_overlapped_transferred(ov_primary_ptr, 1, "ReadFile");
+            guard_primary.active = false;
+            let final_len = res?;
+            buf_primary.truncate(final_len as usize);
+            return Ok(vec![(ReadSource::Primary, buf_primary)]);
+        }
+        let wait_err = if wait_rc == WAIT_FAILED {
+            // SAFETY: Captured immediately after `WaitForSingleObject` failure before draining.
+            Some(unsafe { GetLastError() })
+        } else {
+            None
+        };
+        if let Some(p_len) = guard_primary.cancel_and_drain() {
+            buf_primary.truncate(p_len);
+            return Ok(vec![(ReadSource::Primary, buf_primary)]);
+        }
+        return Err(if let Some(err) = wait_err {
+            DomainError::Transport(format_win32_error("ReadFile WaitForSingleObject", err))
+        } else if wait_rc == WAIT_TIMEOUT {
+            DomainError::Transport(format!("ReadFile timed out after {timeout_ms} ms"))
+        } else {
+            DomainError::Transport(format!("ReadFile WaitForSingleObject returned {wait_rc}"))
+        });
+    }
+
+    let handles = [ev_primary.raw(), ev_secondary.raw()];
+    // SAFETY: Both event handles in `handles` are valid manual-reset events owned by this frame.
+    let wait_rc = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
+    match wait_rc {
+        WAIT_OBJECT_0 => {
+            let res = primary.get_overlapped_transferred(ov_primary_ptr, 1, "ReadFile");
+            guard_primary.active = false;
+            let final_len = res?;
+            buf_primary.truncate(final_len as usize);
+            let mut frames = vec![(ReadSource::Primary, buf_primary)];
+            if let Some(s_len) = guard_secondary.cancel_and_drain() {
+                buf_secondary.truncate(s_len);
+                frames.push((ReadSource::Secondary, buf_secondary));
+            }
+            Ok(frames)
+        }
+        WAIT_OBJECT_1 => {
+            let res = secondary.get_overlapped_transferred(ov_secondary_ptr, 1, "ReadFile");
+            guard_secondary.active = false;
+            let final_len = res?;
+            buf_secondary.truncate(final_len as usize);
+            let mut frames = vec![(ReadSource::Secondary, buf_secondary)];
+            if let Some(p_len) = guard_primary.cancel_and_drain() {
+                buf_primary.truncate(p_len);
+                frames.push((ReadSource::Primary, buf_primary));
+            }
+            Ok(frames)
+        }
+        WAIT_TIMEOUT => {
+            let mut frames = Vec::new();
+            if let Some(p_len) = guard_primary.cancel_and_drain() {
+                buf_primary.truncate(p_len);
+                frames.push((ReadSource::Primary, buf_primary));
+            }
+            if let Some(s_len) = guard_secondary.cancel_and_drain() {
+                buf_secondary.truncate(s_len);
+                frames.push((ReadSource::Secondary, buf_secondary));
+            }
+            if !frames.is_empty() {
+                Ok(frames)
+            } else {
+                Err(DomainError::Transport(format!(
+                    "ReadFile timed out after {timeout_ms} ms"
+                )))
+            }
+        }
+        WAIT_FAILED => {
+            // SAFETY: Captured immediately after `WaitForMultipleObjects` failure before guards drop.
+            let err = unsafe { GetLastError() };
+            Err(DomainError::Transport(format_win32_error(
+                "WaitForMultipleObjects",
+                err,
+            )))
+        }
+        other => Err(DomainError::Transport(format!(
+            "ReadFile WaitForMultipleObjects returned {other}"
+        ))),
+    }
+}
+
+fn format_win32_error(op_name: &str, err: u32) -> String {
+    match err {
+        ERROR_ACCESS_DENIED => format!(
+            "{op_name} access denied (Win32 error 5): close Logitech G HUB or Logi Options+ if it holds exclusive HID access"
+        ),
+        ERROR_DEVICE_NOT_CONNECTED => {
+            format!("{op_name} failed: device disconnected (Win32 error 1167)")
+        }
+        ERROR_GEN_FAILURE => {
+            format!("{op_name} failed: device stopped responding or disconnected (Win32 error 31)")
+        }
+        _ => format!("{op_name} failed with Win32 error {err}"),
     }
 }
 
@@ -488,7 +814,7 @@ pub(crate) fn enumerate_logitech_hidpp_interfaces() -> Result<Vec<HidCollectionI
         member_index = next_index;
     }
 
-    Ok(results)
+    Ok(deduplicate_hidpp_collections(results))
 }
 
 fn get_interface_device_path(
@@ -622,12 +948,12 @@ fn inspect_metadata_only(path: &str) -> Option<HidCollectionInfo> {
         caps.input_report_len,
         caps.output_report_len,
     );
-    Some(HidCollectionInfo {
-        path: path.to_string(),
+    Some(HidCollectionInfo::new(
+        path.to_string(),
         usb_id,
         caps,
         safe_label,
-    })
+    ))
 }
 
 fn create_manual_reset_event() -> Result<OwnedHandle, DomainError> {
