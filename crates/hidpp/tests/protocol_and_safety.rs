@@ -62,6 +62,88 @@ fn device_catalog_contains_priority_v1_devices_and_receivers() {
 }
 
 #[test]
+fn device_catalog_supports_all_26_verified_models_and_round_trip_lookups() {
+    use std::collections::HashSet;
+
+    let all = DeviceCatalog::all_supported_devices();
+    assert_eq!(all.len(), 26);
+
+    let mut seen_ids = HashSet::new();
+    for dev in &all {
+        assert!(dev.usb_id.is_logitech(), "non-Logitech VID for {}", dev.id);
+        assert!(seen_ids.insert(dev.id.clone()), "duplicate id {}", dev.id);
+
+        let by_usb = DeviceCatalog::find_by_usb_id(dev.usb_id)
+            .unwrap_or_else(|| panic!("missing find_by_usb_id for {}", dev.id));
+        assert_eq!(by_usb.id, dev.id);
+
+        let by_name = DeviceCatalog::find_by_name(&dev.name)
+            .unwrap_or_else(|| panic!("missing find_by_name for {}", dev.name));
+        assert_eq!(by_name.id, dev.id, "name lookup mismatch for {}", dev.name);
+    }
+
+    for (pid, expected_id) in [
+        (0xC087, "g703-hero"),
+        (0xC086, "g903-hero"),
+        (0xC09D, "g203-lightsync"),
+        (0xC084, "g203-lightsync"),
+        (0x0AA7, "g-pro-x-headset"),
+        (0x0AFE, "g733-lightspeed"),
+        (0x0B1F, "g733-lightspeed"),
+    ] {
+        let matched = DeviceCatalog::find_by_usb_id(UsbId::logitech(pid)).expect("alias pid");
+        assert_eq!(matched.id, expected_id);
+    }
+
+    for (wpid, expected_id) in [
+        ("4093", "g-pro-x-lightspeed"),
+        ("409300000000", "g-pro-x-lightspeed"),
+        ("4079", "g-pro-wireless"),
+        ("4099", "g502-x-plus"),
+        ("409f", "g502-x-lightspeed"),
+        ("407F", "g502-lightspeed"),
+        ("4074", "g305-lightspeed"),
+        ("4086", "g703-hero"),
+        ("4070", "g703-hero"),
+        ("4087", "g903-hero"),
+        ("4067", "g903-hero"),
+        ("408E", "g915-tkl"),
+        ("40B4", "g515-lightspeed-tkl"),
+        ("B378", "g915-x-lightspeed-tkl"),
+    ] {
+        let matched = DeviceCatalog::find_by_model_id_hex(wpid).expect("wpid lookup");
+        assert_eq!(matched.id, expected_id, "WPID {wpid}");
+    }
+    assert!(DeviceCatalog::find_by_model_id_hex("0000").is_none());
+    assert!(DeviceCatalog::find_by_model_id_hex("ZZ").is_none());
+
+    for (name, expected_id) in [
+        ("PRO X SUPERLIGHT", "g-pro-x-lightspeed"),
+        ("PRO X SUPERLIGHT 2", "g-pro-x-superlight-2"),
+        ("G502 HERO", "g502-hero"),
+        ("G502 X", "g502-x"),
+        ("G502 X LIGHTSPEED", "g502-x-lightspeed"),
+        ("G502 X PLUS", "g502-x-plus"),
+        ("G915", "g915-lightspeed"),
+        ("G915 TKL", "g915-tkl"),
+        ("G915 X", "g915-x-lightspeed"),
+        ("G915 X LIGHTSPEED TKL", "g915-x-lightspeed-tkl"),
+        ("G PRO X", "g-pro-x-headset"),
+        ("PRO X 2 LIGHTSPEED", "g-pro-x-2-lightspeed"),
+    ] {
+        let matched = DeviceCatalog::find_by_name(name).expect("name disambiguation");
+        assert_eq!(matched.id, expected_id, "name '{name}'");
+    }
+
+    let pro_x_2 = DeviceCatalog::find_by_usb_id(UsbId::logitech(0x0AF7)).expect("G PRO X 2");
+    assert_eq!(pro_x_2.id, "g-pro-x-2-lightspeed");
+    assert!(pro_x_2
+        .read_only_reason
+        .as_deref()
+        .is_some_and(|r| r.contains("Centurion")));
+}
+
+#[test]
 fn mouse_roundtrip_dpi_8khz_polling_and_buttons() {
     let mut session = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
     session.discover().expect("discover mouse");

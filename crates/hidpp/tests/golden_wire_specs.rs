@@ -681,4 +681,35 @@ fn identify_device_and_shared_receiver_catalog_matching() {
     let mut receiver_hs = DeviceSession::new(receiver_hs_mock);
     receiver_hs.discover().unwrap();
     assert_eq!(receiver_hs.identify_device().kind, DeviceKind::Headset);
+
+    let mut g502x_plus_mock = MockTransport::g_pro_x_lightspeed();
+    g502x_plus_mock.state_mut().info.usb_id = UsbId::logitech(0xC547);
+    g502x_plus_mock.state_mut().info.name = "G502 X PLUS".to_string();
+    g502x_plus_mock.state_mut().hw_model_id = [0x40, 0x99, 0x00, 0x00, 0x00, 0x00];
+    let mut g502x_plus = DeviceSession::new(g502x_plus_mock);
+    g502x_plus.discover().unwrap();
+    let g502x_plus_info = g502x_plus.identify_device();
+    assert_eq!(g502x_plus_info.id, "g502-x-plus");
+    assert_eq!(g502x_plus_info.kind, DeviceKind::Mouse);
+
+    let mut g915_tkl_mock = MockTransport::g915_x_lightspeed_tkl();
+    g915_tkl_mock.state_mut().info.usb_id = UsbId::logitech(0xC547);
+    g915_tkl_mock.state_mut().info.name = "G915 TKL".to_string();
+    g915_tkl_mock.state_mut().hw_model_id = [0x40, 0x8E, 0x00, 0x00, 0x00, 0x00];
+    let mut g915_tkl = DeviceSession::new(g915_tkl_mock);
+    g915_tkl.discover().unwrap();
+    let g915_tkl_info = g915_tkl.identify_device();
+    assert_eq!(g915_tkl_info.id, "g915-tkl");
+    assert_eq!(g915_tkl_info.kind, DeviceKind::Keyboard);
+
+    let mut pro_x_2_mock = MockTransport::g_pro_x_headset();
+    pro_x_2_mock.state_mut().info.usb_id = UsbId::logitech(0xC547);
+    pro_x_2_mock.state_mut().info.name = "G PRO X 2 LIGHTSPEED".to_string();
+    pro_x_2_mock.state_mut().hw_model_id = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let mut pro_x_2 = DeviceSession::new(pro_x_2_mock);
+    pro_x_2.discover().unwrap();
+    let pro_x_2_info = pro_x_2.identify_device();
+    assert_eq!(pro_x_2_info.id, "g-pro-x-2-lightspeed");
+    assert!(pro_x_2_info.read_only_reason.is_some());
+    assert!(pro_x_2.is_read_only());
 }
