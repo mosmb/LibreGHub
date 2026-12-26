@@ -1,0 +1,18 @@
+[package]
+name = "app"
+description = "Composition root wiring LibreGHub domain, HID++ engine, data storage, design system, and UI state."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+domain = { path = "../domain" }
+hidpp = { path = "../hidpp" }
+data = { path = "../data" }
+core-designsystem = { path = "../core-designsystem" }
+ui = { path = "../ui" }
+
+[lints]
+workspace = true

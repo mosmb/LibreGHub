@@ -1,0 +1,11 @@
+[package]
+name = "core-designsystem"
+description = "Domain-free design tokens, theme, typography, spacing, and motion definitions for LibreGHub."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

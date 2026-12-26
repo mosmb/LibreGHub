@@ -1,0 +1,14 @@
+[package]
+name = "data"
+description = "Local profile and onboard backup persistence for LibreGHub."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+domain = { path = "../domain" }
+
+[lints]
+workspace = true
