@@ -316,17 +316,24 @@ pub fn decode_dpi_2202(packet: &HidppPacket) -> Result<DpiConfig, DomainError> {
 
 /// Builds an `ExtendedAdjustableDpi::setSensorDpi` (`0x2202` fn `6`) request.
 ///
-/// When `lod` is `Some(value)`, `value` must be non-zero (`1` Low, `2` Medium, `3` High);
-/// firmware rejects `0` with `INVALID_ARGUMENT` when LOD is supported.
+/// When `independent_y` is `false`, `dpiY` bytes `p[3..5]` are encoded as `[0x00, 0x00]`
+/// per the `0x2202` specification. When `lod` is `Some(value)`, `value` must be non-zero
+/// (`1` Low, `2` Medium, `3` High); firmware rejects `0` with `INVALID_ARGUMENT` when LOD
+/// is supported.
 pub fn encode_set_dpi_2202(
     device_index: u8,
     feature_index: u8,
     sensor_index: u8,
     stage: DpiStage,
+    independent_y: bool,
     lod: Option<u8>,
 ) -> Result<HidppPacket, DomainError> {
     let x = stage.x.to_be_bytes();
-    let y = stage.y.to_be_bytes();
+    let y = if independent_y {
+        stage.y.to_be_bytes()
+    } else {
+        [0x00, 0x00]
+    };
     match lod {
         Some(0) => Err(DomainError::Validation(
             "0x2202 LOD byte must be non-zero when lift-off distance is supported".into(),

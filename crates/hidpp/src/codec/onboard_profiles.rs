@@ -68,13 +68,15 @@ pub struct OnboardProfilesDescription {
 }
 
 impl OnboardProfilesDescription {
-    /// Returns `true` only for verified writable profile formats and safe sector sizes.
+    /// Returns `true` only for verified writable profile formats, memory model `1`, and safe sector sizes.
     #[must_use]
     pub const fn is_writable_format(&self) -> bool {
-        matches!(
-            self.profile_format_id,
-            PROFILE_FORMAT_G900 | PROFILE_FORMAT_G502X
-        ) && self.sector_size >= MIN_WRITABLE_SECTOR_SIZE
+        self.memory_model_id == 1
+            && matches!(
+                self.profile_format_id,
+                PROFILE_FORMAT_G900 | PROFILE_FORMAT_G502X
+            )
+            && self.sector_size >= MIN_WRITABLE_SECTOR_SIZE
             && self.sector_size <= MAX_SECTOR_SIZE
     }
 
@@ -82,6 +84,31 @@ impl OnboardProfilesDescription {
     #[must_use]
     pub const fn is_readable_sector_size(&self) -> bool {
         self.sector_size >= MIN_READ_SECTOR_SIZE && self.sector_size <= MAX_SECTOR_SIZE
+    }
+
+    /// Validates that `slot` maps strictly to an in-bounds user profile sector (`1..sector_count`).
+    pub fn validate_profile_sector(&self, slot: u8) -> Result<u16, DomainError> {
+        if self.profile_count == 0 || self.sector_count == 0 {
+            return Err(DomainError::ReadOnlyMode {
+                reason: "onboard profile/sector counts are zero; refusing sector access".into(),
+            });
+        }
+        if slot >= self.profile_count {
+            return Err(DomainError::Validation(format!(
+                "onboard slot {slot} outside profile_count {}",
+                self.profile_count
+            )));
+        }
+        let sector = 0x0001u16
+            .checked_add(u16::from(slot))
+            .ok_or_else(|| DomainError::Validation("onboard slot overflow".into()))?;
+        if sector >= u16::from(self.sector_count) {
+            return Err(DomainError::Validation(format!(
+                "onboard slot {slot} maps to sector {sector} beyond sector_count {}",
+                self.sector_count
+            )));
+        }
+        Ok(sector)
     }
 }
 

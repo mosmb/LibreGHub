@@ -211,6 +211,11 @@ impl<T: HidTransport> DeviceSession<T> {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| base.name.clone());
 
+        let has_dpi_feature = self.features.index_of(FeatureId::ADJUSTABLE_DPI).is_some()
+            || self
+                .features
+                .index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI)
+                .is_some();
         let has_headset_feature = self.features.index_of(FeatureId::SIDETONE).is_some()
             || self.features.index_of(FeatureId::ADC_MEASUREMENT).is_some();
         let lower_name = name.to_ascii_lowercase();
@@ -218,11 +223,15 @@ impl<T: HidTransport> DeviceSession<T> {
             .read_device_type()
             .ok()
             .and_then(HidppDeviceType::to_device_kind)
+            .or(if has_dpi_feature {
+                Some(DeviceKind::Mouse)
+            } else if has_headset_feature {
+                Some(DeviceKind::Headset)
+            } else {
+                None
+            })
             .unwrap_or_else(|| {
-                if lower_name.contains("headset")
-                    || lower_name.contains("g733")
-                    || (lower_name.contains("pro x") && has_headset_feature)
-                {
+                if lower_name.contains("headset") || lower_name.contains("g733") {
                     DeviceKind::Headset
                 } else {
                     base.kind
@@ -394,7 +403,8 @@ impl<T: HidTransport> DeviceSession<T> {
             } else {
                 None
             };
-            let req = dpi::encode_set_dpi_2202(dev_idx, idx, 0, stage, lod)?;
+            let req =
+                dpi::encode_set_dpi_2202(dev_idx, idx, 0, stage, caps.supports_independent_y, lod)?;
             let resp = self.exchange_checked(&req)?;
             resp.check_error()?;
             return Ok(());
@@ -631,9 +641,7 @@ impl<T: HidTransport> DeviceSession<T> {
                 ),
             });
         }
-        let sector = 0x0001u16
-            .checked_add(u16::from(slot))
-            .ok_or_else(|| DomainError::Validation("onboard slot overflow".into()))?;
+        let sector = desc.validate_profile_sector(slot)?;
         let raw = self.read_onboard_sector(sector, desc.sector_size)?;
         let profile = onboard_profiles::decode_profile_sector(slot, desc, &raw);
         Ok((raw, profile))
@@ -642,8 +650,8 @@ impl<T: HidTransport> DeviceSession<T> {
     /// Reads, validates, and backs up the existing onboard sector BEFORE writing changes.
     ///
     /// Fails closed with [`DomainError::ReadOnlyMode`] and zero write frames if the device's
-    /// `profile_format_id` is not allow-listed, the sector size is out of bounds, or the
-    /// existing sector fails CRC-16/CCITT-FALSE verification.
+    /// `profile_format_id` is not allow-listed, `memory_model_id != 1`, counts are zero,
+    /// the sector size is out of bounds, or the existing sector fails CRC-16/CCITT-FALSE.
     pub fn write_onboard_profile(
         &mut self,
         profile: &OnboardProfile,
@@ -655,20 +663,12 @@ impl<T: HidTransport> DeviceSession<T> {
         if !desc.is_writable_format() {
             return Err(DomainError::ReadOnlyMode {
                 reason: format!(
-                    "onboard profile format {} (sector_size={}) is not in the verified writable allow-list",
-                    desc.profile_format_id, desc.sector_size
+                    "onboard profile format {} (memory_model={}, sector_size={}) is not in the verified writable allow-list",
+                    desc.profile_format_id, desc.memory_model_id, desc.sector_size
                 ),
             });
         }
-        let sector = 0x0001u16
-            .checked_add(u16::from(profile.slot))
-            .ok_or_else(|| DomainError::Validation("onboard slot overflow".into()))?;
-        if desc.sector_count > 0 && sector >= u16::from(desc.sector_count) {
-            return Err(DomainError::Validation(format!(
-                "onboard slot {} maps to sector {} beyond sector_count {}",
-                profile.slot, sector, desc.sector_count
-            )));
-        }
+        let sector = desc.validate_profile_sector(profile.slot)?;
 
         let existing_raw = self.read_onboard_sector(sector, desc.sector_size)?;
         if !onboard_profiles::verify_sector_crc(&existing_raw) {
@@ -678,7 +678,6 @@ impl<T: HidTransport> DeviceSession<T> {
             });
         }
 
-        // Validate high-speed polling support before touching flash memory.
         let high_speed_rate = match profile.polling_rate {
             Some(rate) if rate.is_high_speed() => {
                 let supported = self.read_supported_polling_rates()?;
@@ -755,7 +754,7 @@ impl<T: HidTransport> DeviceSession<T> {
                 let info_resp = self.exchange_checked(&lighting::encode_get_cluster_info_8071(
                     dev_idx, idx, cluster_id,
                 )?)?;
-                let eff_count = lighting::decode_cluster_effect_count_8071(&info_resp)?;
+                let (location, eff_count) = lighting::decode_cluster_info_8071(&info_resp)?;
                 let mut effects = Vec::with_capacity(usize::from(eff_count));
                 for eff_idx in 0..eff_count {
                     let eff_resp =
@@ -770,7 +769,7 @@ impl<T: HidTransport> DeviceSession<T> {
                 }
                 discovered.push(LightingZoneInfo {
                     zone_id: cluster_id,
-                    location: 0,
+                    location,
                     effects,
                 });
             }

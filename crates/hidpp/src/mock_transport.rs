@@ -483,7 +483,7 @@ impl MockTransport {
                 let id_bytes = fid.raw().to_be_bytes();
                 let mut resp_payload = vec![id_bytes[0], id_bytes[1], 0x00];
                 if req.report_id() != ReportId::Short {
-                    resp_payload.push(0x01); // feature_version
+                    resp_payload.push(0x01);
                 }
                 HidppPacket::new(
                     req.report_id(),
@@ -504,7 +504,7 @@ impl MockTransport {
         }
         let tf = self.state.hw_transport_flags.to_be_bytes();
         let mut p = [0u8; 14];
-        p[0] = 2; // entity_count
+        p[0] = 2;
         p[1..5].copy_from_slice(&self.state.hw_unit_id);
         p[5] = tf[0];
         p[6] = tf[1];
@@ -727,7 +727,11 @@ impl MockTransport {
                 if self.state.dpi_supports_lod && lod == 0 {
                     return self.error_packet(req, 0x02);
                 }
-                self.state.dpi_stage = Some(DpiStage::new(0, x, y)?);
+                if !self.state.dpi_independent_y && y != 0 {
+                    return self.error_packet(req, 0x02);
+                }
+                let stored_y = if self.state.dpi_independent_y { y } else { x };
+                self.state.dpi_stage = Some(DpiStage::new(0, x, stored_y)?);
                 if self.state.dpi_supports_lod {
                     self.state.dpi_lod = lod;
                 }
@@ -954,16 +958,20 @@ impl MockTransport {
     fn handle_rgb_effects(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
         let p = req.payload();
         match req.function_id() {
-            0x00 => match p[2] {
-                0x00 => HidppPacket::new(
-                    ReportId::Long,
-                    self.state.device_index,
-                    req.feature_index(),
-                    0x00,
-                    req.software_id(),
-                    &[0xFF, 0xFF, self.state.lighting_zones.len() as u8],
-                ),
-                0x01 => {
+            0x00 => {
+                if p[2] != 0x00 {
+                    return self.error_packet(req, 0x02);
+                }
+                if p[0] == 0xFF && p[1] == 0xFF {
+                    HidppPacket::new(
+                        ReportId::Long,
+                        self.state.device_index,
+                        req.feature_index(),
+                        0x00,
+                        req.software_id(),
+                        &[0xFF, 0xFF, self.state.lighting_zones.len() as u8],
+                    )
+                } else if p[1] == 0xFF {
                     let cluster_id = p[0];
                     let Some(zone) = self
                         .state
@@ -973,16 +981,23 @@ impl MockTransport {
                     else {
                         return self.error_packet(req, 0x03);
                     };
+                    let loc = zone.location.to_be_bytes();
                     HidppPacket::new(
                         ReportId::Long,
                         self.state.device_index,
                         req.feature_index(),
                         0x00,
                         req.software_id(),
-                        &[cluster_id, 0x00, 0x00, zone.effects.len() as u8],
+                        &[
+                            cluster_id,
+                            0xFF,
+                            loc[0],
+                            loc[1],
+                            zone.effects.len() as u8,
+                            0x03,
+                        ],
                     )
-                }
-                0x02 => {
+                } else {
                     let cluster_id = p[0];
                     let eff_idx = p[1];
                     let Some(zone) = self
@@ -1006,13 +1021,15 @@ impl MockTransport {
                         &[cluster_id, eff_idx, eid[0], eid[1]],
                     )
                 }
-                _ => self.error_packet(req, 0x02),
-            },
+            }
             0x01 => {
                 self.state.lighting.insert(p[0], p.to_vec());
                 Ok(req.clone())
             }
             0x05 => {
+                if p[1] != 0x03 || p[2] != 0x05 {
+                    return self.error_packet(req, 0x02);
+                }
                 self.state.lighting_sw_control = p[0] != 0;
                 Ok(req.clone())
             }
