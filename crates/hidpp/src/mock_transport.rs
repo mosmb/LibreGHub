@@ -220,13 +220,17 @@ impl MockTransport {
     }
 
     fn error_packet(&self, req: &HidppPacket, code: u8) -> Result<HidppPacket, DomainError> {
+        // HID++ 2.0 error wire layout:
+        // [report_id, device_idx, 0xFF, offending_feature_idx, (fn<<4)|sw, error_code, 0x00]
+        let req_fn_sw = ((req.function_id() & 0x0F) << 4) | (req.software_id() & 0x0F);
+        let offending_feature = req.feature_index();
         HidppPacket::new(
             req.report_id(),
             self.state.device_index,
             HIDPP_ERROR_INDEX,
-            req.function_id(),
-            req.software_id(),
-            &[req.feature_index(), req.function_id(), code],
+            (offending_feature >> 4) & 0x0F,
+            offending_feature & 0x0F,
+            &[req_fn_sw, code, 0x00],
         )
     }
 
@@ -329,8 +333,9 @@ impl MockTransport {
         let state_code = match bat.charging_state {
             ChargingState::Discharging => 0,
             ChargingState::Charging => 1,
+            ChargingState::AlmostFull => 2,
             ChargingState::Full => 3,
-            ChargingState::AlmostFull => 4,
+            ChargingState::SlowRecharge => 4,
             ChargingState::Error => 5,
         };
         HidppPacket::new(

@@ -6,6 +6,7 @@ pub mod in_memory_backup_store;
 pub mod json_parser;
 pub mod json_serializer;
 pub mod json_value;
+pub(crate) mod path_safety;
 pub mod profile_json;
 
 pub use file_backup_store::FileBackupStore;

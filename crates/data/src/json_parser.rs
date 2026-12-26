@@ -120,6 +120,48 @@ impl<'a> Parser<'a> {
         Ok(JsonValue::Int(value))
     }
 
+    fn parse_hex4(&mut self) -> Result<u16, DomainError> {
+        let end = self.pos + 4;
+        let hex_bytes = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| DomainError::Storage("short unicode escape".into()))?;
+        let hex = std::str::from_utf8(hex_bytes)
+            .map_err(|_| DomainError::Storage("invalid unicode escape".into()))?;
+        let code = u16::from_str_radix(hex, 16)
+            .map_err(|_| DomainError::Storage("invalid unicode hex".into()))?;
+        self.pos = end;
+        Ok(code)
+    }
+
+    fn parse_unicode_escape(&mut self) -> Result<char, DomainError> {
+        let code = self.parse_hex4()?;
+        if (0xD800..=0xDBFF).contains(&code) {
+            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                return Err(DomainError::Storage(
+                    "unpaired high UTF-16 surrogate in JSON string".into(),
+                ));
+            }
+            self.pos += 2;
+            let low = self.parse_hex4()?;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return Err(DomainError::Storage(
+                    "invalid low UTF-16 surrogate in JSON string".into(),
+                ));
+            }
+            let scalar = 0x1_0000 + (((u32::from(code - 0xD800)) << 10) | u32::from(low - 0xDC00));
+            return char::from_u32(scalar)
+                .ok_or_else(|| DomainError::Storage("invalid surrogate unicode scalar".into()));
+        }
+        if (0xDC00..=0xDFFF).contains(&code) {
+            return Err(DomainError::Storage(
+                "unpaired low UTF-16 surrogate in JSON string".into(),
+            ));
+        }
+        char::from_u32(u32::from(code))
+            .ok_or_else(|| DomainError::Storage("invalid unicode scalar".into()))
+    }
+
     fn parse_string(&mut self) -> Result<String, DomainError> {
         self.expect(b'"')?;
         let mut out = String::new();
@@ -136,24 +178,14 @@ impl<'a> Parser<'a> {
                         b'"' => out.push('"'),
                         b'\\' => out.push('\\'),
                         b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
                         b'n' => out.push('\n'),
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let end = self.pos + 4;
-                            let hex_bytes = self.bytes.get(self.pos..end).ok_or_else(|| {
-                                DomainError::Storage("short unicode escape".into())
-                            })?;
-                            let hex = std::str::from_utf8(hex_bytes).map_err(|_| {
-                                DomainError::Storage("invalid unicode escape".into())
-                            })?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| DomainError::Storage("invalid unicode hex".into()))?;
-                            let ch = char::from_u32(code).ok_or_else(|| {
-                                DomainError::Storage("invalid unicode scalar".into())
-                            })?;
+                            let ch = self.parse_unicode_escape()?;
                             out.push(ch);
-                            self.pos = end;
                         }
                         other => {
                             return Err(DomainError::Storage(format!(
@@ -163,17 +195,22 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
+                other if other < 0x20 => {
+                    return Err(DomainError::Storage(format!(
+                        "unescaped control character 0x{other:02X} in JSON string"
+                    )));
+                }
                 other => {
                     // Preserve multi-byte UTF-8 sequences verbatim.
                     if other < 0x80 {
                         out.push(other as char);
                     } else {
                         let start = self.pos - 1;
-                        let width = if other & 0xE0 == 0xC0 {
+                        let width = if other & 0b1110_0000 == 0b1100_0000 {
                             2
-                        } else if other & 0xF0 == 0xE0 {
+                        } else if other & 0b1111_0000 == 0b1110_0000 {
                             3
-                        } else if other & 0xF8 == 0xF0 {
+                        } else if other & 0b1111_1000 == 0b1111_0000 {
                             4
                         } else {
                             return Err(DomainError::Storage("invalid UTF-8 lead byte".into()));

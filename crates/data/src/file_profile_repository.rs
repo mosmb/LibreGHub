@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use domain::{DomainError, OnboardProfile, ProfileRepository};
 
+use crate::path_safety::{sanitize_segment, write_file_atomic};
 use crate::{parse_json, profile_from_json, profile_to_json, serialize_json};
 
 /// Persists device profiles locally as JSON files under a root directory.
@@ -23,15 +24,7 @@ impl FileProfileRepository {
     }
 
     fn device_dir(&self, device_id: &str) -> Result<PathBuf, DomainError> {
-        let valid = !device_id.is_empty()
-            && device_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if !valid {
-            return Err(DomainError::Validation(format!(
-                "invalid device id segment '{device_id}'"
-            )));
-        }
+        sanitize_segment(device_id)?;
         Ok(self.root_dir.join(device_id))
     }
 }
@@ -46,16 +39,9 @@ impl ProfileRepository for FileProfileRepository {
         fs::create_dir_all(&dir)
             .map_err(|err| DomainError::Storage(format!("create profile dir failed: {err}")))?;
 
-        let filename = format!("profile-slot-{}.json", profile.slot);
-        let final_path = dir.join(&filename);
-        let tmp_path = dir.join(format!("{filename}.tmp"));
+        let final_path = dir.join(format!("profile-slot-{}.json", profile.slot));
         let encoded = serialize_json(&profile_to_json(profile));
-
-        fs::write(&tmp_path, encoded.as_bytes())
-            .map_err(|err| DomainError::Storage(format!("write temp profile failed: {err}")))?;
-        fs::rename(&tmp_path, &final_path)
-            .map_err(|err| DomainError::Storage(format!("commit profile failed: {err}")))?;
-        Ok(())
+        write_file_atomic(&final_path, encoded.as_bytes(), DomainError::Storage)
     }
 
     fn load_profile(

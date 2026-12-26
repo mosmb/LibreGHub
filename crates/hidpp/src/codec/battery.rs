@@ -31,9 +31,10 @@ pub fn decode_status_1000(packet: &HidppPacket) -> Result<BatteryStatus, DomainE
     }
     let state = match p[2] {
         0 => ChargingState::Discharging,
-        1 | 2 => ChargingState::Charging,
+        1 => ChargingState::Charging,
+        2 => ChargingState::AlmostFull,
         3 => ChargingState::Full,
-        4 => ChargingState::AlmostFull,
+        4 => ChargingState::SlowRecharge,
         _ => ChargingState::Error,
     };
     BatteryStatus::new(p[0], Some(p[1]), state)
@@ -65,8 +66,10 @@ pub fn decode_status_1004(packet: &HidppPacket) -> Result<BatteryStatus, DomainE
     }
     let state = match p[2] {
         0 => ChargingState::Discharging,
-        1 | 2 => ChargingState::Charging,
+        1 => ChargingState::Charging,
+        2 => ChargingState::AlmostFull,
         3 => ChargingState::Full,
+        4 => ChargingState::SlowRecharge,
         _ => ChargingState::Error,
     };
     BatteryStatus::new(p[0], None, state)

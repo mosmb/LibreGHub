@@ -1,4 +1,8 @@
 //! `OnboardProfiles` (`0x8100`) snapshot read/write codec.
+//!
+//! **Prototype note:** The `0x8100` (`OnboardProfiles`) slot snapshot byte layout
+//! is a mock-aligned prototype and must be validated against live Windows USB
+//! captures in Unit 5 before enabling writes on real hardware.
 
 use domain::{DomainError, DpiConfig, DpiStage, OnboardProfile, PollingRate};
 
@@ -27,8 +31,11 @@ pub fn decode_slot(
     packet: &HidppPacket,
 ) -> Result<(Vec<u8>, OnboardProfile), DomainError> {
     packet.check_error()?;
-    let p = packet.payload();
-    if p.len() < 8 {
+    decode_slot_payload(slot, packet.payload())
+}
+
+fn decode_slot_payload(slot: u8, p: &[u8]) -> Result<(Vec<u8>, OnboardProfile), DomainError> {
+    if p.len() < 9 {
         return Err(DomainError::InvalidPacket(
             "short 0x8100 onboard profile snapshot".into(),
         ));
@@ -108,5 +115,18 @@ fn interval_to_rate(interval_us: u16) -> Result<PollingRate, DomainError> {
         other => Err(DomainError::Validation(format!(
             "invalid onboard polling interval {other} us"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_slot_payload_rejects_8_byte_payload_without_panicking() {
+        let eight_bytes = [0u8; 8];
+        let err = decode_slot_payload(0, &eight_bytes)
+            .expect_err("8-byte payload must return Err without panicking");
+        assert!(matches!(err, DomainError::InvalidPacket(_)));
     }
 }

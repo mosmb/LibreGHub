@@ -286,3 +286,162 @@ fn safety_legacy_protocol_and_undiscovered_writes_fail_closed() {
     assert!(matches!(err, DomainError::ReadOnlyMode { .. }));
     assert!(legacy_session.is_read_only());
 }
+
+#[test]
+fn error_frames_hidpp20_and_hidpp10_match_wire_spec_end_to_end() {
+    // 1. HID++ 2.0 error frame (0xFF): [0x10, dev, 0xFF, feat_idx, (fn<<4)|sw, err_code, 0x00]
+    let raw_20 = [0x10, 0x01, 0xFF, 0x04, 0x3A, 0x03, 0x00];
+    let pkt_20 = HidppPacket::from_bytes(&raw_20).expect("valid 0xFF frame");
+    assert_eq!(
+        pkt_20.check_error(),
+        Err(DomainError::Protocol {
+            code: 0x03,
+            message: "out of range".into(),
+        })
+    );
+
+    // 2. End-to-end via MockTransport: verify exact wire byte positions for injected error.
+    let mut mock = MockTransport::g_pro_x_lightspeed();
+    mock.state_mut().inject_protocol_error = Some(0x08);
+    let mut session = DeviceSession::new(mock);
+    let err = session
+        .discover()
+        .expect_err("injected protocol error must fail discovery");
+    assert_eq!(
+        err,
+        DomainError::Protocol {
+            code: 0x08,
+            message: "device busy".into(),
+        }
+    );
+    assert!(session.is_read_only());
+
+    // Direct check of MockTransport error frame wire layout.
+    let mut raw_mock = MockTransport::g_pro_x_lightspeed();
+    raw_mock.state_mut().inject_protocol_error = Some(0x02);
+    let req = HidppPacket::new(ReportId::Short, 0x01, 0x05, 0x03, 0x0A, &[]).expect("req");
+    let resp = hidpp::HidTransport::exchange(&mut raw_mock, &req).expect("error response frame");
+    let wire = resp.to_bytes();
+    assert_eq!(wire, vec![0x10, 0x01, 0xFF, 0x05, 0x3A, 0x02, 0x00]);
+    assert_eq!(
+        resp.check_error(),
+        Err(DomainError::Protocol {
+            code: 0x02,
+            message: "invalid argument".into(),
+        })
+    );
+
+    // 3. HID++ 1.0 error frame (0x8F): [0x10, dev, 0x8F, sub_id, addr, err_code, 0x00]
+    let raw_10_offline = [0x10, 0x01, 0x8F, 0x80, 0x02, 0x09, 0x00];
+    let pkt_10_offline = HidppPacket::from_bytes(&raw_10_offline).expect("valid 0x8F frame");
+    assert_eq!(
+        pkt_10_offline.check_error(),
+        Err(DomainError::Protocol {
+            code: 0x09,
+            message: "device offline / resource error".into(),
+        })
+    );
+
+    let raw_10_subid = [0x10, 0x01, 0x8F, 0x81, 0x00, 0x01, 0x00];
+    let pkt_10_subid = HidppPacket::from_bytes(&raw_10_subid).expect("valid 0x8F frame");
+    assert_eq!(
+        pkt_10_subid.check_error(),
+        Err(DomainError::Protocol {
+            code: 0x01,
+            message: "invalid sub-ID".into(),
+        })
+    );
+}
+
+#[test]
+fn safety_write_feature_checked_rejects_onboard_profiles_bypass() {
+    let mut session = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+    session.discover().expect("discover");
+    session.transport_mut().clear_recorded_requests();
+
+    let err = session
+        .write_feature_checked(FeatureId::ONBOARD_PROFILES, ReportId::Long, 0x06, &[0x00])
+        .expect_err("direct ONBOARD_PROFILES write must be rejected");
+    assert!(matches!(err, DomainError::ReadOnlyMode { .. }));
+    assert!(session.transport().recorded_requests().is_empty());
+}
+
+struct FailMidDiscoveryTransport {
+    inner: MockTransport,
+    fail_on_call: usize,
+    call_count: usize,
+}
+
+impl hidpp::HidTransport for FailMidDiscoveryTransport {
+    fn device_info(&self) -> &domain::DeviceInfo {
+        self.inner.device_info()
+    }
+
+    fn device_index(&self) -> u8 {
+        self.inner.device_index()
+    }
+
+    fn exchange(&mut self, request: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        self.call_count += 1;
+        if self.call_count == self.fail_on_call {
+            return Err(DomainError::Transport(
+                "simulated mid-discovery drop".into(),
+            ));
+        }
+        self.inner.exchange(request)
+    }
+}
+
+#[test]
+fn safety_mid_discovery_failure_latches_read_only_and_commits_no_partial_features() {
+    // Call 1: ping, Call 2: getFeature(0x0001), Call 3: getCount, Call 4: getFeatureId(1), Call 5: fail!
+    let transport = FailMidDiscoveryTransport {
+        inner: MockTransport::g_pro_x_lightspeed(),
+        fail_on_call: 5,
+        call_count: 0,
+    };
+    let mut session = DeviceSession::new(transport);
+    let err = session
+        .discover()
+        .expect_err("mid-discovery error must fail");
+    assert!(matches!(err, DomainError::Transport(_)));
+    assert!(session.is_read_only());
+    assert!(session.protocol_version().is_none());
+    assert!(session.features().is_empty());
+
+    let write_err = session
+        .set_polling_rate(PollingRate::Hz1000)
+        .expect_err("writes must fail closed after mid-discovery error");
+    assert!(matches!(write_err, DomainError::ReadOnlyMode { .. }));
+}
+
+#[test]
+fn onboard_decode_rejects_short_report_without_panicking() {
+    let short_pkt =
+        HidppPacket::new(ReportId::Short, 0x01, 0x05, 0x05, 0x0A, &[0, 1, 2]).expect("short");
+    assert!(matches!(
+        hidpp::codec::onboard_profiles::decode_slot(0, &short_pkt),
+        Err(DomainError::InvalidPacket(_))
+    ));
+}
+
+#[test]
+fn battery_status_1000_maps_almost_full_and_slow_recharge_per_spec() {
+    let almost_full =
+        HidppPacket::new(ReportId::Short, 0x01, 0x03, 0x00, 0x0A, &[92, 95, 2]).expect("pkt");
+    assert_eq!(
+        hidpp::codec::battery::decode_status_1000(&almost_full)
+            .expect("decode")
+            .charging_state,
+        domain::ChargingState::AlmostFull
+    );
+
+    let slow_recharge =
+        HidppPacket::new(ReportId::Short, 0x01, 0x03, 0x00, 0x0A, &[15, 20, 4]).expect("pkt");
+    assert_eq!(
+        hidpp::codec::battery::decode_status_1000(&slow_recharge)
+            .expect("decode")
+            .charging_state,
+        domain::ChargingState::SlowRecharge
+    );
+}
