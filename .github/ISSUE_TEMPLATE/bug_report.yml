@@ -1,0 +1,76 @@
+name: Bug report
+description: Report a bug or unexpected behavior in LibreGHub.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug. Do not post device serial numbers, account tokens, or private host data.
+        For security vulnerabilities or unsafe hardware writes, use private vulnerability reporting instead.
+  - type: input
+    id: device-model
+    attributes:
+      label: Logitech G device model
+      description: Exact model name (for example, G PRO X SUPERLIGHT 2 or G915 TKL).
+      placeholder: G PRO X SUPERLIGHT 2
+    validations:
+      required: true
+  - type: dropdown
+    id: connection-type
+    attributes:
+      label: Connection type
+      description: How the device connects to your computer.
+      options:
+        - USB wired
+        - LIGHTSPEED wireless receiver
+        - Bluetooth
+    validations:
+      required: true
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows version
+      description: Include edition and build if known.
+      placeholder: Windows 11 24H2 (Build 26100)
+    validations:
+      required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: LibreGHub version or commit SHA
+      description: LibreGHub is Pre-V1. Provide the commit SHA or release tag you tested.
+      placeholder: main @ abc1234
+    validations:
+      required: true
+  - type: textarea
+    id: repro-steps
+    attributes:
+      label: Steps to reproduce
+      description: List the exact steps that trigger the issue.
+      placeholder: |
+        1. Connect device over LIGHTSPEED.
+        2. Open LibreGHub.
+        3. Change DPI stage 2 to 1600.
+    validations:
+      required: true
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: Actual behavior
+      description: What actually happened?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or additional context
+      description: Paste relevant logs with serial numbers and host identifiers removed.
+    validations:
+      required: false

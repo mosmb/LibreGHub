@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Hardware safety and security reports
+    url: https://github.com/mosmb/LibreGHub/security/advisories/new
+    about: Report vulnerabilities or unsafe HID++ write paths privately instead of opening a public issue.
+  - name: Project roadmap and scope
+    url: https://github.com/mosmb/LibreGHub/blob/main/README.md#feature-roadmap
+    about: Review V1 scope, deferred items, and permanently out-of-scope features.
