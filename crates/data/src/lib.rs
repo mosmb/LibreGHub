@@ -2,6 +2,7 @@
 
 pub mod file_backup_store;
 pub mod file_profile_repository;
+pub mod ghub_import;
 pub mod in_memory_backup_store;
 pub mod json_parser;
 pub mod json_serializer;
@@ -11,6 +12,7 @@ pub mod profile_json;
 
 pub use file_backup_store::FileBackupStore;
 pub use file_profile_repository::FileProfileRepository;
+pub use ghub_import::{default_ghub_settings_db_path, import_settings_db, import_settings_json};
 pub use in_memory_backup_store::InMemoryBackupStore;
 pub use json_parser::parse_json;
 pub use json_serializer::serialize_json;
