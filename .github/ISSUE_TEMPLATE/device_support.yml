@@ -1,0 +1,57 @@
+name: Device support request
+description: Request support for a Logitech G mouse or keyboard.
+labels: ["device-support"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share read-only device identification details so we can prioritize HID++ 2.0 support.
+        Never post serial numbers, personal identifiers, or firmware dump files.
+  - type: input
+    id: model-name
+    attributes:
+      label: Logitech G model
+      description: Exact product name.
+      placeholder: G502 X PLUS
+    validations:
+      required: true
+  - type: input
+    id: vid-pid
+    attributes:
+      label: USB VID/PID
+      description: Vendor ID and product ID in hex format (Logitech vendor ID is usually 046D).
+      placeholder: "046D:C547"
+    validations:
+      required: true
+  - type: dropdown
+    id: connection-modes
+    attributes:
+      label: Connection modes
+      description: Select every mode you use with this device.
+      multiple: true
+      options:
+        - USB wired
+        - LIGHTSPEED wireless receiver
+        - Bluetooth
+    validations:
+      required: true
+  - type: checkboxes
+    id: needed-features
+    attributes:
+      label: Features you need
+      description: Select the features you want LibreGHub to support on this device.
+      options:
+        - label: DPI stages
+        - label: Polling rate (up to 8 kHz)
+        - label: Onboard memory profiles
+        - label: Button remapping
+        - label: Macros
+        - label: LIGHTSYNC RGB
+        - label: Battery status
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional notes
+      description: Optional notes about receiver model, Windows version, or observed HID++ features.
+    validations:
+      required: false
