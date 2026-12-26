@@ -12,6 +12,7 @@ dependencies = [
  "hid-windows",
  "hidpp",
  "ui",
+ "win32-shell",
 ]
 
 [[package]]
@@ -51,3 +52,7 @@ dependencies = [
  "core-designsystem",
  "domain",
 ]
+
+[[package]]
+name = "win32-shell"
+version = "0.1.0"

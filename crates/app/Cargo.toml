@@ -14,6 +14,7 @@ hid-windows = { path = "../hid-windows" }
 data = { path = "../data" }
 core-designsystem = { path = "../core-designsystem" }
 ui = { path = "../ui" }
+win32-shell = { path = "../win32-shell" }
 
 [lints]
 workspace = true

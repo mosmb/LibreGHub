@@ -1,0 +1,347 @@
+//! Safe cross-platform types shared between the Win32 shell and the Workbench renderer.
+
+/// Straight-alpha RGBA color byte tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShellColor {
+    /// Red channel (`0..=255`).
+    pub r: u8,
+    /// Green channel (`0..=255`).
+    pub g: u8,
+    /// Blue channel (`0..=255`).
+    pub b: u8,
+    /// Alpha channel (`0..=255`).
+    pub a: u8,
+}
+
+impl ShellColor {
+    /// Creates an opaque RGB color (`a = 255`).
+    #[must_use]
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    /// Creates an RGBA color.
+    #[must_use]
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Returns the color with a replaced alpha channel.
+    #[must_use]
+    pub const fn with_alpha(self, a: u8) -> Self {
+        Self {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a,
+        }
+    }
+}
+
+/// Logical/device pixel rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ShellRect {
+    /// Left coordinate.
+    pub x: f32,
+    /// Top coordinate.
+    pub y: f32,
+    /// Width.
+    pub w: f32,
+    /// Height.
+    pub h: f32,
+}
+
+impl ShellRect {
+    /// Constructs a new rectangle.
+    #[must_use]
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// Returns `true` when `(px, py)` lies within the rectangle bounds.
+    #[must_use]
+    pub fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+
+    /// Returns a rectangle inset equally on all sides.
+    #[must_use]
+    pub fn inset(self, amount: f32) -> Self {
+        Self {
+            x: self.x + amount,
+            y: self.y + amount,
+            w: (self.w - amount * 2.0).max(0.0),
+            h: (self.h - amount * 2.0).max(0.0),
+        }
+    }
+
+    /// Right edge (`x + w`).
+    #[must_use]
+    pub fn right(self) -> f32 {
+        self.x + self.w
+    }
+
+    /// Bottom edge (`y + h`).
+    #[must_use]
+    pub fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+}
+
+/// Horizontal text alignment within a [`TextDrawCmd`] bounding box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextAlign {
+    /// Left-aligned text.
+    #[default]
+    Left,
+    /// Horizontally centered text.
+    Center,
+    /// Right-aligned text.
+    Right,
+}
+
+/// Native text draw command overlaid via ClearType GDI on Windows or raster font in previews.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextDrawCmd {
+    /// Bounding rectangle in physical framebuffer pixels.
+    pub rect: ShellRect,
+    /// UTF-8 string to draw.
+    pub text: String,
+    /// Font pixel height in physical framebuffer pixels.
+    pub size_px: f32,
+    /// Font weight (`400`, `500`, `600`, `700`).
+    pub weight: u16,
+    /// Whether to select monospace (`Consolas`) instead of UI sans (`Segoe UI`).
+    pub monospace: bool,
+    /// Text foreground color.
+    pub color: ShellColor,
+    /// Horizontal alignment inside `rect`.
+    pub align: TextAlign,
+    /// Whether to word-wrap inside `rect` instead of vertically centering a single line.
+    pub wrap: bool,
+    /// Whether to disable `DT_END_ELLIPSIS` so numeric readouts are never truncated with `...`.
+    pub no_ellipsis: bool,
+}
+
+/// Top-down 32-bit straight-alpha RGBA framebuffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameBuffer {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Tightly packed RGBA8 pixel buffer (`width * height * 4` bytes).
+    pub pixels: Vec<u8>,
+}
+
+impl FrameBuffer {
+    /// Allocates a new framebuffer filled with `clear`.
+    #[must_use]
+    pub fn new(width: u32, height: u32, clear: ShellColor) -> Self {
+        let count = usize::try_from(width)
+            .unwrap_or(0)
+            .saturating_mul(usize::try_from(height).unwrap_or(0));
+        let mut pixels = Vec::with_capacity(count.saturating_mul(4));
+        for _ in 0..count {
+            pixels.extend_from_slice(&[clear.r, clear.g, clear.b, clear.a]);
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    /// Converts RGBA8 pixels in-place into a caller-provided BGRA8 slice for Win32 DIB blitting.
+    pub fn copy_to_bgra(&self, dst: &mut [u8]) {
+        let len = self.pixels.len().min(dst.len());
+        let mut i = 0usize;
+        while i + 3 < len {
+            dst[i] = self.pixels[i + 2];
+            dst[i + 1] = self.pixels[i + 1];
+            dst[i + 2] = self.pixels[i];
+            dst[i + 3] = 255;
+            i += 4;
+        }
+    }
+}
+
+/// Complete rendered frame combining raster graphics and text overlay commands.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderedFrame {
+    /// Rasterized RGBA8 background, schematics, borders, controls, and icons.
+    pub framebuffer: FrameBuffer,
+    /// Text draw commands positioned in framebuffer pixel coordinates.
+    pub texts: Vec<TextDrawCmd>,
+    /// Window title text.
+    pub title: String,
+}
+
+/// Target window owned by the native shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowKind {
+    /// Primary Workbench desktop window.
+    Main,
+    /// Compact taskbar-anchored System Tray popover.
+    TrayPopover,
+}
+
+/// Input and lifecycle events forwarded from the OS shell into the controller.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShellEvent {
+    /// Primary pointer button pressed inside `window` (physical pixels).
+    PointerDown {
+        /// Window receiving the event.
+        window: WindowKind,
+        /// Physical X coordinate.
+        x: f32,
+        /// Physical Y coordinate.
+        y: f32,
+    },
+    /// Pointer moved inside `window` (physical pixels).
+    PointerMove {
+        /// Window receiving the event.
+        window: WindowKind,
+        /// Physical X coordinate.
+        x: f32,
+        /// Physical Y coordinate.
+        y: f32,
+    },
+    /// Primary pointer button released inside `window` (physical pixels).
+    PointerUp {
+        /// Window receiving the event.
+        window: WindowKind,
+        /// Physical X coordinate.
+        x: f32,
+        /// Physical Y coordinate.
+        y: f32,
+    },
+    /// Mouse wheel scrolled vertically.
+    Wheel {
+        /// Window receiving the event.
+        window: WindowKind,
+        /// Positive scrolls up, negative scrolls down (logical pixels).
+        delta_y: f32,
+    },
+    /// Keyboard virtual key pressed (`VK_ESCAPE = 0x1B`, etc.).
+    KeyDown {
+        /// Win32 virtual-key code.
+        vk: u32,
+    },
+    /// Main window client area resized (physical pixels).
+    Resize {
+        /// New client width.
+        width: u32,
+        /// New client height.
+        height: u32,
+    },
+    /// Left-click on the notification area icon.
+    TrayLeftClick,
+    /// Context menu item: `Open LibreGHub`.
+    TrayMenuOpen,
+    /// Context menu item: `Import G HUB...`.
+    TrayMenuImport,
+    /// Context menu item: `Quit`.
+    TrayMenuQuit,
+    /// User clicked the main window close button.
+    WindowClose,
+    /// Periodic animation timer tick (suppressed when reduced motion is active).
+    TimerTick,
+    /// Tray popover lost keyboard focus.
+    FocusLostPopover,
+}
+
+/// Action requested by the controller in response to a [`ShellEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellAction {
+    /// No shell action needed.
+    None,
+    /// Repaint visible window(s).
+    Redraw,
+    /// Show and focus the main window and repaint.
+    ShowMain,
+    /// Hide the main window to the System Tray.
+    HideMain,
+    /// Toggle visibility of the taskbar-anchored System Tray popover.
+    TogglePopover,
+    /// Hide the System Tray popover if open.
+    HidePopover,
+    /// Open native OS file dialog and pass the chosen path back to [`ShellCallbacks::file_selected`].
+    OpenFilePicker,
+    /// Cleanly exit the event loop and remove the tray icon.
+    Quit,
+}
+
+/// Live OS metrics queried by the shell for rendering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HostMetrics {
+    /// Current process working-set memory in MiB, when available.
+    pub memory_mb: Option<f32>,
+    /// True when client area animations are disabled in OS accessibility settings.
+    pub reduced_motion: bool,
+    /// Monitor DPI scale factor (`1.0` = 96 DPI, `2.0` = 192 DPI).
+    pub dpi_scale: f32,
+}
+
+impl Default for HostMetrics {
+    fn default() -> Self {
+        Self {
+            memory_mb: None,
+            reduced_motion: false,
+            dpi_scale: 1.0,
+        }
+    }
+}
+
+/// Window creation parameters (logical 96-DPI pixels).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellConfig {
+    /// Main window title and tray tooltip.
+    pub app_title: String,
+    /// Default main window client width (`1040`).
+    pub default_width: u32,
+    /// Default main window client height (`680`).
+    pub default_height: u32,
+    /// Minimum main window client width (`840`).
+    pub min_width: u32,
+    /// Minimum main window client height (`560`).
+    pub min_height: u32,
+    /// Fixed tray popover logical width (`352`).
+    pub popover_width: u32,
+    /// Fixed tray popover logical height (`340`).
+    pub popover_height: u32,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        Self {
+            app_title: "LibreGHub".to_string(),
+            default_width: 1040,
+            default_height: 680,
+            min_width: 840,
+            min_height: 560,
+            popover_width: 352,
+            popover_height: 360,
+        }
+    }
+}
+
+/// Application callback interface driven by the native OS event loop.
+pub trait ShellCallbacks {
+    /// Renders the main Workbench window into a framebuffer + text command list.
+    fn render_main(&mut self, width: u32, height: u32, metrics: HostMetrics) -> RenderedFrame;
+
+    /// Renders the compact System Tray popover into a framebuffer + text command list.
+    fn render_popover(&mut self, width: u32, height: u32, metrics: HostMetrics) -> RenderedFrame;
+
+    /// Handles a forwarded OS input or lifecycle event.
+    fn handle_event(&mut self, event: ShellEvent) -> ShellAction;
+
+    /// Called after the native file picker returns a selected path (`None` if cancelled).
+    fn file_selected(&mut self, path: Option<String>) -> ShellAction;
+
+    /// Returns desired popover height in logical pixels based on current connected device count.
+    fn desired_popover_height(&self) -> u32 {
+        360
+    }
+}

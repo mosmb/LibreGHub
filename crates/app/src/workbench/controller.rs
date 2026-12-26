@@ -1,0 +1,1276 @@
+//! Application controller wiring `hid-windows`, `hidpp`, `data`, `ui`, and `win32-shell`.
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use core_designsystem::{ColorPalette, DesignTheme};
+use data::{
+    default_ghub_settings_db_path, import_settings_db, import_settings_json, FileBackupStore,
+    InMemoryBackupStore,
+};
+use domain::{
+    ButtonAction, ButtonMapping, DeviceKind, DomainError, DpiConfig, DpiStage, ImportReport,
+    ImportWarning, LightingConfig, LightingEffect, OnboardBackupStore, OnboardProfile, PollingRate,
+    ProfileBackup, RgbColor, SidetoneLevel,
+};
+use hid_windows::WindowsHidTransport;
+use hidpp::{codec::onboard_profiles, DeviceSession, FeatureId, MockTransport};
+use ui::{
+    AppViewState, BannerSeverity, ControlPanelState, DeviceSummaryView, ImportModalPhase,
+    ImportModalState, SafetyBanner, TrayPopoverView,
+};
+use win32_shell::{
+    HostMetrics, RenderedFrame, ShellAction, ShellCallbacks, ShellEvent, WindowKind,
+};
+
+use crate::workbench::layout::{
+    default_tkl_key_index, hit_test, HitRegion, HitTarget, MouseZone, DPI_SLIDER_MAX, TKL_KEYS,
+};
+use crate::workbench::renderer;
+
+/// Concrete transport backing one discovered peripheral entry.
+enum DeviceBackend {
+    Mock(DeviceSession<MockTransport>),
+    Live(DeviceSession<WindowsHidTransport>),
+}
+
+impl DeviceBackend {
+    fn read_onboard_profile(&mut self, slot: u8) -> Result<(Vec<u8>, OnboardProfile), DomainError> {
+        match self {
+            Self::Mock(s) => s.read_onboard_profile(slot),
+            Self::Live(s) => s.read_onboard_profile(slot),
+        }
+    }
+
+    fn write_onboard_profile(
+        &mut self,
+        profile: &OnboardProfile,
+        backup_store: &mut dyn OnboardBackupStore,
+        captured_at_epoch_secs: u64,
+    ) -> Result<ProfileBackup, DomainError> {
+        match self {
+            Self::Mock(s) => s.write_onboard_profile(profile, backup_store, captured_at_epoch_secs),
+            Self::Live(s) => s.write_onboard_profile(profile, backup_store, captured_at_epoch_secs),
+        }
+    }
+
+    fn set_sidetone(&mut self, level: SidetoneLevel) -> Result<(), DomainError> {
+        match self {
+            Self::Mock(s) => s.set_sidetone(level),
+            Self::Live(s) => s.set_sidetone(level),
+        }
+    }
+
+    fn set_lighting(&mut self, config: &LightingConfig) -> Result<(), DomainError> {
+        match self {
+            Self::Mock(s) => s.set_lighting(config),
+            Self::Live(s) => s.set_lighting(config),
+        }
+    }
+}
+
+/// Discovered peripheral paired with its live UI summary and editable control panel.
+pub struct ManagedDevice {
+    /// Device summary shown in left rail and tray popover.
+    pub summary: DeviceSummaryView,
+    /// Full editable control panel state for this device.
+    pub panel: ControlPanelState,
+    /// Protocol guard label rendered under the schematic.
+    pub protocol_guard_label: String,
+    /// Hardware identity pill displayed in the workspace header.
+    pub identity_pill: String,
+    backend: DeviceBackend,
+}
+
+/// Drag state for continuous horizontal sliders.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ActiveDrag {
+    Dpi { x: f32, w: f32 },
+    Brightness { x: f32, w: f32 },
+    Sidetone { x: f32, w: f32 },
+}
+
+/// Top-level Workbench controller implementing [`ShellCallbacks`].
+pub struct WorkbenchController {
+    /// Active dark Fluent 2 theme.
+    pub theme: DesignTheme,
+    /// Connected/mocked peripherals.
+    pub devices: Vec<ManagedDevice>,
+    /// Currently selected device ID.
+    pub selected_device_id: Option<String>,
+    /// Selected zone on the mouse blueprint schematic.
+    pub selected_mouse_zone: MouseZone,
+    /// Selected key index in [`TKL_KEYS`].
+    pub selected_key_index: usize,
+    /// Open G HUB `settings.db` import modal state, if visible.
+    pub import_modal: Option<ImportModalState>,
+    /// Last parsed G HUB import report backing the active modal.
+    pub import_report: Option<ImportReport>,
+    /// Default path inspected when opening the Import modal.
+    pub default_import_path: String,
+    /// Scroll offset (logical pixels) for the controls pane.
+    pub controls_scroll_y: f32,
+    /// Animation phase (`0.0..1.0`) for Breathing/ColorCycle/acoustic previews.
+    pub animation_phase: f32,
+    /// Whether this controller uses mock devices (`--mock` or `--render-preview`).
+    pub is_mock: bool,
+    /// Whether to draw simulated window caption glyphs (for headless PNG previews).
+    pub draw_caption_buttons: bool,
+    /// Backup storage enforcing pre-write snapshots.
+    backup_store: Box<dyn OnboardBackupStore>,
+    /// Last rendered hit regions for the main window.
+    main_hits: Vec<HitRegion>,
+    /// Last rendered hit regions for the tray popover.
+    popover_hits: Vec<HitRegion>,
+    /// Active pointer slider drag, if any.
+    active_drag: Option<ActiveDrag>,
+}
+
+impl WorkbenchController {
+    /// Creates a deterministic mock controller with Morgan's 3 priority devices.
+    #[must_use]
+    pub fn new_mock() -> Self {
+        let theme = DesignTheme::dark_default();
+        let mut controller = Self {
+            theme,
+            devices: Vec::new(),
+            selected_device_id: None,
+            selected_mouse_zone: MouseZone::G5,
+            selected_key_index: default_tkl_key_index(),
+            import_modal: None,
+            import_report: None,
+            default_import_path: r"%LOCALAPPDATA%\LGHUB\settings.db".to_string(),
+            controls_scroll_y: 0.0,
+            animation_phase: 0.25,
+            is_mock: true,
+            draw_caption_buttons: false,
+            backup_store: Box::new(InMemoryBackupStore::new()),
+            main_hits: Vec::new(),
+            popover_hits: Vec::new(),
+            active_drag: None,
+        };
+        controller.load_mock_devices();
+        controller
+    }
+
+    /// Creates a live Windows controller using `hid-windows` discovery and `%LOCALAPPDATA%` backup dir.
+    #[must_use]
+    pub fn new_live() -> Self {
+        let theme = DesignTheme::dark_default();
+        let backup_dir = resolve_backup_dir();
+        let default_import = default_ghub_settings_db_path().map_or_else(
+            || r"%LOCALAPPDATA%\LGHUB\settings.db".to_string(),
+            |p| p.display().to_string(),
+        );
+
+        let mut controller = Self {
+            theme,
+            devices: Vec::new(),
+            selected_device_id: None,
+            selected_mouse_zone: MouseZone::G5,
+            selected_key_index: default_tkl_key_index(),
+            import_modal: None,
+            import_report: None,
+            default_import_path: default_import,
+            controls_scroll_y: 0.0,
+            animation_phase: 0.0,
+            is_mock: false,
+            draw_caption_buttons: false,
+            backup_store: Box::new(FileBackupStore::new(backup_dir)),
+            main_hits: Vec::new(),
+            popover_hits: Vec::new(),
+            active_drag: None,
+        };
+        controller.rescan_live_devices();
+        controller
+    }
+
+    /// Loads Morgan's 3 deterministic mock peripherals with realistic multi-slot profiles.
+    pub fn load_mock_devices(&mut self) {
+        self.devices.clear();
+
+        let mut mouse_session = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+        let _ = mouse_session.discover();
+        let mouse_battery = mouse_session.read_battery().ok();
+        let mouse_info = mouse_session.device_info().clone();
+        let mouse_slots = vec![
+            build_mock_mouse_slot(0, "Desktop / Work", 800, PollingRate::Hz1000),
+            build_mock_mouse_slot(1, "FPS Low Sens", 400, PollingRate::Hz2000),
+            build_mock_mouse_slot(2, "Precision Aim", 1600, PollingRate::Hz4000),
+        ];
+        let mut mouse_panel = ControlPanelState::from_device(
+            &mouse_info,
+            mouse_slots,
+            0,
+            None,
+            mouse_session.read_only_reason().map(str::to_string),
+            &self.theme,
+        );
+        mouse_panel.last_backup_label = Some("slot-0-ts-1735230120.json".to_string());
+        let mouse_summary = DeviceSummaryView::from_device(
+            &mouse_info,
+            mouse_battery,
+            mouse_session.is_read_only(),
+            &self.theme,
+        );
+        self.devices.push(ManagedDevice {
+            summary: mouse_summary,
+            panel: mouse_panel,
+            protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
+            identity_pill: format!("USB VID:PID {}", mouse_info.usb_id),
+            backend: DeviceBackend::Mock(mouse_session),
+        });
+
+        let mut kb_session = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
+        let _ = kb_session.discover();
+        let kb_battery = kb_session.read_battery().ok();
+        let kb_info = kb_session.device_info().clone();
+        let kb_slots = vec![
+            build_mock_keyboard_slot(
+                0,
+                "Memory 1",
+                LightingEffect::Static {
+                    color: RgbColor::new(56, 189, 248),
+                },
+                65,
+            ),
+            build_mock_keyboard_slot(
+                1,
+                "Memory 2",
+                LightingEffect::Breathing {
+                    color: RgbColor::new(52, 211, 153),
+                    period_ms: 2600,
+                },
+                80,
+            ),
+            build_mock_keyboard_slot(
+                2,
+                "Memory 3",
+                LightingEffect::ColorCycle { period_ms: 5000 },
+                55,
+            ),
+        ];
+        let kb_panel = ControlPanelState::from_device(
+            &kb_info,
+            kb_slots,
+            0,
+            None,
+            kb_session.read_only_reason().map(str::to_string),
+            &self.theme,
+        );
+        let kb_summary = DeviceSummaryView::from_device(
+            &kb_info,
+            kb_battery,
+            kb_session.is_read_only(),
+            &self.theme,
+        );
+        self.devices.push(ManagedDevice {
+            summary: kb_summary,
+            panel: kb_panel,
+            protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
+            identity_pill: format!("USB VID:PID {}", kb_info.usb_id),
+            backend: DeviceBackend::Mock(kb_session),
+        });
+
+        let mut hs_session = DeviceSession::new(MockTransport::g_pro_x_headset());
+        let _ = hs_session.discover();
+        let hs_sidetone = hs_session
+            .read_sidetone()
+            .ok()
+            .or_else(|| SidetoneLevel::new(40).ok());
+        let hs_info = hs_session.device_info().clone();
+        let hs_panel = ControlPanelState::from_device(
+            &hs_info,
+            Vec::new(),
+            0,
+            hs_sidetone,
+            hs_session.read_only_reason().map(str::to_string),
+            &self.theme,
+        );
+        let hs_summary =
+            DeviceSummaryView::from_device(&hs_info, None, hs_session.is_read_only(), &self.theme)
+                .with_sidetone(hs_sidetone);
+        self.devices.push(ManagedDevice {
+            summary: hs_summary,
+            panel: hs_panel,
+            protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
+            identity_pill: format!("USB VID:PID {}", hs_info.usb_id),
+            backend: DeviceBackend::Mock(hs_session),
+        });
+
+        self.selected_device_id = self.devices.first().map(|d| d.summary.id.clone());
+    }
+
+    /// Enumerates real Windows USB HID++ 2.0 devices, failing closed read-only on errors.
+    pub fn rescan_live_devices(&mut self) {
+        self.devices.clear();
+        let Ok(collections) = WindowsHidTransport::enumerate_interfaces() else {
+            self.selected_device_id = None;
+            return;
+        };
+
+        for collection in collections {
+            let Ok(indices) = WindowsHidTransport::probe_device_indices(&collection) else {
+                continue;
+            };
+            for (dev_idx, _proto) in indices {
+                let Ok(transport) = WindowsHidTransport::open(&collection, dev_idx) else {
+                    continue;
+                };
+                let mut session = DeviceSession::new(transport);
+                let discover_err = session.discover().err();
+                let info = session.device_info().clone();
+                let battery = session.read_battery().ok();
+                let sidetone = if session.features().index_of(FeatureId::SIDETONE).is_some() {
+                    session.read_sidetone().ok()
+                } else {
+                    None
+                };
+                let mut slots = Vec::new();
+                if session
+                    .features()
+                    .index_of(FeatureId::ONBOARD_PROFILES)
+                    .is_some()
+                {
+                    if let Ok((_raw, profile)) = session.read_onboard_profile(0) {
+                        slots.push(profile);
+                    }
+                }
+                let ro_reason = session
+                    .read_only_reason()
+                    .map(str::to_string)
+                    .or_else(|| discover_err.map(|e| e.to_string()));
+                let protocol_guard_label = if let Some(reason) = &ro_reason {
+                    format_fail_closed_guard(reason)
+                } else {
+                    "HID++ 2.0 packet length checked".to_string()
+                };
+                let is_read_only = ro_reason.is_some();
+                let panel = ControlPanelState::from_device(
+                    &info,
+                    slots,
+                    0,
+                    sidetone,
+                    ro_reason,
+                    &self.theme,
+                );
+                let summary =
+                    DeviceSummaryView::from_device(&info, battery, is_read_only, &self.theme)
+                        .with_sidetone(sidetone);
+                self.devices.push(ManagedDevice {
+                    summary,
+                    panel,
+                    protocol_guard_label,
+                    identity_pill: format!("USB VID:PID {}", info.usb_id),
+                    backend: DeviceBackend::Live(session),
+                });
+            }
+        }
+        self.selected_device_id = self.devices.first().map(|d| d.summary.id.clone());
+    }
+
+    /// Returns the currently selected managed device, if any.
+    #[must_use]
+    pub fn active_device(&self) -> Option<&ManagedDevice> {
+        let id = self.selected_device_id.as_deref()?;
+        self.devices.iter().find(|d| d.summary.id == id)
+    }
+
+    /// Returns mutable access to the currently selected managed device.
+    pub fn active_device_mut(&mut self) -> Option<&mut ManagedDevice> {
+        let id = self.selected_device_id.clone()?;
+        self.devices.iter_mut().find(|d| d.summary.id == id)
+    }
+
+    /// Returns `true` when any connected device is in fail-closed read-only safety lock.
+    #[must_use]
+    pub fn has_any_read_only(&self) -> bool {
+        self.devices
+            .iter()
+            .any(|d| d.panel.is_read_only || d.summary.is_read_only)
+    }
+
+    /// Builds an [`AppViewState`] snapshot of the current controller state.
+    #[must_use]
+    pub fn app_view_state(&self) -> AppViewState {
+        let devices = self.devices.iter().map(|d| d.summary.clone()).collect();
+        let active_panel = self
+            .active_device()
+            .map(|d| d.panel.clone())
+            .unwrap_or_default();
+        AppViewState {
+            theme: self.theme,
+            devices,
+            selected_device_id: self.selected_device_id.clone(),
+            active_panel,
+        }
+    }
+
+    /// Builds a [`TrayPopoverView`] covering every connected device.
+    #[must_use]
+    pub fn tray_popover_view(&self, memory_mb: Option<f32>) -> TrayPopoverView {
+        let app_state = self.app_view_state();
+        let panels: Vec<(&str, &ControlPanelState)> = self
+            .devices
+            .iter()
+            .map(|d| (d.summary.id.as_str(), &d.panel))
+            .collect();
+        TrayPopoverView::from_app_state_with_panels(&app_state, &panels, memory_mb)
+    }
+
+    /// Forces the currently selected device into fail-closed read-only safety mode.
+    pub fn lock_active_read_only(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        let theme = self.theme;
+        if let Some(dev) = self.active_device_mut() {
+            dev.panel.set_read_only(reason.clone(), &theme);
+            dev.summary.is_read_only = true;
+            dev.summary.metric_label = "Read-only".to_string();
+            dev.summary.status_color = theme.colors.read_only;
+            dev.protocol_guard_label = format_fail_closed_guard(&reason);
+        }
+    }
+
+    /// Selects a device by ID and resets controls pane scrolling.
+    pub fn select_device(&mut self, device_id: &str) {
+        if self.devices.iter().any(|d| d.summary.id == device_id) {
+            self.selected_device_id = Some(device_id.to_string());
+            self.controls_scroll_y = 0.0;
+        }
+    }
+
+    /// Opens the G HUB `settings.db` import modal, loading the default path if present.
+    pub fn open_import_modal(&mut self) {
+        let ro = self.has_any_read_only();
+        let ro_reason = self
+            .devices
+            .iter()
+            .find_map(|d| d.panel.read_only_reason.clone());
+        if self.is_mock {
+            let report = build_mock_import_report(&self.default_import_path);
+            self.import_modal = Some(ImportModalState::from_report(
+                &report,
+                &self.theme,
+                ro,
+                ro_reason,
+            ));
+            self.import_report = Some(report);
+            return;
+        }
+        if let Some(path) = default_ghub_settings_db_path() {
+            if path.is_file() {
+                self.load_import_path(&path);
+                return;
+            }
+            self.default_import_path = path.display().to_string();
+        }
+        self.import_report = None;
+        self.import_modal = Some(ImportModalState::no_file_found(
+            self.default_import_path.clone(),
+            ro,
+            ro_reason,
+        ));
+    }
+
+    /// Parses a G HUB `settings.db` (or JSON export) strictly read-only into the Import modal.
+    pub fn load_import_path(&mut self, path: &std::path::Path) {
+        let ro = self.has_any_read_only();
+        let ro_reason = self
+            .devices
+            .iter()
+            .find_map(|d| d.panel.read_only_reason.clone());
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        let result = if is_json {
+            match std::fs::read_to_string(path) {
+                Ok(raw) => import_settings_json(&raw),
+                Err(err) => Err(DomainError::Storage(format!(
+                    "failed to read {}: {err}",
+                    path.display()
+                ))),
+            }
+        } else {
+            import_settings_db(path)
+        };
+        match result {
+            Ok(report) => {
+                self.import_modal = Some(ImportModalState::from_report(
+                    &report,
+                    &self.theme,
+                    ro,
+                    ro_reason,
+                ));
+                self.import_report = Some(report);
+            }
+            Err(err) => {
+                self.import_report = None;
+                self.import_modal = Some(ImportModalState::from_error(
+                    &err,
+                    &self.theme,
+                    ro,
+                    ro_reason,
+                ));
+            }
+        }
+    }
+
+    /// Executes selected imports after saving pre-import backups for every affected onboard slot.
+    pub fn execute_import(&mut self) {
+        let indices = match self.import_modal.as_mut() {
+            Some(modal) if matches!(modal.phase, ImportModalPhase::Complete { .. }) => {
+                self.import_modal = None;
+                return;
+            }
+            Some(modal) => match modal.begin_import() {
+                Ok(idxs) => idxs,
+                Err(_) => return,
+            },
+            None => return,
+        };
+
+        let Some(report) = self.import_report.clone() else {
+            return;
+        };
+
+        let ts = now_epoch_secs();
+        let mut last_backup = format!("import-ts-{ts}.json");
+
+        for &idx in &indices {
+            let Some(imported) = report.profiles.get(idx) else {
+                continue;
+            };
+            let existing = self
+                .devices
+                .iter_mut()
+                .find(|d| d.summary.id == imported.device_id);
+            let backup_profile = if let Some(dev) = existing {
+                if let Ok((raw, prev)) = dev.backend.read_onboard_profile(imported.profile.slot) {
+                    ProfileBackup {
+                        device_id: dev.summary.id.clone(),
+                        slot: imported.profile.slot,
+                        captured_at_epoch_secs: ts,
+                        profile: prev,
+                        raw_payload_hex: onboard_profiles::to_lower_hex(&raw),
+                    }
+                } else {
+                    ProfileBackup {
+                        device_id: imported.device_id.clone(),
+                        slot: imported.profile.slot,
+                        captured_at_epoch_secs: ts,
+                        profile: imported.profile.clone(),
+                        raw_payload_hex: String::new(),
+                    }
+                }
+            } else {
+                ProfileBackup {
+                    device_id: imported.device_id.clone(),
+                    slot: imported.profile.slot,
+                    captured_at_epoch_secs: ts,
+                    profile: imported.profile.clone(),
+                    raw_payload_hex: String::new(),
+                }
+            };
+            if let Err(err) = self.backup_store.save_backup(&backup_profile) {
+                if let Some(modal) = self.import_modal.as_mut() {
+                    modal.fail_import(&err, &self.theme);
+                }
+                return;
+            }
+            last_backup = format!("slot-{}-ts-{ts}.json", imported.profile.slot);
+        }
+
+        let mut applied = 0usize;
+        for &idx in &indices {
+            let Some(imported) = report.profiles.get(idx) else {
+                continue;
+            };
+            if let Some(dev) = self
+                .devices
+                .iter_mut()
+                .find(|d| d.summary.id == imported.device_id)
+            {
+                if let Some(slot) = dev
+                    .panel
+                    .slots
+                    .iter_mut()
+                    .find(|s| s.slot == imported.profile.slot)
+                {
+                    *slot = imported.profile.clone();
+                } else {
+                    dev.panel.slots.push(imported.profile.clone());
+                }
+                let _ = dev.panel.select_slot(imported.profile.slot);
+                dev.panel.last_backup_label = Some(last_backup.clone());
+                applied += 1;
+            }
+        }
+        if let Some(modal) = self.import_modal.as_mut() {
+            modal.complete_import(applied.max(indices.len()), last_backup);
+        }
+    }
+
+    /// Commits pending edits for the active device, enforcing pre-write backup before any write frame.
+    pub fn commit_active_onboard(&mut self) {
+        let theme = self.theme;
+        let ts = now_epoch_secs();
+        let Some(selected_id) = self.selected_device_id.as_deref() else {
+            return;
+        };
+        let Some(dev) = self
+            .devices
+            .iter_mut()
+            .find(|d| d.summary.id == selected_id)
+        else {
+            return;
+        };
+        let Some(profile) = dev.panel.active_profile().cloned() else {
+            return;
+        };
+        if dev.panel.begin_write().is_err() {
+            return;
+        }
+        match dev
+            .backend
+            .write_onboard_profile(&profile, self.backup_store.as_mut(), ts)
+        {
+            Ok(backup) => {
+                let label = format!(
+                    "slot-{}-ts-{}.json",
+                    backup.slot, backup.captured_at_epoch_secs
+                );
+                dev.panel.complete_write(label);
+            }
+            Err(err) => {
+                dev.panel.fail_write(&err, &theme);
+            }
+        }
+    }
+
+    /// Handles a resolved [`HitTarget`] from pointer input.
+    fn apply_hit_target(&mut self, target: HitTarget) -> ShellAction {
+        match target {
+            HitTarget::OpenImportModal => {
+                self.open_import_modal();
+                ShellAction::Redraw
+            }
+            HitTarget::MinimizeToTray => ShellAction::HideMain,
+            HitTarget::SelectDevice(id) => {
+                self.select_device(&id);
+                ShellAction::Redraw
+            }
+            HitTarget::SelectSlot(slot) => {
+                if let Some(dev) = self.active_device_mut() {
+                    let _ = dev.panel.select_slot(slot);
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SelectDpiStage(stage_idx) => {
+                if let Some(dev) = self.active_device_mut() {
+                    let _ = dev.panel.set_active_dpi_stage(stage_idx);
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::DpiSlider { track } => {
+                self.active_drag = Some(ActiveDrag::Dpi {
+                    x: track.x,
+                    w: track.w,
+                });
+                ShellAction::Redraw
+            }
+            HitTarget::SelectPollingRate(rate) => {
+                if let Some(dev) = self.active_device_mut() {
+                    let _ = dev.panel.set_polling_rate(rate);
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SelectMouseZone(zone) => {
+                self.selected_mouse_zone = zone;
+                ShellAction::Redraw
+            }
+            HitTarget::CycleMouseButtonAction => {
+                let control_id = self.selected_mouse_zone.control_id();
+                if let Some(dev) = self.active_device_mut() {
+                    let next_action = next_mouse_action(&dev.panel.button_mappings, control_id);
+                    let _ = dev.panel.set_button_mapping(ButtonMapping {
+                        control_id,
+                        action: next_action,
+                        diverted: false,
+                    });
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SelectTklKey(idx) => {
+                if idx < TKL_KEYS.len() {
+                    self.selected_key_index = idx;
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SelectLightingMode(mode) => {
+                if let Some(dev) = self.active_device_mut() {
+                    let base_color = current_lighting_color(&dev.panel.lighting);
+                    let brightness = dev
+                        .panel
+                        .lighting
+                        .first()
+                        .map_or(65, |z| z.brightness)
+                        .max(if mode == 3 { 0 } else { 50 });
+                    let effect = match mode {
+                        0 => LightingEffect::Static { color: base_color },
+                        1 => LightingEffect::Breathing {
+                            color: base_color,
+                            period_ms: 2600,
+                        },
+                        2 => LightingEffect::ColorCycle { period_ms: 5000 },
+                        _ => LightingEffect::Off,
+                    };
+                    let b = if matches!(effect, LightingEffect::Off) {
+                        0
+                    } else {
+                        brightness
+                    };
+                    if let Ok(cfg) = LightingConfig::new(0, effect, b) {
+                        let _ = dev.panel.set_lighting(vec![cfg]);
+                    }
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SelectLightingSwatch(idx) => {
+                let swatches = ColorPalette::LIGHTSYNC_SWATCHES;
+                if let Some(&token) = swatches.get(idx) {
+                    let color = RgbColor::new(token.r, token.g, token.b);
+                    if let Some(dev) = self.active_device_mut() {
+                        let prev = dev.panel.lighting.first().copied();
+                        let brightness =
+                            prev.map(|z| z.brightness).filter(|&b| b > 0).unwrap_or(65);
+                        let effect = match prev.map(|z| z.effect) {
+                            Some(LightingEffect::Breathing { period_ms, .. }) => {
+                                LightingEffect::Breathing { color, period_ms }
+                            }
+                            _ => LightingEffect::Static { color },
+                        };
+                        if let Ok(cfg) = LightingConfig::new(0, effect, brightness) {
+                            let _ = dev.panel.set_lighting(vec![cfg]);
+                        }
+                    }
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::BrightnessSlider { track } => {
+                self.active_drag = Some(ActiveDrag::Brightness {
+                    x: track.x,
+                    w: track.w,
+                });
+                ShellAction::Redraw
+            }
+            HitTarget::CycleKeyAction => {
+                let Some(key_spec) = TKL_KEYS.get(self.selected_key_index) else {
+                    return ShellAction::None;
+                };
+                if let Some(dev) = self.active_device_mut() {
+                    let next = next_key_action(&dev.panel.button_mappings, key_spec.control_id);
+                    let _ = dev.panel.set_button_mapping(ButtonMapping {
+                        control_id: key_spec.control_id,
+                        action: next,
+                        diverted: false,
+                    });
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SidetoneSlider { track } => {
+                self.active_drag = Some(ActiveDrag::Sidetone {
+                    x: track.x,
+                    w: track.w,
+                });
+                ShellAction::Redraw
+            }
+            HitTarget::RevertChanges => {
+                if let Some(dev) = self.active_device_mut() {
+                    dev.panel.revert();
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::CommitOnboard => {
+                self.commit_active_onboard();
+                ShellAction::Redraw
+            }
+            HitTarget::RescanDevices => {
+                if self.is_mock {
+                    self.load_mock_devices();
+                } else {
+                    self.rescan_live_devices();
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::CloseImportModal => {
+                self.import_modal = None;
+                ShellAction::Redraw
+            }
+            HitTarget::BrowseImportFile => ShellAction::OpenFilePicker,
+            HitTarget::ToggleImportRow(idx) => {
+                if let Some(modal) = self.import_modal.as_mut() {
+                    let _ = modal.toggle_row(idx);
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::ExecuteImport => {
+                if matches!(
+                    self.import_modal.as_ref().map(|m| &m.phase),
+                    Some(ImportModalPhase::NoFileFound { .. } | ImportModalPhase::Error { .. })
+                ) {
+                    return ShellAction::OpenFilePicker;
+                }
+                self.execute_import();
+                ShellAction::Redraw
+            }
+            HitTarget::TraySelectDpi {
+                device_id,
+                stage_index,
+            } => {
+                if let Some(dev) = self.devices.iter_mut().find(|d| d.summary.id == device_id) {
+                    let _ = dev.panel.set_active_dpi_stage(stage_index);
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::TraySelectSlot { device_id, slot } => {
+                if let Some(dev) = self.devices.iter_mut().find(|d| d.summary.id == device_id) {
+                    let _ = dev.panel.select_slot(slot);
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::TrayToggleRgb { device_id } => {
+                let theme = self.theme;
+                if let Some(dev) = self.devices.iter_mut().find(|d| d.summary.id == device_id) {
+                    if dev
+                        .panel
+                        .toggle_rgb(RgbColor::new(56, 189, 248), 65)
+                        .is_ok()
+                    {
+                        if let Some(cfg) = dev.panel.lighting.first().copied() {
+                            match dev.backend.set_lighting(&cfg) {
+                                Ok(()) => {
+                                    if !dev.panel.is_read_only {
+                                        dev.panel.safety_banner = None;
+                                    }
+                                }
+                                Err(err) => {
+                                    dev.panel.safety_banner = Some(SafetyBanner {
+                                        severity: BannerSeverity::Error,
+                                        title: "Lighting update failed".to_string(),
+                                        detail: err.to_string(),
+                                        accent_color: theme.colors.danger,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::TrayOpenMain => ShellAction::ShowMain,
+            HitTarget::TrayOpenImport => {
+                self.open_import_modal();
+                ShellAction::ShowMain
+            }
+            HitTarget::TrayQuit => ShellAction::Quit,
+        }
+    }
+
+    fn apply_drag_position(&mut self, px: f32) -> bool {
+        let Some(drag) = self.active_drag else {
+            return false;
+        };
+        let (x, w) = match drag {
+            ActiveDrag::Dpi { x, w }
+            | ActiveDrag::Brightness { x, w }
+            | ActiveDrag::Sidetone { x, w } => (x, w),
+        };
+        let ratio = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
+        match drag {
+            ActiveDrag::Dpi { .. } => {
+                let min = f32::from(DpiStage::MIN_DPI);
+                let max = f32::from(DPI_SLIDER_MAX);
+                let raw = min + ratio * (max - min);
+                let stepped =
+                    ((raw / 50.0).round() as u16 * 50).clamp(DpiStage::MIN_DPI, DPI_SLIDER_MAX);
+                if let Some(dev) = self.active_device_mut() {
+                    if let Some(mut dpi) = dev.panel.dpi.clone() {
+                        let active = dpi.active_stage;
+                        if let Some(stage) = dpi.stages.iter_mut().find(|s| s.index == active) {
+                            stage.x = stepped;
+                            stage.y = stepped;
+                        }
+                        let _ = dev.panel.set_dpi(dpi);
+                    }
+                }
+            }
+            ActiveDrag::Brightness { .. } => {
+                let pct = ((ratio * 20.0).round() as u8 * 5).min(100);
+                if let Some(dev) = self.active_device_mut() {
+                    let prev = dev.panel.lighting.first().copied();
+                    let effect = prev
+                        .map(|z| z.effect)
+                        .filter(|e| !matches!(e, LightingEffect::Off))
+                        .unwrap_or(LightingEffect::Static {
+                            color: RgbColor::new(56, 189, 248),
+                        });
+                    if let Ok(cfg) = LightingConfig::new(0, effect, pct) {
+                        let _ = dev.panel.set_lighting(vec![cfg]);
+                    }
+                }
+            }
+            ActiveDrag::Sidetone { .. } => {
+                let theme = self.theme;
+                let pct = ((ratio * 20.0).round() as u8 * 5).min(100);
+                if let Ok(level) = SidetoneLevel::new(pct) {
+                    if let Some(dev) = self.active_device_mut() {
+                        if dev.panel.set_sidetone(level).is_ok() {
+                            match dev.backend.set_sidetone(level) {
+                                Ok(()) => {
+                                    if !dev.panel.is_read_only {
+                                        dev.panel.safety_banner = None;
+                                    }
+                                    if dev.summary.battery_label.is_none()
+                                        && !dev.summary.is_read_only
+                                    {
+                                        dev.summary.metric_label = format!("Sidetone {pct}%");
+                                    }
+                                }
+                                Err(err) => {
+                                    dev.panel.safety_banner = Some(SafetyBanner {
+                                        severity: BannerSeverity::Error,
+                                        title: "Sidetone update failed".to_string(),
+                                        detail: err.to_string(),
+                                        accent_color: theme.colors.danger,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+impl ShellCallbacks for WorkbenchController {
+    fn render_main(&mut self, width: u32, height: u32, metrics: HostMetrics) -> RenderedFrame {
+        let (frame, hits) = renderer::render_main_window(self, width, height, metrics);
+        self.main_hits = hits;
+        frame
+    }
+
+    fn render_popover(&mut self, width: u32, height: u32, metrics: HostMetrics) -> RenderedFrame {
+        let (frame, hits) = renderer::render_tray_popover(self, width, height, metrics);
+        self.popover_hits = hits;
+        frame
+    }
+
+    fn handle_event(&mut self, event: ShellEvent) -> ShellAction {
+        match event {
+            ShellEvent::PointerDown { window, x, y } => {
+                let regions = match window {
+                    WindowKind::Main => &self.main_hits,
+                    WindowKind::TrayPopover => &self.popover_hits,
+                };
+                let Some(region) = hit_test(regions, x, y).cloned() else {
+                    return ShellAction::None;
+                };
+                if !region.enabled {
+                    return ShellAction::None;
+                }
+                let action = self.apply_hit_target(region.target);
+                if self.active_drag.is_some() {
+                    let _ = self.apply_drag_position(x);
+                }
+                action
+            }
+            ShellEvent::PointerMove { x, .. } => {
+                if self.apply_drag_position(x) {
+                    ShellAction::Redraw
+                } else {
+                    ShellAction::None
+                }
+            }
+            ShellEvent::PointerUp { .. } => {
+                self.active_drag = None;
+                ShellAction::None
+            }
+            ShellEvent::Wheel {
+                window: WindowKind::Main,
+                delta_y,
+            } => {
+                self.controls_scroll_y = (self.controls_scroll_y - delta_y).clamp(0.0, 900.0);
+                ShellAction::Redraw
+            }
+            ShellEvent::KeyDown { vk: 0x1B } => {
+                if self.import_modal.is_some() {
+                    self.import_modal = None;
+                    ShellAction::Redraw
+                } else {
+                    ShellAction::HidePopover
+                }
+            }
+            ShellEvent::Resize { .. } => ShellAction::Redraw,
+            ShellEvent::TrayLeftClick => ShellAction::TogglePopover,
+            ShellEvent::TrayMenuOpen => ShellAction::ShowMain,
+            ShellEvent::TrayMenuImport => {
+                self.open_import_modal();
+                ShellAction::ShowMain
+            }
+            ShellEvent::TrayMenuQuit => ShellAction::Quit,
+            ShellEvent::WindowClose => ShellAction::Quit,
+            ShellEvent::TimerTick => {
+                let has_anim = self.active_device().is_some_and(|d| {
+                    matches!(
+                        d.panel.lighting.first().map(|z| z.effect),
+                        Some(LightingEffect::Breathing { .. } | LightingEffect::ColorCycle { .. })
+                    ) || d.panel.device_kind == Some(DeviceKind::Headset)
+                });
+                if has_anim {
+                    self.animation_phase = (self.animation_phase + 0.02) % 1.0;
+                    ShellAction::Redraw
+                } else {
+                    ShellAction::None
+                }
+            }
+            ShellEvent::FocusLostPopover => ShellAction::HidePopover,
+            _ => ShellAction::None,
+        }
+    }
+
+    fn file_selected(&mut self, path: Option<String>) -> ShellAction {
+        if let Some(p) = path {
+            self.load_import_path(&PathBuf::from(p));
+        }
+        ShellAction::Redraw
+    }
+
+    fn desired_popover_height(&self) -> u32 {
+        let base = 98u32;
+        let mut rows_h = 0u32;
+        for dev in &self.devices {
+            rows_h += match dev.summary.kind {
+                DeviceKind::Mouse => 102,
+                DeviceKind::Keyboard => 66,
+                DeviceKind::Headset => 48,
+            };
+        }
+        (base + rows_h).clamp(160, 520)
+    }
+}
+
+fn current_lighting_color(lighting: &[LightingConfig]) -> RgbColor {
+    match lighting.first().map(|z| z.effect) {
+        Some(LightingEffect::Static { color } | LightingEffect::Breathing { color, .. }) => color,
+        _ => RgbColor::new(56, 189, 248),
+    }
+}
+
+fn next_mouse_action(mappings: &[ButtonMapping], control_id: u16) -> ButtonAction {
+    let cur = mappings
+        .iter()
+        .find(|m| m.control_id == control_id)
+        .map(|m| &m.action);
+    match cur {
+        None | Some(ButtonAction::Default) => ButtonAction::DpiCycle,
+        Some(ButtonAction::DpiCycle) => ButtonAction::MouseButton(4),
+        Some(ButtonAction::MouseButton(_)) => ButtonAction::KeyCombo {
+            modifiers: 0x01,
+            usage: 0x06,
+        },
+        Some(ButtonAction::KeyCombo { .. }) => ButtonAction::Disabled,
+        Some(ButtonAction::Disabled) => ButtonAction::MacroRef("Quick Tap".to_string()),
+        Some(ButtonAction::MacroRef(_)) => ButtonAction::Default,
+    }
+}
+
+fn next_key_action(mappings: &[ButtonMapping], control_id: u16) -> ButtonAction {
+    let cur = mappings
+        .iter()
+        .find(|m| m.control_id == control_id)
+        .map(|m| &m.action);
+    match cur {
+        None | Some(ButtonAction::Default) => ButtonAction::KeyCombo {
+            modifiers: 0x01,
+            usage: 0x16,
+        },
+        Some(ButtonAction::KeyCombo { .. }) => ButtonAction::MacroRef("Macro Slot 1".to_string()),
+        Some(ButtonAction::MacroRef(_)) => ButtonAction::Disabled,
+        Some(ButtonAction::Disabled) => ButtonAction::Default,
+        _ => ButtonAction::Default,
+    }
+}
+
+/// Human-readable label for a [`ButtonAction`].
+#[must_use]
+pub fn format_button_action(action: Option<&ButtonAction>) -> String {
+    match action {
+        None | Some(ButtonAction::Default) => "Default".to_string(),
+        Some(ButtonAction::Disabled) => "Disabled".to_string(),
+        Some(ButtonAction::MouseButton(btn)) => format!("Mouse Button {btn}"),
+        Some(ButtonAction::KeyCombo { modifiers, usage }) => {
+            format!("Key Combo (0x{modifiers:02X}+0x{usage:02X})")
+        }
+        Some(ButtonAction::MacroRef(name)) => format!("Macro: {name}"),
+        Some(ButtonAction::DpiCycle) => "DPI Cycle".to_string(),
+    }
+}
+
+fn build_mock_mouse_slot(
+    slot: u8,
+    name: &str,
+    active_dpi: u16,
+    rate: PollingRate,
+) -> OnboardProfile {
+    let stages = vec![
+        DpiStage::symmetric(0, 400).unwrap_or(DpiStage {
+            index: 0,
+            x: 400,
+            y: 400,
+        }),
+        DpiStage::symmetric(1, active_dpi).unwrap_or(DpiStage {
+            index: 1,
+            x: 800,
+            y: 800,
+        }),
+        DpiStage::symmetric(2, 1600).unwrap_or(DpiStage {
+            index: 2,
+            x: 1600,
+            y: 1600,
+        }),
+        DpiStage::symmetric(3, 3200).unwrap_or(DpiStage {
+            index: 3,
+            x: 3200,
+            y: 3200,
+        }),
+    ];
+    let mut profile = OnboardProfile::new(slot, name.to_string());
+    profile.dpi = DpiConfig::new(1, stages).ok();
+    profile.polling_rate = Some(rate);
+    profile.button_mappings = vec![ButtonMapping {
+        control_id: MouseZone::G5.control_id(),
+        action: ButtonAction::DpiCycle,
+        diverted: false,
+    }];
+    profile
+}
+
+fn build_mock_keyboard_slot(
+    slot: u8,
+    name: &str,
+    effect: LightingEffect,
+    brightness: u8,
+) -> OnboardProfile {
+    let mut profile = OnboardProfile::new(slot, name.to_string());
+    if let Ok(cfg) = LightingConfig::new(0, effect, brightness) {
+        profile.lighting.push(cfg);
+    }
+    profile.button_mappings = vec![
+        ButtonMapping {
+            control_id: 0x0102,
+            action: ButtonAction::MacroRef("Build".to_string()),
+            diverted: false,
+        },
+        ButtonMapping {
+            control_id: 0x0124,
+            action: ButtonAction::KeyCombo {
+                modifiers: 0x01,
+                usage: 0x1A,
+            },
+            diverted: false,
+        },
+    ];
+    profile
+}
+
+fn build_mock_import_report(source_path: &str) -> ImportReport {
+    let mut report = ImportReport {
+        source_label: source_path.to_string(),
+        profiles: Vec::new(),
+        warnings: Vec::new(),
+        skipped_count: 1,
+        wal_detected: true,
+        source_bytes: 148_992,
+    };
+    report
+        .warnings
+        .push(ImportWarning::wal_sidecar(source_path.to_string()));
+    report.warnings.push(ImportWarning::unsupported_card(
+        "Headset EQ & Blue VO!CE · planned for V2",
+        None,
+    ));
+    report.profiles.push(domain::ImportedProfile {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        device_name: "G PRO X LIGHTSPEED".to_string(),
+        device_kind: Some(DeviceKind::Mouse),
+        source_model_id: Some("046D:C094".to_string()),
+        profile: build_mock_mouse_slot(0, "Desktop / Ranked FPS", 800, PollingRate::Hz1000),
+    });
+    report.profiles.push(domain::ImportedProfile {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        device_name: "G PRO X LIGHTSPEED".to_string(),
+        device_kind: Some(DeviceKind::Mouse),
+        source_model_id: Some("046D:C094".to_string()),
+        profile: build_mock_mouse_slot(1, "Precision Sniper", 400, PollingRate::Hz2000),
+    });
+    report.profiles.push(domain::ImportedProfile {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        device_name: "G915 X LIGHTSPEED TKL".to_string(),
+        device_kind: Some(DeviceKind::Keyboard),
+        source_model_id: Some("046D:C343".to_string()),
+        profile: build_mock_keyboard_slot(
+            0,
+            "Memory 1 · Cyan Solid",
+            LightingEffect::Static {
+                color: RgbColor::new(56, 189, 248),
+            },
+            65,
+        ),
+    });
+    report
+}
+
+fn format_fail_closed_guard(reason: &str) -> String {
+    if let Some(hex) = extract_feature_hex(reason) {
+        format!("Fail-closed ({hex})")
+    } else {
+        "Fail-closed (HID++ unverified)".to_string()
+    }
+}
+
+fn extract_feature_hex(reason: &str) -> Option<&str> {
+    let bytes = reason.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+            let start = i + 2;
+            let mut end = start;
+            while end < bytes.len() && end - start < 4 && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            if end > start {
+                return Some(&reason[i..end]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn resolve_backup_dir() -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local_app_data)
+            .join("LibreGHub")
+            .join("backups");
+    }
+    PathBuf::from("libreghub-backups")
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
