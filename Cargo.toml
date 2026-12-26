@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/domain",
     "crates/hidpp",
+    "crates/hid-windows",
     "crates/data",
     "crates/core-designsystem",
     "crates/ui",

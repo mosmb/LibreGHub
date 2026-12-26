@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 domain = { path = "../domain" }
 hidpp = { path = "../hidpp" }
+hid-windows = { path = "../hid-windows" }
 data = { path = "../data" }
 core-designsystem = { path = "../core-designsystem" }
 ui = { path = "../ui" }

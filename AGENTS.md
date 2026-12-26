@@ -43,7 +43,7 @@ Run the local check script before committing or opening a pull request:
 - Never create `.github/workflows/` or any GitHub Actions file. All verification runs locally.
 - Never push directly to `main` and never merge your own pull request.
 - Open pull requests as drafts unless explicitly instructed otherwise.
-- Keep linear history by rebasing onto `origin/main`.
+- Integrate pull requests with merge commits (`gh pr merge --merge --delete-branch`) so merged branches prune cleanly.
 - Use Conventional Commits: `type(scope): subject`.
 - Write all repository files, comments, docs, and commit messages in English.
 - Keep claims honest and include the trademark disclaimer wherever the project is introduced.

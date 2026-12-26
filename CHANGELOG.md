@@ -10,6 +10,9 @@ No release binaries exist yet. LibreGHub is Pre-V1.
 
 ### Added
 
+- Isolated native Windows HID++ transport crate (`crates/hid-windows`) with zero external dependencies, all Win32 FFI `unsafe` code confined to `win32_ffi.rs` with RAII handle guards and overlapped I/O cancellation timeouts, pure-Rust collection filtering (`VID 0x046D`, `UsagePage 0xFF00`/`0xFF43`), report-length padding/slicing, device-index probing, and sanitization helpers.
+- Read-only diagnostic CLI `libreghub-probe` (`crates/app/src/bin/libreghub-probe.rs`) supporting `--mock` and `--json`, cross-compilable to a standalone Windows `libreghub-probe.exe` via `.cargo/config.toml` and `mingw-w64`.
+- Scoped `unsafe` allowlist (only `crates/hid-windows/src/win32_ffi.rs`), `hid-windows` crate boundary rules, and optional `x86_64-pc-windows-gnu` clippy check in `scripts/pr-check.sh`.
 - Pure-Rust strictly read-only Logitech G HUB `settings.db` importer (`data::ghub_import`) with SQLite 3 B-tree and multi-page overflow chain decoding, sibling `-wal` warning detection, V1 device mapping, `ImportReport` domain models, and `ImportPreviewView` UI model.
 - Rust workspace (`domain`, `hidpp`, `data`, `core-designsystem`, `ui`, `app`) with zero external dependencies and `#![forbid(unsafe_code)]` enforced via workspace lints.
 - HID++ 2.0 protocol engine with strict 7/20/64-byte frame validation, `IRoot`/`IFeatureSet` discovery, codecs for DPI (`0x2201`/`0x2202`), polling rate up to 8 kHz (`0x8060`/`0x8061`), onboard profiles (`0x8100`) with mandatory pre-write backup, button remapping (`0x1B04`), LIGHTSYNC RGB (`0x8070`/`0x8071`), battery status (`0x1000`/`0x1004`), device name (`0x0005`), and headset sidetone (`0x8300`).
