@@ -16,12 +16,14 @@ use win32_shell::{run_shell, ShellConfig};
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut use_mock = false;
+    let mut start_minimized = false;
     let mut preview_dir: Option<String> = None;
 
     let mut idx = 0usize;
     while idx < args.len() {
         match args[idx].as_str() {
             "--mock" => use_mock = true,
+            "--minimized" => start_minimized = true,
             "--render-preview" => {
                 let Some(dir) = args.get(idx + 1) else {
                     eprintln!("Error: --render-preview requires a directory argument.");
@@ -64,7 +66,11 @@ fn main() -> ExitCode {
         WorkbenchController::new_live()
     };
 
-    match run_shell(ShellConfig::default(), &mut controller) {
+    let shell_config = ShellConfig {
+        start_minimized,
+        ..ShellConfig::default()
+    };
+    match run_shell(shell_config, &mut controller) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{err}");
@@ -78,5 +84,5 @@ fn print_help() {
         "LibreGHub v{} — native Windows Logitech G HUB alternative (Pre-V1)",
         env!("CARGO_PKG_VERSION")
     );
-    println!("Usage: libreghub [--mock] [--render-preview <dir>] [--help]");
+    println!("Usage: libreghub [--mock] [--minimized] [--render-preview <dir>] [--help]");
 }

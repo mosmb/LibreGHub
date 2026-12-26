@@ -1,9 +1,11 @@
-//! End-to-end raw-wire self-validation suite across 11 Logitech G profiles and safety scenarios.
+//! End-to-end raw-wire self-validation suite across 13 Logitech G profiles and safety scenarios.
 
-use data::InMemoryBackupStore;
+use std::fs;
+
+use data::{FileAutoSwitchStore, InMemoryAutoSwitchStore, InMemoryBackupStore};
 use domain::{
-    DeviceKind, DomainError, DpiStage, LightingConfig, LightingEffect, OnboardProfile, PollingRate,
-    RgbColor, SidetoneLevel, UsbId,
+    AppProfileRule, AutoSwitchConfig, AutoSwitchStore, DeviceKind, DomainError, DpiStage,
+    LightingConfig, LightingEffect, OnboardProfile, PollingRate, RgbColor, SidetoneLevel, UsbId,
 };
 use hid_windows::{
     classify_usb_device, RawWireFrame, VirtualHidBus, VirtualHidTransport, VirtualUsbDevice,
@@ -12,9 +14,12 @@ use hid_windows::{
 use hidpp::codec::onboard_profiles::{verify_sector_crc, OnboardMode};
 use hidpp::codec::root;
 use hidpp::{DeviceSession, FeatureId, HidTransport, ReportId};
+use win32_shell::tray_badge::{format_tray_tooltip, render_tray_icon_rgba};
+use win32_shell::{ShellCallbacks, ShellEvent};
 
 use crate::selftest::profiles;
 use crate::selftest::virtual_firmware::{VirtualDeviceFirmware, VirtualReceiverFirmware};
+use crate::workbench::WorkbenchController;
 
 /// Outcome of a single end-to-end raw-wire self-test scenario.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +41,7 @@ pub struct SelfTestScenarioResult {
 /// Aggregate result returned by [`run_wire_self_test`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfTestReport {
-    /// Ordered results for all 12 self-test scenarios.
+    /// Ordered results for all 13 self-test scenarios.
     pub scenarios: Vec<SelfTestScenarioResult>,
 }
 
@@ -109,7 +114,7 @@ struct ProbeOutcome {
     frames: usize,
 }
 
-/// Runs all 12 deterministic raw-wire virtual HID bus self-validation scenarios.
+/// Runs all 13 deterministic raw-wire virtual HID bus self-validation scenarios.
 #[must_use]
 pub fn run_wire_self_test() -> SelfTestReport {
     let entries: Vec<(&str, &str, ScenarioFn)> = vec![
@@ -172,6 +177,11 @@ pub fn run_wire_self_test() -> SelfTestReport {
             "safety-corrupt-crc-dfu-bolt-and-probe-ro",
             "Safety: corrupt CRC, forbidden feature IDs, Bolt 0xC548, full RO probe",
             scenario_safety_guards_and_ro_probe,
+        ),
+        (
+            "lot-a-auto-switch-hotplug-and-tray-badge",
+            "Lot A: auto-switch dedup/restore, RO block, store round-trip, tray badge",
+            scenario_lot_a_auto_switch_and_tray_badge,
         ),
     ];
 
@@ -1178,4 +1188,249 @@ fn scenario_safety_guards_and_ro_probe(ctx: &mut ScenarioCtx) -> Result<String, 
         "Corrupt CRC, bootloader/0xDEAD IDs, Bolt 0xC548, and 11-profile RO probe emitted 0 writes"
             .into(),
     )
+}
+
+fn scenario_lot_a_auto_switch_and_tray_badge(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let mut bus = VirtualHidBus::new();
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+        UsbId::logitech(0xC54D),
+        0x9999_0001,
+    ));
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+        UsbId::logitech(0x0AF7),
+        0x9999_0002,
+    ));
+    let ifaces = bus.enumerate_interfaces();
+    ctx.check(ifaces.len() == 2, "expected 2 virtual USB interfaces")?;
+
+    let mut rx_sl2 = VirtualReceiverFirmware::lightspeed_20b();
+    rx_sl2.attach_slot(0x01, profiles::g_pro_x_superlight_2());
+    let sl2_session = DeviceSession::new(
+        VirtualHidTransport::open(&ifaces[0], 0x01, rx_sl2).map_err(|e| e.to_string())?,
+    );
+
+    let mut rx_ro = VirtualReceiverFirmware::lightspeed_20b();
+    rx_ro.attach_slot(DIRECT_DEVICE_INDEX, profiles::g_pro_x_2_centurion_headset());
+    let ro_session = DeviceSession::new(
+        VirtualHidTransport::open(&ifaces[1], DIRECT_DEVICE_INDEX, rx_ro)
+            .map_err(|e| e.to_string())?,
+    );
+
+    let bolt_info = classify_usb_device(UsbId::logitech(0xC548));
+    ctx.check(
+        bolt_info.read_only_reason.is_some(),
+        "Bolt 0xC548 must remain read-only",
+    )?;
+
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+    controller.add_hydrated_virtual_session(sl2_session);
+    controller.add_hydrated_virtual_session(ro_session);
+    ctx.check(
+        controller.devices.len() == 2,
+        "expected SL2 and RO headset hydrated",
+    )?;
+
+    let ro_device_id = controller.devices[1].summary.id.clone();
+    let baseline_dpi = controller.devices[0]
+        .panel
+        .dpi
+        .as_ref()
+        .and_then(|d| d.current())
+        .ok_or("missing hydrated SL2 baseline DPI")?;
+    let baseline_rate = controller.devices[0]
+        .panel
+        .polling_rate
+        .unwrap_or(PollingRate::Hz1000);
+
+    let mut cfg = AutoSwitchConfig::default();
+    cfg.upsert_rule(
+        AppProfileRule::new(
+            "cs2-sl2",
+            "cs2.exe",
+            "Counter-Strike 2",
+            "g-pro-x-superlight-2",
+            None,
+            Some(DpiStage::symmetric(1, 800).map_err(|e| e.to_string())?),
+            Some(PollingRate::Hz4000),
+            None,
+            true,
+        )
+        .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    cfg.upsert_rule(
+        AppProfileRule::new(
+            "ro-block",
+            "ro-game.exe",
+            "Read-Only Guard",
+            ro_device_id.clone(),
+            None,
+            Some(DpiStage::symmetric(0, 400).map_err(|e| e.to_string())?),
+            Some(PollingRate::Hz500),
+            None,
+            true,
+        )
+        .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "libreghub-selftest-autoswitch-{}.json",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp_path);
+    let mut file_store = FileAutoSwitchStore::new(&tmp_path);
+    file_store.save_config(&cfg).map_err(|e| e.to_string())?;
+    let reloaded = file_store.load_config().map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&tmp_path);
+    ctx.check(reloaded == cfg, "FileAutoSwitchStore round-trip mismatch")?;
+
+    let mut mem_store = InMemoryAutoSwitchStore::new();
+    mem_store.save_config(&cfg).map_err(|e| e.to_string())?;
+    controller.auto_switch_config = reloaded;
+    controller.set_auto_switch_store(Box::new(mem_store));
+
+    if let Some(tx) = controller.virtual_transport_mut("g-pro-x-superlight-2") {
+        tx.clear_recorded_exchanges();
+    }
+    if let Some(tx) = controller.virtual_transport_mut(&ro_device_id) {
+        tx.clear_recorded_exchanges();
+    }
+
+    let _ = controller.handle_event(ShellEvent::ForegroundAppChanged {
+        process_name: Some(r"C:\Games\Counter-Strike\cs2.exe".to_string()),
+    });
+    ctx.check(
+        controller.active_auto_rule_id.as_deref() == Some("cs2-sl2"),
+        "expected cs2-sl2 rule active",
+    )?;
+
+    let (tx_after_match, matched_dpi_payload, matched_rate) = {
+        let tx = controller
+            .virtual_transport("g-pro-x-superlight-2")
+            .ok_or("missing SL2 virtual transport")?;
+        let slot = tx.responder().slot(0x01).ok_or("missing SL2 slot 0x01")?;
+        (
+            tx.recorded_exchanges().len(),
+            slot.last_dpi_write_payload.clone(),
+            slot.polling.as_ref().map(|p| p.current_rate),
+        )
+    };
+    let dpi_bytes = matched_dpi_payload.ok_or("missing 0x2202 write payload on cs2 match")?;
+    ctx.check(
+        u16::from_be_bytes([dpi_bytes[1], dpi_bytes[2]]) == 800,
+        "expected 0x2202 dpiX=800 on cs2 match",
+    )?;
+    ctx.check(
+        dpi_bytes[5] == 2,
+        "expected 0x2202 LOD=2 preserved on cs2 match",
+    )?;
+    ctx.check(
+        matched_rate == Some(PollingRate::Hz4000),
+        "expected 0x8061 rate=4000Hz on cs2 match",
+    )?;
+
+    let _ = controller.handle_event(ShellEvent::ForegroundAppChanged {
+        process_name: Some("cs2.exe".to_string()),
+    });
+    let tx_after_dup = controller
+        .virtual_transport("g-pro-x-superlight-2")
+        .ok_or("missing SL2 virtual transport")?
+        .recorded_exchanges()
+        .len();
+    ctx.check(
+        tx_after_dup == tx_after_match,
+        "duplicate cs2.exe emitted redundant raw TX frames",
+    )?;
+
+    let _ = controller.handle_event(ShellEvent::ForegroundAppChanged {
+        process_name: Some("explorer.exe".to_string()),
+    });
+    ctx.check(
+        controller.active_auto_rule_id.is_none(),
+        "expected active rule cleared on explorer.exe",
+    )?;
+    let (restored_dpi_payload, restored_rate) = {
+        let tx = controller
+            .virtual_transport("g-pro-x-superlight-2")
+            .ok_or("missing SL2 virtual transport")?;
+        let slot = tx.responder().slot(0x01).ok_or("missing SL2 slot 0x01")?;
+        (
+            slot.last_dpi_write_payload.clone(),
+            slot.polling.as_ref().map(|p| p.current_rate),
+        )
+    };
+    let restored_bytes = restored_dpi_payload.ok_or("missing 0x2202 restore payload")?;
+    ctx.check(
+        u16::from_be_bytes([restored_bytes[1], restored_bytes[2]]) == baseline_dpi.x,
+        "restore-on-exit did not restore baseline DPI",
+    )?;
+    ctx.check(
+        restored_rate == Some(baseline_rate),
+        "restore-on-exit did not restore baseline polling rate",
+    )?;
+
+    let ro_tx_before = controller
+        .virtual_transport(&ro_device_id)
+        .ok_or("missing RO virtual transport")?
+        .recorded_exchanges()
+        .len();
+    let _ = controller.handle_event(ShellEvent::ForegroundAppChanged {
+        process_name: Some("ro-game.exe".to_string()),
+    });
+    let (ro_tx_after, ro_writes, ro_malformed) = {
+        let tx = controller
+            .virtual_transport(&ro_device_id)
+            .ok_or("missing RO virtual transport")?;
+        (
+            tx.recorded_exchanges().len(),
+            tx.responder().total_write_commands,
+            tx.responder().malformed_requests_rejected,
+        )
+    };
+    ctx.check(
+        ro_tx_after == ro_tx_before && ro_writes == 0,
+        "auto-switch rule targeting RO device emitted raw TX frames",
+    )?;
+    ctx.check(
+        ro_malformed == 0,
+        "RO device received malformed wire requests",
+    )?;
+
+    let sl2_tx = controller
+        .virtual_transport("g-pro-x-superlight-2")
+        .ok_or("missing SL2 virtual transport")?;
+    ctx.count_frames(sl2_tx);
+    ctx.check(
+        sl2_tx.responder().malformed_requests_rejected == 0,
+        "SL2 received malformed wire requests",
+    )?;
+
+    let badge = controller.tray_badge_state();
+    ctx.check(
+        badge.battery_percent == Some(91),
+        "expected tray badge battery_percent=91",
+    )?;
+    ctx.check(
+        badge.is_read_only,
+        "expected tray badge is_read_only=true with RO headset attached",
+    )?;
+    let tooltip = format_tray_tooltip(&badge.tooltip);
+    ctx.check(
+        tooltip.contains("91%"),
+        "tray tooltip missing 91% battery reading",
+    )?;
+    let icon = render_tray_icon_rgba(&badge, 32);
+    ctx.check(
+        icon.width == 32 && icon.height == 32 && icon.pixels.len() == 32 * 32 * 4,
+        "rendered tray badge icon has invalid dimensions",
+    )?;
+    ctx.check(
+        icon.pixels.chunks_exact(4).any(|px| px[3] > 0),
+        "rendered tray badge icon is fully transparent",
+    )?;
+
+    Ok("SL2 0x2202/0x8061 match, dedup (0 extra TX), restore, RO block (0 TX), store round-trip, 32x32 tray badge verified".into())
 }

@@ -159,6 +159,12 @@ pub enum HitTarget {
     TrayOpenImport,
     /// Tray popover `Quit` button.
     TrayQuit,
+    /// Automation card master auto-switch ON/OFF toggle.
+    ToggleAutoSwitch,
+    /// Automation card rule row toggle by rule ID.
+    ToggleAutoSwitchRule(String),
+    /// Automation card `Start with Windows (tray)` ON/OFF toggle.
+    ToggleStartWithWindows,
 }
 
 /// Clickable region emitted by the renderer for pointer hit-testing.
