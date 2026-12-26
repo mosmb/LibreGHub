@@ -918,7 +918,7 @@ fn draw_device_workspace(
                 hits,
             );
             cy += 12.0 * scale;
-            let _ = draw_button_mapping_card(
+            cy = draw_button_mapping_card(
                 canvas,
                 controls_rect.x + cp,
                 cy,
@@ -957,7 +957,7 @@ fn draw_device_workspace(
                 hits,
             );
             cy += 12.0 * scale;
-            let _ = draw_key_remap_card(
+            cy = draw_key_remap_card(
                 canvas,
                 controls_rect.x + cp,
                 cy,
@@ -986,7 +986,7 @@ fn draw_device_workspace(
                 cy += 14.0 * scale;
             }
             if let Some(notice) = &device.panel.v2_notice {
-                let _ = draw_v2_notice_card(
+                cy = draw_v2_notice_card(
                     canvas,
                     controls_rect.x + cp,
                     cy,
@@ -1000,6 +1000,17 @@ fn draw_device_workspace(
             }
         }
     }
+    cy += 12.0 * scale;
+    let _ = draw_automation_card(
+        canvas,
+        controls_rect.x + cp,
+        cy,
+        cw,
+        scale,
+        theme,
+        controller,
+        hits,
+    );
     canvas.pop_clip();
     let mut clipped_hits = Vec::with_capacity(hits.len().saturating_sub(controls_hit_start));
     for mut region in hits.drain(controls_hit_start..) {
@@ -1901,6 +1912,257 @@ fn draw_sidetone_card(
         enabled,
     );
     card.bottom()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_automation_card(
+    canvas: &mut Canvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    scale: f32,
+    theme: &DesignTheme,
+    controller: &WorkbenchController,
+    hits: &mut Vec<HitRegion>,
+) -> f32 {
+    let view = controller.auto_switch_view_state();
+    let visible_rules = view.rules.len().min(4);
+    let row_h = 30.0 * scale;
+    let row_gap = 5.0 * scale;
+    let rules_h = if visible_rules == 0 {
+        26.0 * scale
+    } else {
+        visible_rules as f32 * row_h + (visible_rules.saturating_sub(1)) as f32 * row_gap
+    };
+    let card_h = 62.0 * scale + rules_h + 44.0 * scale;
+    let card = ShellRect::new(x, y, w, card_h);
+    draw_card_frame(canvas, card, scale, theme);
+
+    canvas.draw_text(
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.65, 20.0 * scale),
+        "AUTOMATION & STARTUP",
+        11.5 * scale,
+        700,
+        false,
+        to_shell_color(theme.colors.text_primary),
+        TextAlign::Left,
+        false,
+    );
+
+    let toggle_w = 50.0 * scale;
+    let toggle_h = 22.0 * scale;
+    let master_rect = ShellRect::new(
+        card.right() - toggle_w - 14.0 * scale,
+        y + 9.0 * scale,
+        toggle_w,
+        toggle_h,
+    );
+    draw_toggle_pill(canvas, master_rect, view.enabled, scale, theme);
+    hits.push(HitRegion::new(
+        master_rect,
+        HitTarget::ToggleAutoSwitch,
+        true,
+    ));
+
+    let status_y = y + 36.0 * scale;
+    canvas.fill_circle(
+        x + 18.0 * scale,
+        status_y + 9.0 * scale,
+        3.5 * scale,
+        to_shell_color(view.status_color),
+    );
+    let fg_pill_w = view.foreground_process.as_deref().map_or(0.0, |proc_name| {
+        measure_text_width(proc_name, 10.0 * scale, true) + 16.0 * scale
+    });
+    let status_w = (w
+        - 44.0 * scale
+        - if fg_pill_w > 0.0 {
+            fg_pill_w + 8.0 * scale
+        } else {
+            0.0
+        })
+    .max(40.0);
+    canvas.draw_text(
+        ShellRect::new(x + 28.0 * scale, status_y, status_w, 18.0 * scale),
+        view.status_label,
+        10.5 * scale,
+        500,
+        false,
+        to_shell_color(theme.colors.text_secondary),
+        TextAlign::Left,
+        false,
+    );
+    if let Some(proc_name) = &view.foreground_process {
+        let pr = ShellRect::new(
+            card.right() - fg_pill_w - 14.0 * scale,
+            status_y,
+            fg_pill_w,
+            18.0 * scale,
+        );
+        canvas.fill_rounded_rect(pr, 5.0 * scale, to_shell_color(theme.colors.input_well));
+        canvas.stroke_rounded_rect(pr, 5.0 * scale, 1.0, to_shell_color(theme.colors.border));
+        canvas.draw_text(
+            pr,
+            proc_name.clone(),
+            10.0 * scale,
+            500,
+            true,
+            to_shell_color(theme.colors.text_primary),
+            TextAlign::Center,
+            false,
+        );
+    }
+
+    let mut ry = y + 60.0 * scale;
+    if visible_rules == 0 {
+        canvas.draw_text(
+            ShellRect::new(x + 14.0 * scale, ry, w - 28.0 * scale, 22.0 * scale),
+            "No auto-switch rules configured",
+            10.5 * scale,
+            400,
+            false,
+            to_shell_color(theme.colors.text_tertiary),
+            TextAlign::Left,
+            false,
+        );
+    } else {
+        for rule in view.rules.iter().take(4) {
+            let rr = ShellRect::new(x + 14.0 * scale, ry, w - 28.0 * scale, row_h);
+            let bg = if rule.is_active {
+                to_shell_color(theme.colors.success_bg)
+            } else {
+                to_shell_color(theme.colors.surface_muted)
+            };
+            let bd = if rule.is_active {
+                to_shell_color(theme.colors.success_border)
+            } else {
+                to_shell_color(theme.colors.border)
+            };
+            canvas.fill_rounded_rect(rr, 7.0 * scale, bg);
+            canvas.stroke_rounded_rect(rr, 7.0 * scale, 1.0, bd);
+            canvas.fill_circle(
+                rr.x + 11.0 * scale,
+                rr.y + rr.h * 0.5,
+                3.5 * scale,
+                to_shell_color(rule.badge_color),
+            );
+            let name_txt = format!("{} ({})", rule.display_name, rule.process_name);
+            let summary_w = (rr.w * 0.44).max(70.0);
+            canvas.draw_text(
+                ShellRect::new(
+                    rr.x + 22.0 * scale,
+                    rr.y,
+                    (rr.w - summary_w - 30.0 * scale).max(40.0),
+                    rr.h,
+                ),
+                name_txt,
+                10.5 * scale,
+                600,
+                false,
+                to_shell_color(if rule.enabled {
+                    theme.colors.text_primary
+                } else {
+                    theme.colors.text_tertiary
+                }),
+                TextAlign::Left,
+                false,
+            );
+            canvas.draw_text(
+                ShellRect::new(rr.right() - summary_w - 8.0 * scale, rr.y, summary_w, rr.h),
+                rule.summary_label.clone(),
+                10.0 * scale,
+                500,
+                true,
+                to_shell_color(if rule.is_active {
+                    theme.colors.success
+                } else {
+                    theme.colors.text_secondary
+                }),
+                TextAlign::Right,
+                false,
+            );
+            hits.push(HitRegion::new(
+                rr,
+                HitTarget::ToggleAutoSwitchRule(rule.id.clone()),
+                true,
+            ));
+            ry += row_h + row_gap;
+        }
+    }
+
+    let div_y = card.bottom() - 38.0 * scale;
+    canvas.draw_hline(
+        x + 14.0 * scale,
+        div_y,
+        w - 28.0 * scale,
+        to_shell_color(theme.colors.border),
+    );
+    let startup_y = div_y + 8.0 * scale;
+    canvas.draw_text(
+        ShellRect::new(
+            x + 14.0 * scale,
+            startup_y,
+            w - toggle_w - 36.0 * scale,
+            toggle_h,
+        ),
+        "Start with Windows (tray)",
+        11.0 * scale,
+        500,
+        false,
+        to_shell_color(theme.colors.text_primary),
+        TextAlign::Left,
+        false,
+    );
+    let startup_rect = ShellRect::new(
+        card.right() - toggle_w - 14.0 * scale,
+        startup_y,
+        toggle_w,
+        toggle_h,
+    );
+    draw_toggle_pill(canvas, startup_rect, view.start_with_windows, scale, theme);
+    hits.push(HitRegion::new(
+        startup_rect,
+        HitTarget::ToggleStartWithWindows,
+        true,
+    ));
+
+    card.bottom()
+}
+
+fn draw_toggle_pill(
+    canvas: &mut Canvas,
+    rect: ShellRect,
+    on: bool,
+    scale: f32,
+    theme: &DesignTheme,
+) {
+    let (bg, bd, fg, label) = if on {
+        (
+            to_shell_color(theme.colors.accent_bg),
+            to_shell_color(theme.colors.accent),
+            to_shell_color(theme.colors.accent),
+            "ON",
+        )
+    } else {
+        (
+            to_shell_color(theme.colors.surface_muted),
+            to_shell_color(theme.colors.border_strong),
+            to_shell_color(theme.colors.text_tertiary),
+            "OFF",
+        )
+    };
+    canvas.fill_rounded_rect(rect, 6.0 * scale, bg);
+    canvas.stroke_rounded_rect(rect, 6.0 * scale, 1.0, bd);
+    canvas.draw_text(
+        rect,
+        label,
+        10.0 * scale,
+        700,
+        true,
+        fg,
+        TextAlign::Center,
+        false,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
