@@ -530,46 +530,265 @@ missing_crates = set(expected_deps) - workspace_names
 if missing_crates:
     errors.append(f"Missing expected workspace crates: {sorted(missing_crates)}")
 
-# Thin crate root (lib.rs / mod.rs) rule: only comments, attributes, mod, and use items.
-forbidden_root_item = re.compile(
-    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(fn|struct|enum|trait|impl|const|static|type|macro_rules!)\b"
-)
+def strip_rust_comments(text: str) -> str:
+    """Strip // and nested /* ... */ comments while preserving newlines and string literals."""
+    out = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    in_string = False
+    in_char = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                i += 1
+            continue
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+            elif ch == '"':
+                in_string = False
+                i += 1
+            else:
+                i += 1
+            continue
+        if in_char:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+            elif ch == "'":
+                in_char = False
+                i += 1
+            else:
+                i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "'" and (
+            (i + 2 < n and text[i + 2] == "'")
+            or (i + 1 < n and text[i + 1] == "\\")
+        ):
+            in_char = True
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def check_thin_root(root_file: pathlib.Path, source: str):
+    """Allow only comments, attributes, `mod <ident>;`, and `use ...;` in lib.rs/mod.rs."""
+    stripped = strip_rust_comments(source)
+    mod_decl_re = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;")
+    use_head_re = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?use\s+")
+    pos = 0
+    n = len(stripped)
+    while pos < n:
+        while pos < n and stripped[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        line_no = stripped.count("\n", 0, pos) + 1
+        if stripped.startswith("#![", pos) or stripped.startswith("#[", pos):
+            idx = stripped.index("[", pos)
+            depth = 1
+            idx += 1
+            while idx < n and depth > 0:
+                if stripped[idx] == "[":
+                    depth += 1
+                elif stripped[idx] == "]":
+                    depth -= 1
+                idx += 1
+            if depth != 0:
+                errors.append(f"{root_file}:{line_no}: unterminated attribute in crate/module root")
+                return
+            pos = idx
+            continue
+        mod_match = mod_decl_re.match(stripped, pos)
+        if mod_match:
+            pos = mod_match.end()
+            continue
+        use_match = use_head_re.match(stripped, pos)
+        if use_match:
+            idx = use_match.end()
+            brace_depth = 0
+            while idx < n:
+                ch = stripped[idx]
+                if ch == "{":
+                    brace_depth += 1
+                elif ch == "}":
+                    brace_depth -= 1
+                    if brace_depth < 0:
+                        errors.append(f"{root_file}:{line_no}: unexpected '}}' in use declaration")
+                        return
+                elif ch == ";" and brace_depth == 0:
+                    pos = idx + 1
+                    break
+                idx += 1
+            else:
+                errors.append(f"{root_file}:{line_no}: unterminated use declaration in crate/module root")
+                return
+            continue
+        snippet = stripped[pos:].splitlines()[0].strip()
+        errors.append(
+            f"{root_file}:{line_no}: crate/module root must only declare/re-export modules: {snippet}"
+        )
+        return
+
+
+def structural_braces_and_semi(line: str):
+    """Return (open_braces, close_braces, first_open_idx, first_semi_idx) outside literals."""
+    opens = 0
+    closes = 0
+    first_open = -1
+    first_semi = -1
+    i = 0
+    n = len(line)
+    in_string = False
+    in_char = False
+    while i < n:
+        ch = line[i]
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if in_char:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_char = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "'" and (
+            (i + 2 < n and line[i + 2] == "'")
+            or (i + 1 < n and line[i + 1] == "\\")
+        ):
+            in_char = True
+        elif ch == "{":
+            opens += 1
+            if first_open == -1:
+                first_open = i
+        elif ch == "}":
+            closes += 1
+        elif ch == ";" and first_semi == -1:
+            first_semi = i
+        i += 1
+    return opens, closes, first_open, first_semi
+
+
+def strip_leading_attrs(text: str):
+    """Strip complete leading #[...] attributes; return (remainder, has_unterminated_attr)."""
+    s = text.strip()
+    while s.startswith("#["):
+        depth = 0
+        end = -1
+        for idx, ch in enumerate(s[1:], start=1):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end = idx
+                    break
+        if end == -1:
+            return "", True
+        s = s[end + 1:].strip()
+    return s, False
+
+
+# Thin crate root (lib.rs / mod.rs) rule: allowlist of comments, attributes, `mod <ident>;`, and `use ...;`.
 for root_file in sorted(pathlib.Path("crates").rglob("*.rs")):
     if root_file.name not in ("lib.rs", "mod.rs"):
         continue
-    for line_no, line in enumerate(root_file.read_text(encoding="utf-8").splitlines(), start=1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("//") or stripped.startswith("#[") or stripped.startswith("#!["):
-            continue
-        if forbidden_root_item.match(line):
-            errors.append(f"{root_file}:{line_no}: crate/module root must only declare/re-export modules: {stripped}")
+    check_thin_root(root_file, root_file.read_text(encoding="utf-8"))
 
 # Hardware safety static guard: forbid DFU/firmware/bootloader IDs & commands and unsafe blocks in src/.
 forbidden_safety_patterns = [
-    (re.compile(r"\b0x00(?:c2|c3|d0|d1)\b", re.IGNORECASE), "DFU/firmware HID++ feature ID"),
+    (re.compile(r"\b0x[0_]*(?:c[0-3]|d[01])\b", re.IGNORECASE), "DFU/firmware HID++ feature ID"),
     (re.compile(r"\b(?:dfu_write|flash_firmware|enter_bootloader|firmware_update)\b", re.IGNORECASE), "DFU/firmware command identifier"),
     (re.compile(r"^\s*unsafe\b|\bunsafe\s*\{"), "unsafe Rust code"),
 ]
+cfg_test_re = re.compile(r"^#\[\s*cfg\s*\(\s*test\s*\)\s*\](.*)$")
 for src_file in sorted(pathlib.Path("crates").glob("*/src/**/*.rs")):
+    cleaned_source = strip_rust_comments(src_file.read_text(encoding="utf-8"))
+    pending_cfg_test = False
     in_cfg_test = False
     brace_depth = 0
-    for line_no, line in enumerate(src_file.read_text(encoding="utf-8").splitlines(), start=1):
-        stripped = line.strip()
-        if stripped.startswith("#[cfg(test)]"):
-            in_cfg_test = True
-            brace_depth = 0
+    for line_no, code in enumerate(cleaned_source.splitlines(), start=1):
+        stripped = code.strip()
+        if not stripped:
             continue
-        if in_cfg_test:
-            brace_depth += line.count("{") - line.count("}")
-            if brace_depth <= 0 and "}" in line:
+        if not in_cfg_test and not pending_cfg_test:
+            m = cfg_test_re.match(stripped)
+            if m:
+                pending_cfg_test = True
+                stripped = m.group(1).strip()
+                if not stripped:
+                    continue
+        if pending_cfg_test:
+            stripped, _ = strip_leading_attrs(stripped)
+            if not stripped:
+                continue
+            opens, closes, first_open, first_semi = structural_braces_and_semi(stripped)
+            if first_open != -1 and (first_semi == -1 or first_open < first_semi):
+                delta = opens - closes
+                if delta > 0:
+                    in_cfg_test = True
+                    brace_depth = delta
+                pending_cfg_test = False
+                continue
+            if first_semi != -1:
+                # Non-braced #[cfg(test)] item (e.g. `mod tests;` or `use foo;`) ends at `;`.
+                pending_cfg_test = False
+                trailing = stripped[first_semi + 1:].strip()
+                if not trailing:
+                    continue
+                code = trailing
+            else:
+                continue
+        elif in_cfg_test:
+            opens, closes, _, _ = structural_braces_and_semi(stripped)
+            brace_depth += opens - closes
+            if brace_depth <= 0:
                 in_cfg_test = False
-            continue
-        code = stripped.split("//", 1)[0]
-        if not code:
+                brace_depth = 0
             continue
         for pat, desc in forbidden_safety_patterns:
             if pat.search(code):
-                errors.append(f"{src_file}:{line_no}: forbidden {desc}: {code}")
+                errors.append(f"{src_file}:{line_no}: forbidden {desc}: {code.strip()}")
 
 if errors:
     for err in errors:

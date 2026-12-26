@@ -93,7 +93,7 @@ LibreGHub uses no GitHub Actions or paid CI minutes. Run all checks locally with
 ./scripts/pr-check.sh
 ```
 
-Today, `scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, and checks relative markdown links in repository documentation. Once `Cargo.toml` lands, the same script will automatically run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
+`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
 
 ## Contributing and device support
 

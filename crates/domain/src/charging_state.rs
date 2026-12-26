@@ -13,6 +13,8 @@ pub enum ChargingState {
     AlmostFull,
     /// Fully charged.
     Full,
+    /// Slow trickle recharge (HID++ status code `4`).
+    SlowRecharge,
     /// Hardware reported a charging fault.
     Error,
 }
@@ -24,6 +26,7 @@ impl fmt::Display for ChargingState {
             Self::Charging => "charging",
             Self::AlmostFull => "almost full",
             Self::Full => "full",
+            Self::SlowRecharge => "slow recharge",
             Self::Error => "error",
         };
         f.write_str(label)

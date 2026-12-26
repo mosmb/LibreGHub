@@ -125,7 +125,68 @@ fn file_stores_persist_atomically_and_reject_path_traversal() {
         .expect_err("traversal must fail");
     assert!(matches!(err, DomainError::Validation(_)));
 
+    for reserved in [
+        "CON", "con", "PRN", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt9",
+    ] {
+        assert!(
+            matches!(
+                repo.save_profile(reserved, &sample_profile()),
+                Err(DomainError::Validation(_))
+            ),
+            "expected Windows reserved name {reserved} to be rejected"
+        );
+    }
+
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn file_backup_store_preserves_both_backups_on_same_second_timestamp() {
+    let root = unique_temp_dir("backup-collision");
+    let mut backup_store = FileBackupStore::new(&root);
+
+    let first = ProfileBackup {
+        device_id: "g-pro-x-lightspeed".into(),
+        slot: 0,
+        captured_at_epoch_secs: 1_700_000_050,
+        profile: sample_profile(),
+        raw_payload_hex: "0001".into(),
+    };
+    let second = ProfileBackup {
+        device_id: "g-pro-x-lightspeed".into(),
+        slot: 0,
+        captured_at_epoch_secs: 1_700_000_050,
+        profile: sample_profile(),
+        raw_payload_hex: "0002".into(),
+    };
+    backup_store.save_backup(&first).expect("save first");
+    backup_store.save_backup(&second).expect("save second");
+
+    let backups = backup_store
+        .list_backups("g-pro-x-lightspeed")
+        .expect("list backups");
+    assert_eq!(backups.len(), 2);
+    assert_eq!(backups[0].raw_payload_hex, "0001");
+    assert_eq!(backups[1].raw_payload_hex, "0002");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn parse_json_rfc8259_escapes_control_chars_and_surrogates() {
+    assert_eq!(
+        parse_json(r#""a\bb\fc""#).expect("valid \\b and \\f"),
+        data::JsonValue::String("a\u{0008}b\u{000C}c".into())
+    );
+    assert_eq!(
+        parse_json(r#""\uD83D\uDE00""#).expect("valid surrogate pair"),
+        data::JsonValue::String("😀".into())
+    );
+    assert!(parse_json("\"bad\ncontrol\"").is_err());
+    assert!(parse_json("\"bad\u{0000}nul\"").is_err());
+    assert!(parse_json(r#""\uD83D""#).is_err());
+    assert!(parse_json(r#""\uDE00""#).is_err());
+    assert!(parse_json(r#""\uD83D\u0041""#).is_err());
 }
 
 #[test]

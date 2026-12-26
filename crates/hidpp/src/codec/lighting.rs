@@ -1,4 +1,8 @@
 //! `ColorLeds` (`0x8070`) and `RgbEffects` (`0x8071`) LIGHTSYNC RGB codec.
+//!
+//! **Prototype note:** The `0x8070` (`ColorLeds`) and `0x8071` (`RgbEffects`)
+//! byte layouts are mock-aligned prototypes and must be validated against live
+//! Windows USB captures in Unit 5 before enabling writes on real hardware.
 
 use domain::{DomainError, LightingConfig, LightingEffect};
 

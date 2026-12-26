@@ -10,6 +10,9 @@ pub const DEFAULT_SOFTWARE_ID: u8 = 0x0A;
 /// Error response marker byte emitted at feature index slot by HID++ 2.0 devices.
 pub const HIDPP_ERROR_INDEX: u8 = 0xFF;
 
+/// Error response marker byte emitted at sub-ID slot by HID++ 1.0 devices.
+pub const HIDPP10_ERROR_INDEX: u8 = 0x8F;
+
 /// A validated HID++ 2.0 frame whose length always matches its [`ReportId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HidppPacket {
@@ -158,10 +161,12 @@ impl HidppPacket {
         &self.payload
     }
 
-    /// Converts a HID++ 2.0 error response frame into [`DomainError::Protocol`].
+    /// Converts a HID++ 2.0 (`0xFF`) or HID++ 1.0 (`0x8F`) error response frame
+    /// into [`DomainError::Protocol`].
     pub fn check_error(&self) -> Result<(), DomainError> {
         if self.feature_index == HIDPP_ERROR_INDEX {
-            let code = self.payload.get(2).copied().unwrap_or(0);
+            // Wire layout: [report_id, device_idx, 0xFF, feature_idx, (fn<<4)|sw, error_code, 0x00]
+            let code = self.payload.get(1).copied().unwrap_or(0);
             let message = match code {
                 0x01 => "unknown error",
                 0x02 => "invalid argument",
@@ -173,6 +178,29 @@ impl HidppPacket {
                 0x08 => "device busy",
                 0x09 => "unsupported feature",
                 _ => "unspecified protocol error",
+            };
+            return Err(DomainError::Protocol {
+                code,
+                message: message.to_string(),
+            });
+        }
+        if self.feature_index == HIDPP10_ERROR_INDEX {
+            // Wire layout: [0x10, device_idx, 0x8F, sub_id, address, error_code, 0x00]
+            let code = self.payload.get(1).copied().unwrap_or(0);
+            let message = match code {
+                0x01 => "invalid sub-ID",
+                0x02 => "invalid address",
+                0x03 => "invalid value",
+                0x04 => "connect fail",
+                0x05 => "too many devices",
+                0x06 => "already exists",
+                0x07 => "busy",
+                0x08 => "unknown device",
+                0x09 => "device offline / resource error",
+                0x0A => "request unavailable",
+                0x0B => "invalid parameter value",
+                0x0C => "wrong PIN code",
+                _ => "unspecified HID++ 1.0 protocol error",
             };
             return Err(DomainError::Protocol {
                 code,

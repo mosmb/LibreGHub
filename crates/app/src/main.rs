@@ -2,12 +2,13 @@
 
 use core_designsystem::DesignTheme;
 use data::InMemoryBackupStore;
-use hidpp::{DeviceSession, MockTransport};
+use domain::{OnboardBackupStore, ProfileBackup};
+use hidpp::{codec::onboard_profiles, DeviceSession, FeatureId, MockTransport};
 use ui::{AppViewState, DeviceSummaryView};
 
 fn main() {
     let theme = DesignTheme::dark_default();
-    let _backup_store = InMemoryBackupStore::new();
+    let mut backup_store = InMemoryBackupStore::new();
     let mut state = AppViewState::empty(theme);
 
     let fixtures = [
@@ -22,9 +23,22 @@ fn main() {
         match session.discover() {
             Ok(features) => {
                 let feature_count = features.len();
+                let has_onboard = features.index_of(FeatureId::ONBOARD_PROFILES).is_some();
                 let fallback_name = session.device_info().name.clone();
                 let name = session.read_device_name().unwrap_or(fallback_name);
                 let battery = session.read_battery().ok();
+                if has_onboard {
+                    if let Ok((raw, profile)) = session.read_onboard_profile(0) {
+                        let backup = ProfileBackup {
+                            device_id: session.device_info().id.clone(),
+                            slot: 0,
+                            captured_at_epoch_secs: 0,
+                            profile,
+                            raw_payload_hex: onboard_profiles::to_lower_hex(&raw),
+                        };
+                        let _ = backup_store.save_backup(&backup);
+                    }
+                }
                 let summary = DeviceSummaryView::from_device(
                     session.device_info(),
                     battery,
@@ -50,5 +64,9 @@ fn main() {
             }
         }
     }
-    println!("Ready: {} mock devices discovered.", state.devices.len());
+    println!(
+        "Ready: {} mock devices discovered, {} onboard backups snapshotted.",
+        state.devices.len(),
+        backup_store.all_backups().len(),
+    );
 }

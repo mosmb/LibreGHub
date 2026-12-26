@@ -1,4 +1,8 @@
 //! `ReportRate` (`0x8060`) and `ExtendedReportRate` (`0x8061`, up to 8 kHz) codecs.
+//!
+//! **Prototype note:** The `0x8061` (`ExtendedReportRate`) byte layout is a
+//! mock-aligned prototype and must be validated against live Windows USB captures
+//! in Unit 5 before enabling writes on real hardware.
 
 use domain::{DomainError, PollingRate};
 
