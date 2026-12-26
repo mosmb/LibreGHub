@@ -10,9 +10,12 @@ use std::marker::PhantomData;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
+use crate::tray_badge::{
+    format_startup_command, format_tray_tooltip, normalize_process_basename, render_tray_icon_rgba,
+};
 use crate::types::{
-    HostMetrics, RenderedFrame, ShellAction, ShellCallbacks, ShellColor, ShellConfig, ShellEvent,
-    TextAlign, TextDrawCmd, WindowKind,
+    FrameBuffer, HostMetrics, RenderedFrame, ShellAction, ShellCallbacks, ShellColor, ShellConfig,
+    ShellEvent, TextAlign, TextDrawCmd, TrayBadgeState, WindowKind,
 };
 
 type Bool = i32;
@@ -32,7 +35,15 @@ type Hfont = isize;
 type Hmenu = isize;
 type Hgdiobj = isize;
 type Handle = isize;
+type Hkey = isize;
+type Hwineventhook = isize;
+type Hdevnotify = isize;
 type Dword = u32;
+type WinEventProc = unsafe extern "system" fn(Hwineventhook, Dword, Hwnd, i32, i32, Dword, Dword);
+
+thread_local! {
+    static FOREGROUND_NOTIFY_HWND: Cell<Hwnd> = const { Cell::new(0) };
+}
 
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 const DWMWA_USE_IMMUTABLE_DARK_MODE: Dword = 20;
@@ -73,20 +84,24 @@ const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_DEVICECHANGE: u32 = 0x0219;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APP: u32 = 0x8000;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+const WM_APP_FOREGROUND_CHANGED: u32 = WM_APP + 2;
 
 const WA_INACTIVE: usize = 0;
 
 const TRAY_ICON_ID: u32 = 1;
 const NIM_ADD: Dword = 0x0000_0000;
+const NIM_MODIFY: Dword = 0x0000_0001;
 const NIM_DELETE: Dword = 0x0000_0002;
 const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
 const NIF_TIP: u32 = 0x0000_0004;
 
 const MF_STRING: u32 = 0x0000_0000;
+const MF_CHECKED: u32 = 0x0000_0008;
 const MF_SEPARATOR: u32 = 0x0000_0800;
 const TPM_RIGHTBUTTON: u32 = 0x0002;
 const TPM_BOTTOMALIGN: u32 = 0x0020;
@@ -94,8 +109,41 @@ const TPM_BOTTOMALIGN: u32 = 0x0020;
 const MENU_ID_OPEN: usize = 1001;
 const MENU_ID_IMPORT: usize = 1002;
 const MENU_ID_QUIT: usize = 1003;
+const MENU_ID_TOGGLE_STARTUP: usize = 1004;
 const TIMER_ANIMATION_ID: usize = 1;
 const TIMER_ANIMATION_MS: u32 = 50;
+const TIMER_USB_DEBOUNCE_ID: usize = 2;
+const TIMER_USB_DEBOUNCE_MS: u32 = 400;
+const TIMER_BATTERY_REFRESH_ID: usize = 3;
+const TIMER_BATTERY_REFRESH_MS: u32 = 60_000;
+
+const EVENT_SYSTEM_FOREGROUND: Dword = 0x0003;
+const WINEVENT_OUTOFCONTEXT: Dword = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: Dword = 0x0002;
+const PROCESS_QUERY_LIMITED_INFORMATION: Dword = 0x1000;
+
+const DBT_DEVTYP_DEVICEINTERFACE: Dword = 5;
+const DBT_DEVICEARRIVAL: Wparam = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: Wparam = 0x8004;
+const DBT_DEVNODES_CHANGED: Wparam = 0x0007;
+const DEVICE_NOTIFY_WINDOW_HANDLE: Dword = 0;
+
+const GUID_DEVINTERFACE_HID: Guid = Guid {
+    data1: 0x4D1E_55B2,
+    data2: 0xF16F,
+    data3: 0x11CF,
+    data4: [0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30],
+};
+
+const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as usize as isize;
+const KEY_QUERY_VALUE: Dword = 0x0001;
+const KEY_SET_VALUE: Dword = 0x0002;
+const REG_SZ: Dword = 1;
+const ERROR_SUCCESS: i32 = 0;
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+const ERROR_INSUFFICIENT_BUFFER: Dword = 122;
+const STARTUP_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_VALUE_NAME: &str = "LibreGHub";
 
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
@@ -232,6 +280,15 @@ struct Guid {
 }
 
 #[repr(C)]
+struct DevBroadcastDeviceInterfaceW {
+    dbcc_size: Dword,
+    dbcc_devicetype: Dword,
+    dbcc_reserved: Dword,
+    dbcc_classguid: Guid,
+    dbcc_name: [u16; 1],
+}
+
+#[repr(C)]
 struct NotifyIconDataW {
     cb_size: Dword,
     h_wnd: Hwnd,
@@ -302,6 +359,7 @@ const _: () = {
     assert!(size_of::<OpenFileNameW>() == 152);
     assert!(size_of::<ProcessMemoryCounters>() == 72);
     assert!(size_of::<MinMaxInfo>() == 40);
+    assert!(size_of::<DevBroadcastDeviceInterfaceW>() == 32);
 };
 
 #[link(name = "user32")]
@@ -401,6 +459,25 @@ extern "system" {
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
     fn ReleaseCapture() -> Bool;
     fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+    fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Bool;
+    fn SetWinEventHook(
+        event_min: Dword,
+        event_max: Dword,
+        hmod_win_event_proc: Hinstance,
+        pfn_win_event_proc: WinEventProc,
+        id_process: Dword,
+        id_thread: Dword,
+        dw_flags: Dword,
+    ) -> Hwineventhook;
+    fn UnhookWinEvent(h_win_event_hook: Hwineventhook) -> Bool;
+    fn GetForegroundWindow() -> Hwnd;
+    fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut Dword) -> Dword;
+    fn RegisterDeviceNotificationW(
+        h_recipient: Hwnd,
+        notification_filter: *const c_void,
+        flags: Dword,
+    ) -> Hdevnotify;
+    fn UnregisterDeviceNotification(handle: Hdevnotify) -> Bool;
 }
 
 #[link(name = "gdi32")]
@@ -458,12 +535,55 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
+    fn GetModuleFileNameW(h_module: Hinstance, lp_filename: *mut u16, n_size: Dword) -> Dword;
     fn GetCurrentProcess() -> Handle;
+    fn OpenProcess(
+        dw_desired_access: Dword,
+        b_inherit_handle: Bool,
+        dw_process_id: Dword,
+    ) -> Handle;
+    fn QueryFullProcessImageNameW(
+        h_process: Handle,
+        dw_flags: Dword,
+        lp_exe_name: *mut u16,
+        lpdw_size: *mut Dword,
+    ) -> Bool;
+    fn CloseHandle(h_object: Handle) -> Bool;
+    fn GetLastError() -> Dword;
     fn K32GetProcessMemoryInfo(
         process: Handle,
         ppsmem_counters: *mut ProcessMemoryCounters,
         cb: Dword,
     ) -> Bool;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegOpenKeyExW(
+        h_key: Hkey,
+        lp_sub_key: *const u16,
+        ul_options: Dword,
+        sam_desired: Dword,
+        phk_result: *mut Hkey,
+    ) -> i32;
+    fn RegQueryValueExW(
+        h_key: Hkey,
+        lp_value_name: *const u16,
+        lp_reserved: *mut Dword,
+        lp_type: *mut Dword,
+        lp_data: *mut u8,
+        lpcb_data: *mut Dword,
+    ) -> i32;
+    fn RegSetValueExW(
+        h_key: Hkey,
+        lp_value_name: *const u16,
+        reserved: Dword,
+        dw_type: Dword,
+        lp_data: *const u8,
+        cb_data: Dword,
+    ) -> i32;
+    fn RegDeleteValueW(h_key: Hkey, lp_value_name: *const u16) -> i32;
+    fn RegCloseKey(h_key: Hkey) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -553,6 +673,63 @@ impl Drop for MenuGuard {
             // SAFETY: destroys the popup menu created by CreatePopupMenu.
             unsafe {
                 DestroyMenu(self.0);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+struct OwnedWinEventHook(Hwineventhook);
+
+impl Drop for OwnedWinEventHook {
+    fn drop(&mut self) {
+        FOREGROUND_NOTIFY_HWND.with(|cell| cell.set(0));
+        if self.0 != 0 {
+            // SAFETY: unhooks the out-of-context WinEvent hook installed on this thread.
+            unsafe {
+                UnhookWinEvent(self.0);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+struct OwnedDeviceNotification(Hdevnotify);
+
+impl Drop for OwnedDeviceNotification {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: unregisters the device notification handle before its HWND is destroyed.
+            unsafe {
+                UnregisterDeviceNotification(self.0);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+struct OwnedKernelHandle(Handle);
+
+impl Drop for OwnedKernelHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: closes the kernel handle returned by OpenProcess.
+            unsafe {
+                CloseHandle(self.0);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+struct OwnedRegKey(Hkey);
+
+impl Drop for OwnedRegKey {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: closes the registry key opened by RegOpenKeyExW.
+            unsafe {
+                RegCloseKey(self.0);
             }
             self.0 = 0;
         }
@@ -655,6 +832,8 @@ struct ShellRuntime<'a> {
     main_class_registered: bool,
     pop_class_registered: bool,
     _app_icon: Option<IconGuard>,
+    win_event_hook: Option<OwnedWinEventHook>,
+    device_notify: Option<OwnedDeviceNotification>,
     _marker: PhantomData<Box<ShellState<'a>>>,
 }
 
@@ -671,6 +850,8 @@ impl<'a> ShellRuntime<'a> {
 
 impl Drop for ShellRuntime<'_> {
     fn drop(&mut self) {
+        self.win_event_hook = None;
+        self.device_notify = None;
         if self.tray_active && self.tray_hwnd != 0 {
             // SAFETY: NotifyIconDataW is plain-old-data and zero is a valid initial state.
             let mut nid: NotifyIconDataW = unsafe { zeroed() };
@@ -684,9 +865,11 @@ impl Drop for ShellRuntime<'_> {
             self.tray_active = false;
         }
         if self.main_hwnd != 0 {
-            // SAFETY: stops the animation timer before tearing down the main window.
+            // SAFETY: stops all timers before tearing down the main window.
             unsafe {
                 KillTimer(self.main_hwnd, TIMER_ANIMATION_ID);
+                KillTimer(self.main_hwnd, TIMER_USB_DEBOUNCE_ID);
+                KillTimer(self.main_hwnd, TIMER_BATTERY_REFRESH_ID);
             }
         }
         for hwnd in [self.popover_hwnd, self.main_hwnd] {
@@ -731,6 +914,10 @@ struct ShellState<'a> {
     config: ShellConfig,
     main_hwnd: Cell<Hwnd>,
     popover_hwnd: Cell<Hwnd>,
+    tray_active: Cell<bool>,
+    current_tray_icon: RefCell<Option<IconGuard>>,
+    last_tray_badge: RefCell<Option<TrayBadgeState>>,
+    last_foreground_process: RefCell<Option<String>>,
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -866,6 +1053,358 @@ fn create_app_icon() -> Option<IconGuard> {
         None
     } else {
         Some(IconGuard(hicon))
+    }
+}
+
+fn create_hicon_from_rgba(fb: &FrameBuffer) -> Option<IconGuard> {
+    let w = i32::try_from(fb.width).ok()?;
+    let h = i32::try_from(fb.height).ok()?;
+    let expected = (fb.width as usize)
+        .checked_mul(fb.height as usize)?
+        .checked_mul(4)?;
+    if w <= 0 || h <= 0 || fb.pixels.len() < expected {
+        return None;
+    }
+
+    // SAFETY: GetDC(0) returns the screen DC released by HdcReleaseGuard.
+    let screen_dc = unsafe { GetDC(0) };
+    let _screen_guard = HdcReleaseGuard {
+        hwnd: 0,
+        hdc: screen_dc,
+    };
+
+    let bmi = BitmapInfo {
+        bmi_header: BitmapInfoHeader {
+            bi_size: size_of::<BitmapInfoHeader>() as Dword,
+            bi_width: w,
+            bi_height: -h,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: BI_RGB,
+            ..BitmapInfoHeader::default()
+        },
+        bmi_colors: [0],
+    };
+
+    let mut bits_ptr: *mut c_void = null_mut();
+    // SAFETY: `bmi` describes a 32-bit top-down BGRA DIB section.
+    let color_bmp =
+        unsafe { CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, 0, 0) };
+    if color_bmp == 0 || bits_ptr.is_null() {
+        return None;
+    }
+    let _color_guard = GdiObjGuard(color_bmp);
+
+    // SAFETY: CreateDIBSection allocated `expected` writable bytes valid until `color_bmp` drops.
+    let dst = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), expected) };
+    let mut i = 0usize;
+    while i + 3 < expected {
+        dst[i] = fb.pixels[i + 2];
+        dst[i + 1] = fb.pixels[i + 1];
+        dst[i + 2] = fb.pixels[i];
+        dst[i + 3] = fb.pixels[i + 3];
+        i += 4;
+    }
+
+    let mask_stride = (fb.width as usize).div_ceil(16) * 2;
+    let mask_bytes = vec![0u8; mask_stride * (fb.height as usize)];
+    // SAFETY: `mask_bytes` holds `h` word-aligned 1-bpp rows initialized to zero for alpha blending.
+    let mask_bmp = unsafe { CreateBitmap(w, h, 1, 1, mask_bytes.as_ptr().cast::<c_void>()) };
+    if mask_bmp == 0 {
+        return None;
+    }
+    let _mask_guard = GdiObjGuard(mask_bmp);
+
+    let info = IconInfo {
+        f_icon: 1,
+        x_hotspot: 0,
+        y_hotspot: 0,
+        hbm_mask: mask_bmp,
+        hbm_color: color_bmp,
+    };
+    // SAFETY: both bitmaps stay live until CreateIconIndirect returns; the returned HICON copies them.
+    let hicon = unsafe { CreateIconIndirect(&info) };
+    if hicon == 0 {
+        None
+    } else {
+        Some(IconGuard(hicon))
+    }
+}
+
+fn sync_tray_badge(state: &ShellState<'_>) {
+    if !state.tray_active.get() {
+        return;
+    }
+    let main_hwnd = state.main_hwnd.get();
+    if main_hwnd == 0 {
+        return;
+    }
+    let Some(badge) = state
+        .callbacks
+        .try_borrow()
+        .ok()
+        .map(|cb| cb.tray_badge_state())
+    else {
+        return;
+    };
+    let unchanged = state
+        .last_tray_badge
+        .try_borrow()
+        .ok()
+        .is_some_and(|prev| prev.as_ref() == Some(&badge));
+    if unchanged {
+        return;
+    }
+
+    let fb = render_tray_icon_rgba(&badge, 32);
+    let new_icon = create_hicon_from_rgba(&fb);
+    let tooltip = format_tray_tooltip(&badge.tooltip);
+
+    // SAFETY: NotifyIconDataW is plain-old-data and zero is a valid initial state.
+    let mut nid: NotifyIconDataW = unsafe { zeroed() };
+    nid.cb_size = size_of::<NotifyIconDataW>() as Dword;
+    nid.h_wnd = main_hwnd;
+    nid.u_id = TRAY_ICON_ID;
+    nid.u_flags = NIF_TIP;
+    if let Some(ref icon) = new_icon {
+        nid.u_flags |= NIF_ICON;
+        nid.h_icon = icon.0;
+    }
+    write_utf16_fixed(&mut nid.sz_tip, &tooltip);
+
+    // SAFETY: `main_hwnd` owns the registered tray icon and `new_icon` remains live during the call.
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
+    if let Some(icon) = new_icon {
+        if let Ok(mut slot) = state.current_tray_icon.try_borrow_mut() {
+            *slot = Some(icon);
+        }
+    }
+    if let Ok(mut prev) = state.last_tray_badge.try_borrow_mut() {
+        *prev = Some(badge);
+    }
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: Hwineventhook,
+    _event: Dword,
+    hwnd: Hwnd,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: Dword,
+    _dwms_event_time: Dword,
+) {
+    let target = FOREGROUND_NOTIFY_HWND.with(Cell::get);
+    if target != 0 {
+        // SAFETY: only reads a thread-local HWND and posts asynchronously without borrowing ShellState.
+        unsafe {
+            PostMessageW(target, WM_APP_FOREGROUND_CHANGED, hwnd as Wparam, 0);
+        }
+    }
+}
+
+fn resolve_foreground_process(hwnd: Hwnd) -> Option<String> {
+    if hwnd == 0 {
+        return None;
+    }
+    let mut pid: Dword = 0;
+    // SAFETY: `hwnd` is checked non-zero and `pid` is valid writable memory.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: opens process with limited query rights; handle is released by OwnedKernelHandle.
+    let raw_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw_handle == 0 {
+        return None;
+    }
+    let _handle = OwnedKernelHandle(raw_handle);
+
+    let mut cap = 1024usize;
+    while cap <= 32_768 {
+        let mut buf = vec![0u16; cap];
+        let mut len = cap as Dword;
+        // SAFETY: `buf` holds `len` writable UTF-16 elements for the duration of the call.
+        let ok = unsafe { QueryFullProcessImageNameW(raw_handle, 0, buf.as_mut_ptr(), &mut len) };
+        if ok != 0 {
+            let path = String::from_utf16(&buf[..(len as usize).min(buf.len())]).ok()?;
+            return normalize_process_basename(&path);
+        }
+        // SAFETY: reads the thread-local error code from the failed Win32 call above.
+        if unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER && cap < 32_768 {
+            cap = (cap * 2).min(32_768);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn handle_foreground_changed(state: &ShellState<'_>, fg_hwnd: Hwnd) {
+    // SAFETY: queries current foreground window when the posted message carried w_param == 0.
+    let hwnd = if fg_hwnd != 0 {
+        fg_hwnd
+    } else {
+        unsafe { GetForegroundWindow() }
+    };
+    let process_name = resolve_foreground_process(hwnd);
+    let changed = {
+        let Ok(mut last) = state.last_foreground_process.try_borrow_mut() else {
+            return;
+        };
+        if *last == process_name {
+            false
+        } else {
+            *last = process_name.clone();
+            true
+        }
+    };
+    if changed {
+        let action = dispatch_event(state, ShellEvent::ForegroundAppChanged { process_name });
+        execute_action(state, action);
+    }
+}
+
+fn current_exe_path() -> Result<String, String> {
+    let mut cap = 512usize;
+    while cap <= 32_768 {
+        let mut buf = vec![0u16; cap];
+        // SAFETY: null module handle requests the current executable path into `buf`.
+        let len = unsafe { GetModuleFileNameW(0, buf.as_mut_ptr(), cap as Dword) } as usize;
+        if len == 0 {
+            return Err("GetModuleFileNameW failed.".to_string());
+        }
+        if len < cap {
+            return String::from_utf16(&buf[..len])
+                .map_err(|_| "Executable path is not valid UTF-16.".to_string());
+        }
+        if cap == 32_768 {
+            break;
+        }
+        cap = (cap * 2).min(32_768);
+    }
+    Err("Executable path exceeded maximum buffer length.".to_string())
+}
+
+/// Queries whether the `LibreGHub` value exists and is non-empty in the user `Run` key.
+pub(crate) fn query_start_with_windows() -> bool {
+    let subkey = to_wide_null(STARTUP_RUN_SUBKEY);
+    let value_name = to_wide_null(STARTUP_VALUE_NAME);
+    let mut raw_key: Hkey = 0;
+    // SAFETY: `subkey` is null-terminated and `raw_key` receives a handle wrapped in OwnedRegKey.
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut raw_key,
+        )
+    };
+    if open_status != ERROR_SUCCESS || raw_key == 0 {
+        return false;
+    }
+    let _key = OwnedRegKey(raw_key);
+
+    let mut val_type: Dword = 0;
+    let mut byte_len: Dword = 0;
+    // SAFETY: null data pointer requests the value type and required byte length only.
+    let size_status = unsafe {
+        RegQueryValueExW(
+            raw_key,
+            value_name.as_ptr(),
+            null_mut(),
+            &mut val_type,
+            null_mut(),
+            &mut byte_len,
+        )
+    };
+    if size_status != ERROR_SUCCESS || val_type != REG_SZ || byte_len < 2 {
+        return false;
+    }
+
+    let mut bytes = vec![0u8; byte_len as usize];
+    // SAFETY: `bytes` holds `byte_len` writable bytes for the registry value read.
+    let read_status = unsafe {
+        RegQueryValueExW(
+            raw_key,
+            value_name.as_ptr(),
+            null_mut(),
+            &mut val_type,
+            bytes.as_mut_ptr(),
+            &mut byte_len,
+        )
+    };
+    if read_status != ERROR_SUCCESS || val_type != REG_SZ {
+        return false;
+    }
+    let used = (byte_len as usize).min(bytes.len());
+    let units: Vec<u16> = bytes[..used]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let nul_pos = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    String::from_utf16(&units[..nul_pos]).is_ok_and(|s| !s.trim().is_empty())
+}
+
+/// Writes or removes the `LibreGHub` minimized startup entry in `HKCU\...\Run`.
+pub(crate) fn set_start_with_windows(enabled: bool) -> Result<(), String> {
+    let subkey = to_wide_null(STARTUP_RUN_SUBKEY);
+    let value_name = to_wide_null(STARTUP_VALUE_NAME);
+    let mut raw_key: Hkey = 0;
+    // SAFETY: `subkey` is null-terminated and `raw_key` is owned by OwnedRegKey.
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut raw_key,
+        )
+    };
+    if open_status != ERROR_SUCCESS || raw_key == 0 {
+        if !enabled && open_status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        return Err(format!("RegOpenKeyExW failed with code {open_status}."));
+    }
+    let _key = OwnedRegKey(raw_key);
+
+    if enabled {
+        let exe_path = current_exe_path()?;
+        let cmd = format_startup_command(&exe_path)?;
+        let wide = to_wide_null(&cmd);
+        let mut bytes = Vec::with_capacity(wide.len() * 2);
+        for unit in wide {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        // SAFETY: `value_name` is null-terminated and `bytes` holds NUL-terminated UTF-16LE REG_SZ data.
+        let status = unsafe {
+            RegSetValueExW(
+                raw_key,
+                value_name.as_ptr(),
+                0,
+                REG_SZ,
+                bytes.as_ptr(),
+                bytes.len() as Dword,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("RegSetValueExW failed with code {status}."));
+        }
+        Ok(())
+    } else {
+        // SAFETY: `value_name` is null-terminated for RegDeleteValueW.
+        let status = unsafe { RegDeleteValueW(raw_key, value_name.as_ptr()) };
+        if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("RegDeleteValueW failed with code {status}."))
+        }
     }
 }
 
@@ -1051,7 +1590,7 @@ fn position_and_show_popover(state: &ShellState<'_>) {
     }
 }
 
-fn show_tray_context_menu(hwnd: Hwnd) {
+fn show_tray_context_menu(hwnd: Hwnd, startup_checked: bool) {
     let menu = unsafe { CreatePopupMenu() };
     if menu == 0 {
         return;
@@ -1059,10 +1598,18 @@ fn show_tray_context_menu(hwnd: Hwnd) {
     let _menu_guard = MenuGuard(menu);
     let open_lbl = to_wide_null("Open LibreGHub");
     let import_lbl = to_wide_null("Import G HUB...");
+    let startup_lbl = to_wide_null("Start with Windows");
     let quit_lbl = to_wide_null("Quit");
+    let startup_flags = MF_STRING | if startup_checked { MF_CHECKED } else { 0 };
     unsafe {
         AppendMenuW(menu, MF_STRING, MENU_ID_OPEN, open_lbl.as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_ID_IMPORT, import_lbl.as_ptr());
+        AppendMenuW(
+            menu,
+            startup_flags,
+            MENU_ID_TOGGLE_STARTUP,
+            startup_lbl.as_ptr(),
+        );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, MENU_ID_QUIT, quit_lbl.as_ptr());
     }
@@ -1095,39 +1642,51 @@ fn execute_action(state: &ShellState<'_>, action: ShellAction) {
     match action {
         ShellAction::None => {}
         // SAFETY: no RefCell borrows are held across Win32 calls below.
-        ShellAction::Redraw => unsafe {
-            if main_hwnd != 0 {
-                InvalidateRect(main_hwnd, null(), 0);
-            }
-            if popover_hwnd != 0 && IsWindowVisible(popover_hwnd) != 0 {
-                InvalidateRect(popover_hwnd, null(), 0);
-            }
-        },
-        ShellAction::ShowMain => unsafe {
-            if popover_hwnd != 0 {
-                ShowWindow(popover_hwnd, SW_HIDE);
-            }
-            if main_hwnd != 0 {
-                ShowWindow(main_hwnd, SW_RESTORE);
-                ShowWindow(main_hwnd, SW_SHOW);
-                SetForegroundWindow(main_hwnd);
-                InvalidateRect(main_hwnd, null(), 0);
-            }
-        },
-        ShellAction::HideMain => unsafe {
-            if main_hwnd != 0 {
-                ShowWindow(main_hwnd, SW_HIDE);
-            }
-        },
-        ShellAction::TogglePopover => unsafe {
-            if popover_hwnd != 0 {
-                if IsWindowVisible(popover_hwnd) != 0 {
-                    ShowWindow(popover_hwnd, SW_HIDE);
-                } else {
-                    position_and_show_popover(state);
+        ShellAction::Redraw => {
+            unsafe {
+                if main_hwnd != 0 {
+                    InvalidateRect(main_hwnd, null(), 0);
+                }
+                if popover_hwnd != 0 && IsWindowVisible(popover_hwnd) != 0 {
+                    InvalidateRect(popover_hwnd, null(), 0);
                 }
             }
-        },
+            sync_tray_badge(state);
+        }
+        ShellAction::ShowMain => {
+            unsafe {
+                if popover_hwnd != 0 {
+                    ShowWindow(popover_hwnd, SW_HIDE);
+                }
+                if main_hwnd != 0 {
+                    ShowWindow(main_hwnd, SW_RESTORE);
+                    ShowWindow(main_hwnd, SW_SHOW);
+                    SetForegroundWindow(main_hwnd);
+                    InvalidateRect(main_hwnd, null(), 0);
+                }
+            }
+            sync_tray_badge(state);
+        }
+        ShellAction::HideMain => {
+            unsafe {
+                if main_hwnd != 0 {
+                    ShowWindow(main_hwnd, SW_HIDE);
+                }
+            }
+            sync_tray_badge(state);
+        }
+        ShellAction::TogglePopover => {
+            unsafe {
+                if popover_hwnd != 0 {
+                    if IsWindowVisible(popover_hwnd) != 0 {
+                        ShowWindow(popover_hwnd, SW_HIDE);
+                    } else {
+                        position_and_show_popover(state);
+                    }
+                }
+            }
+            sync_tray_badge(state);
+        }
         ShellAction::HidePopover => unsafe {
             if popover_hwnd != 0 {
                 ShowWindow(popover_hwnd, SW_HIDE);
@@ -1156,12 +1715,22 @@ unsafe extern "system" fn main_wnd_proc(
     w_param: Wparam,
     l_param: Lparam,
 ) -> Lresult {
-    if msg == WM_TRAY_CALLBACK && ((l_param as u32) & 0xFFFF) == WM_RBUTTONUP {
-        show_tray_context_menu(hwnd);
-        return 0;
-    }
     // SAFETY: GWLP_USERDATA is either 0 or points to a live boxed ShellState owned by ShellRuntime.
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ShellState<'_>;
+    if msg == WM_TRAY_CALLBACK && ((l_param as u32) & 0xFFFF) == WM_RBUTTONUP {
+        let startup_checked = if ptr.is_null() {
+            false
+        } else {
+            // SAFETY: shared reference only; RefCell borrow finishes before TrackPopupMenu.
+            unsafe { &*ptr }
+                .callbacks
+                .try_borrow()
+                .ok()
+                .is_some_and(|cb| cb.startup_enabled())
+        };
+        show_tray_context_menu(hwnd, startup_checked);
+        return 0;
+    }
     if ptr.is_null() {
         // SAFETY: fallback to default Win32 window procedure when no ShellState is attached.
         return unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) };
@@ -1289,7 +1858,35 @@ unsafe extern "system" fn main_wnd_proc(
             if w_param == TIMER_ANIMATION_ID && !is_reduced_motion_enabled() {
                 let action = dispatch_event(state, ShellEvent::TimerTick);
                 execute_action(state, action);
+            } else if w_param == TIMER_USB_DEBOUNCE_ID {
+                // SAFETY: clears the one-shot debounce timer before dispatching topology change.
+                unsafe {
+                    KillTimer(hwnd, TIMER_USB_DEBOUNCE_ID);
+                }
+                let action = dispatch_event(state, ShellEvent::UsbTopologyChanged);
+                execute_action(state, action);
+                sync_tray_badge(state);
+            } else if w_param == TIMER_BATTERY_REFRESH_ID {
+                let action = dispatch_event(state, ShellEvent::BatteryRefreshTick);
+                execute_action(state, action);
+                sync_tray_badge(state);
             }
+            0
+        }
+        WM_DEVICECHANGE => {
+            if matches!(
+                w_param,
+                DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE | DBT_DEVNODES_CHANGED
+            ) {
+                // SAFETY: resets the 400 ms debounce timer for rapid USB plug/unplug bursts.
+                unsafe {
+                    SetTimer(hwnd, TIMER_USB_DEBOUNCE_ID, TIMER_USB_DEBOUNCE_MS, null());
+                }
+            }
+            1
+        }
+        WM_APP_FOREGROUND_CHANGED => {
+            handle_foreground_changed(state, w_param as Hwnd);
             0
         }
         WM_TRAY_CALLBACK => {
@@ -1305,6 +1902,7 @@ unsafe extern "system" fn main_wnd_proc(
             let ev = match id {
                 MENU_ID_OPEN => Some(ShellEvent::TrayMenuOpen),
                 MENU_ID_IMPORT => Some(ShellEvent::TrayMenuImport),
+                MENU_ID_TOGGLE_STARTUP => Some(ShellEvent::TrayMenuToggleStartup),
                 MENU_ID_QUIT => Some(ShellEvent::TrayMenuQuit),
                 _ => None,
             };
@@ -1320,9 +1918,11 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_DESTROY => {
-            // SAFETY: stop animation timer and signal the message loop to exit.
+            // SAFETY: stop all timers and signal the message loop to exit.
             unsafe {
                 KillTimer(hwnd, TIMER_ANIMATION_ID);
+                KillTimer(hwnd, TIMER_USB_DEBOUNCE_ID);
+                KillTimer(hwnd, TIMER_BATTERY_REFRESH_ID);
                 PostQuitMessage(0);
             }
             0
@@ -1417,6 +2017,7 @@ pub(crate) fn run_win32_shell(
     let default_height = config.default_height;
     let popover_width = config.popover_width;
     let popover_height = config.popover_height;
+    let start_minimized = config.start_minimized;
 
     let state = Box::new(ShellState {
         callbacks: RefCell::new(callbacks),
@@ -1425,6 +2026,10 @@ pub(crate) fn run_win32_shell(
         config,
         main_hwnd: Cell::new(0),
         popover_hwnd: Cell::new(0),
+        tray_active: Cell::new(false),
+        current_tray_icon: RefCell::new(None),
+        last_tray_badge: RefCell::new(None),
+        last_foreground_process: RefCell::new(None),
     });
 
     let mut runtime = ShellRuntime {
@@ -1439,6 +2044,8 @@ pub(crate) fn run_win32_shell(
         main_class_registered: false,
         pop_class_registered: false,
         _app_icon: app_icon,
+        win_event_hook: None,
+        device_notify: None,
         _marker: PhantomData,
     };
 
@@ -1582,12 +2189,63 @@ pub(crate) fn run_win32_shell(
     let tray_ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
     runtime.tray_hwnd = main_hwnd;
     runtime.tray_active = tray_ok != 0;
+    if let Some(st) = runtime.state() {
+        st.tray_active.set(runtime.tray_active);
+        sync_tray_badge(st);
+    }
+
+    FOREGROUND_NOTIFY_HWND.with(|cell| cell.set(main_hwnd));
+    // SAFETY: installs an out-of-context foreground hook skipping our own process.
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            0,
+            win_event_proc,
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if hook != 0 {
+        runtime.win_event_hook = Some(OwnedWinEventHook(hook));
+    } else {
+        FOREGROUND_NOTIFY_HWND.with(|cell| cell.set(0));
+    }
+
+    let filter = DevBroadcastDeviceInterfaceW {
+        dbcc_size: size_of::<DevBroadcastDeviceInterfaceW>() as Dword,
+        dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE,
+        dbcc_reserved: 0,
+        dbcc_classguid: GUID_DEVINTERFACE_HID,
+        dbcc_name: [0],
+    };
+    // SAFETY: `filter` matches DEV_BROADCAST_DEVICEINTERFACE_W for HID device arrivals/removals.
+    let dev_notify = unsafe {
+        RegisterDeviceNotificationW(
+            main_hwnd,
+            (&filter as *const DevBroadcastDeviceInterfaceW).cast::<c_void>(),
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+    };
+    if dev_notify != 0 {
+        runtime.device_notify = Some(OwnedDeviceNotification(dev_notify));
+    }
 
     // SAFETY: `main_hwnd` is live with `GWLP_USERDATA` initialized.
     unsafe {
         SetTimer(main_hwnd, TIMER_ANIMATION_ID, TIMER_ANIMATION_MS, null());
-        ShowWindow(main_hwnd, SW_SHOW);
-        UpdateWindow(main_hwnd);
+        SetTimer(
+            main_hwnd,
+            TIMER_BATTERY_REFRESH_ID,
+            TIMER_BATTERY_REFRESH_MS,
+            null(),
+        );
+        if !start_minimized {
+            ShowWindow(main_hwnd, SW_SHOW);
+            UpdateWindow(main_hwnd);
+        }
+        PostMessageW(main_hwnd, WM_APP_FOREGROUND_CHANGED, 0, 0);
     }
 
     // SAFETY: Msg is plain-old-data and zero is a valid initial state.

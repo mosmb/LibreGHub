@@ -186,8 +186,35 @@ pub enum WindowKind {
     TrayPopover,
 }
 
+/// Dynamic System Tray badge state supplied by the application controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayBadgeState {
+    /// Active wireless battery percentage (`0..=100`), or `None` when no battery reading exists.
+    pub battery_percent: Option<u8>,
+    /// Whether the active device is currently charging.
+    pub is_charging: bool,
+    /// Whether the shell should show the amber read-only safety indicator.
+    pub is_read_only: bool,
+    /// Accent color used for the battery progress bar or fallback emblem.
+    pub accent_color: ShellColor,
+    /// Tooltip text displayed on hover over the tray icon.
+    pub tooltip: String,
+}
+
+impl Default for TrayBadgeState {
+    fn default() -> Self {
+        Self {
+            battery_percent: None,
+            is_charging: false,
+            is_read_only: false,
+            accent_color: ShellColor::rgb(56, 189, 248),
+            tooltip: "LibreGHub".to_string(),
+        }
+    }
+}
+
 /// Input and lifecycle events forwarded from the OS shell into the controller.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ShellEvent {
     /// Primary pointer button pressed inside `window` (physical pixels).
     PointerDown {
@@ -249,6 +276,17 @@ pub enum ShellEvent {
     TimerTick,
     /// Tray popover lost keyboard focus.
     FocusLostPopover,
+    /// Foreground application process basename changed (`None` if inaccessible or unavailable).
+    ForegroundAppChanged {
+        /// Normalized lowercase executable basename (e.g. `game.exe`).
+        process_name: Option<String>,
+    },
+    /// Debounced USB HID device topology change notification arrived.
+    UsbTopologyChanged,
+    /// Periodic 60-second battery refresh timer fired.
+    BatteryRefreshTick,
+    /// Context menu item: `Start with Windows`.
+    TrayMenuToggleStartup,
 }
 
 /// Action requested by the controller in response to a [`ShellEvent`].
@@ -310,6 +348,8 @@ pub struct ShellConfig {
     pub popover_width: u32,
     /// Fixed tray popover logical height (`340`).
     pub popover_height: u32,
+    /// Start hidden in the System Tray without showing the main window.
+    pub start_minimized: bool,
 }
 
 impl Default for ShellConfig {
@@ -322,6 +362,7 @@ impl Default for ShellConfig {
             min_height: 560,
             popover_width: 352,
             popover_height: 360,
+            start_minimized: false,
         }
     }
 }
@@ -343,5 +384,15 @@ pub trait ShellCallbacks {
     /// Returns desired popover height in logical pixels based on current connected device count.
     fn desired_popover_height(&self) -> u32 {
         360
+    }
+
+    /// Returns the desired System Tray icon badge state and hover tooltip.
+    fn tray_badge_state(&self) -> TrayBadgeState {
+        TrayBadgeState::default()
+    }
+
+    /// Returns whether launch-at-login (`Start with Windows`) is currently enabled.
+    fn startup_enabled(&self) -> bool {
+        false
     }
 }
