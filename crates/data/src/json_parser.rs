@@ -4,7 +4,7 @@ use domain::DomainError;
 
 use crate::JsonValue;
 
-const MAX_DEPTH: usize = 32;
+const MAX_DEPTH: usize = 64;
 
 /// Parses a UTF-8 JSON document into a [`JsonValue`].
 pub fn parse_json(input: &str) -> Result<JsonValue, DomainError> {
@@ -77,7 +77,7 @@ impl<'a> Parser<'a> {
                 self.consume_literal(b"null")?;
                 Ok(JsonValue::Null)
             }
-            Some(b'-' | b'0'..=b'9') => self.parse_int(),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
             other => Err(DomainError::Storage(format!(
                 "unexpected JSON token {:?} at byte {}",
                 other, self.pos
@@ -98,26 +98,80 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_int(&mut self) -> Result<JsonValue, DomainError> {
+    fn parse_number(&mut self) -> Result<JsonValue, DomainError> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        let digits_start = self.pos;
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.pos += 1;
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(DomainError::Storage(format!(
+                        "leading zero in JSON number at byte {start}"
+                    )));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while let Some(b'0'..=b'9') = self.peek() {
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                return Err(DomainError::Storage(format!(
+                    "invalid number at byte {start}"
+                )));
+            }
         }
-        if self.pos == digits_start {
+
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            let frac_start = self.pos;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(DomainError::Storage(format!(
+                    "missing fractional digits in number at byte {start}"
+                )));
+            }
+        }
+
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(DomainError::Storage(format!(
+                    "missing exponent digits in number at byte {start}"
+                )));
+            }
+        }
+
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| DomainError::Storage("invalid UTF-8 in number".into()))?;
+        if !is_float {
+            if let Ok(int_val) = slice.parse::<i64>() {
+                return Ok(JsonValue::Int(int_val));
+            }
+        }
+        let float_val = slice
+            .parse::<f64>()
+            .map_err(|_| DomainError::Storage(format!("number out of range: {slice}")))?;
+        if !float_val.is_finite() {
             return Err(DomainError::Storage(format!(
-                "invalid integer at byte {start}"
+                "non-finite JSON number: {slice}"
             )));
         }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| DomainError::Storage("invalid UTF-8 in integer".into()))?;
-        let value = slice
-            .parse::<i64>()
-            .map_err(|_| DomainError::Storage(format!("integer out of range: {slice}")))?;
-        Ok(JsonValue::Int(value))
+        Ok(JsonValue::Float(float_val))
     }
 
     fn parse_hex4(&mut self) -> Result<u16, DomainError> {

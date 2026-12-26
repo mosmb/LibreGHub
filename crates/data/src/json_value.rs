@@ -9,6 +9,8 @@ pub enum JsonValue {
     Bool(bool),
     /// JSON integer number.
     Int(i64),
+    /// JSON floating-point number.
+    Float(f64),
     /// JSON UTF-8 string.
     String(String),
     /// JSON array.
@@ -41,6 +43,16 @@ impl JsonValue {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns the numeric value as `f64` for [`JsonValue::Int`] or [`JsonValue::Float`].
+    #[must_use]
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Int(v) => Some(*v as f64),
+            Self::Float(v) => Some(*v),
             _ => None,
         }
     }

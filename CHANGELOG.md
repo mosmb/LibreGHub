@@ -10,6 +10,7 @@ No release binaries exist yet. LibreGHub is Pre-V1.
 
 ### Added
 
+- Pure-Rust strictly read-only Logitech G HUB `settings.db` importer (`data::ghub_import`) with SQLite 3 B-tree and multi-page overflow chain decoding, sibling `-wal` warning detection, V1 device mapping, `ImportReport` domain models, and `ImportPreviewView` UI model.
 - Rust workspace (`domain`, `hidpp`, `data`, `core-designsystem`, `ui`, `app`) with zero external dependencies and `#![forbid(unsafe_code)]` enforced via workspace lints.
 - HID++ 2.0 protocol engine with strict 7/20/64-byte frame validation, `IRoot`/`IFeatureSet` discovery, codecs for DPI (`0x2201`/`0x2202`), polling rate up to 8 kHz (`0x8060`/`0x8061`), onboard profiles (`0x8100`) with mandatory pre-write backup, button remapping (`0x1B04`), LIGHTSYNC RGB (`0x8070`/`0x8071`), battery status (`0x1000`/`0x1004`), device name (`0x0005`), and headset sidetone (`0x8300`).
 - Built-in device catalog and deterministic mock HID++ 2.0 transport fixtures for Logitech G PRO X LIGHTSPEED, G915 X LIGHTSPEED TKL, and G PRO X headset.
