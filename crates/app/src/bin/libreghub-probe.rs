@@ -6,6 +6,7 @@
 use std::env;
 use std::process::ExitCode;
 
+use app::selftest::{run_wire_self_test, SelfTestReport};
 use data::{serialize_json, JsonValue};
 use domain::{PollingRate, SidetoneLevel};
 use hid_windows::{redact_sensitive_text, sanitize_device_label, WindowsHidTransport};
@@ -81,11 +82,13 @@ struct ProbeReport {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut use_mock = false;
+    let mut use_self_test = false;
     let mut as_json = false;
 
     for arg in &args {
         match arg.as_str() {
             "--mock" => use_mock = true,
+            "--self-test" => use_self_test = true,
             "--json" => as_json = true,
             "--help" | "-h" => {
                 print_help();
@@ -97,6 +100,20 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+
+    if use_self_test {
+        let report = run_wire_self_test();
+        if as_json {
+            print!("{}", format_self_test_json(&report));
+        } else {
+            print!("{}", format_self_test_text(&report));
+        }
+        return if report.all_passed() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
     let report = if use_mock {
@@ -118,12 +135,77 @@ fn print_help() {
     println!("libreghub-probe (read-only HID++ 2.0 diagnostic)");
     println!();
     println!("USAGE:");
-    println!("  libreghub-probe [--mock] [--json]");
+    println!("  libreghub-probe [--mock | --self-test] [--json]");
     println!();
     println!("FLAGS:");
-    println!("  --mock   Inspect the 3 built-in mock devices instead of live USB HID.");
-    println!("  --json   Emit shareable JSON with serial numbers and usernames omitted.");
-    println!("  --help   Show this help message.");
+    println!("  --mock       Inspect the 3 built-in mock devices instead of live USB HID.");
+    println!("  --self-test  Run all 12 raw-wire virtual HID bus self-validation scenarios.");
+    println!("  --json       Emit shareable JSON with serial numbers and usernames omitted.");
+    println!("  --help       Show this help message.");
+}
+
+fn format_self_test_text(report: &SelfTestReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "LibreGHub Raw-Wire Self-Test ({}/{} passed, {} frames, {} checks)\n",
+        report.passed_count(),
+        report.scenarios.len(),
+        report.total_frames_exchanged(),
+        report.total_checks_passed(),
+    ));
+    for scenario in &report.scenarios {
+        let status = if scenario.passed { "PASS" } else { "FAIL" };
+        out.push_str(&format!(
+            "  [{status}] {} ({} frames, {} checks) - {}\n",
+            scenario.id, scenario.frames_exchanged, scenario.checks_passed, scenario.detail
+        ));
+    }
+    out
+}
+
+fn format_self_test_json(report: &SelfTestReport) -> String {
+    let scenarios = report
+        .scenarios
+        .iter()
+        .map(|s| {
+            JsonValue::Object(vec![
+                ("id".into(), JsonValue::String(s.id.clone())),
+                ("title".into(), JsonValue::String(s.title.clone())),
+                ("passed".into(), JsonValue::Bool(s.passed)),
+                (
+                    "frames_exchanged".into(),
+                    JsonValue::Int(s.frames_exchanged as i64),
+                ),
+                (
+                    "checks_passed".into(),
+                    JsonValue::Int(s.checks_passed as i64),
+                ),
+                ("detail".into(), JsonValue::String(s.detail.clone())),
+            ])
+        })
+        .collect();
+    let root = JsonValue::Object(vec![
+        ("mode".into(), JsonValue::String("self-test".into())),
+        ("all_passed".into(), JsonValue::Bool(report.all_passed())),
+        (
+            "passed_count".into(),
+            JsonValue::Int(report.passed_count() as i64),
+        ),
+        (
+            "total_scenarios".into(),
+            JsonValue::Int(report.scenarios.len() as i64),
+        ),
+        (
+            "total_frames_exchanged".into(),
+            JsonValue::Int(report.total_frames_exchanged() as i64),
+        ),
+        (
+            "total_checks_passed".into(),
+            JsonValue::Int(report.total_checks_passed() as i64),
+        ),
+        ("scenarios".into(), JsonValue::Array(scenarios)),
+    ]);
+    serialize_json(&root)
 }
 
 fn run_mock_probe() -> ProbeReport {
