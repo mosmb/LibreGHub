@@ -31,7 +31,7 @@ For the full repository gate (required before opening or merging a PR):
 mac ./scripts/pr-check.sh
 ```
 
-Note: `mac` rewrites `/data/OpenBot/Shared/...` paths to the macOS host automatically, whereas `/tmp` is not shared between the Linux container and macOS. Always place `SCRATCH_DIR` under `/data/OpenBot/Shared/` when both sides touch it.
+Note: `mac` only rewrites the working directory and standalone arguments starting with `/data/OpenBot/Shared` (or `/data/workspace`) to the macOS host — it does not rewrite `/data/...` paths embedded inside `mac bash -lc '...'` strings or `--flag=/data/...` arguments. `/tmp` is not shared between the Linux container and macOS, so always place `SCRATCH_DIR` under `/data/OpenBot/Shared/` and pass paths as standalone arguments.
 
 `libreghub-cli` and `libreghub-probe` are short-lived CLI processes; run each command directly in its own invocation. Do not launch `libreghub` without `--render-preview <dir>` on macOS because `win32-shell` returns an unsupported-platform error outside Windows.
 

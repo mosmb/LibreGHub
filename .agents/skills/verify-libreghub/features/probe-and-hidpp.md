@@ -28,7 +28,7 @@ Preconditions:
 - **Run raw-wire self-test (text).** Verify human-readable output. Run `mac cargo run --quiet --bin libreghub-probe -- --self-test`. Exit code is `0`; prints 14 `[PASS]` lines.
 - **Inspect mock probe report (JSON).** Verify redacted read-only device reporting. Run `mac cargo run --quiet --bin libreghub-probe -- --mock --json > "$PROOF_DIR/probe-mock.json"`. Exit code is `0`; JSON reports `"mode": "mock"`, `"read_only": true`, and 3 devices with feature tables and capability metadata.
 - **Verify mutual exclusion.** Pass both flags. Run `mac cargo run --quiet --bin libreghub-probe -- --mock --self-test; echo "exit=$?"`. Exits non-zero with `Error: --mock and --self-test are mutually exclusive.` on stderr.
-- **Run protocol and virtual bus unit tests.** Run `mac cargo test -p hidpp -p hid-windows -p app --test selftest_tests`. Exit code is `0`; golden wire specs, protocol safety tests, virtual bus tests, and self-test integration tests all pass.
+- **Run protocol and virtual bus unit tests.** Run `mac cargo test -p hidpp -p hid-windows && mac cargo test -p app --test selftest_tests`. Exit code is `0`; golden wire specs, protocol safety tests, virtual bus tests, and self-test integration tests all pass.
 - **Live USB probe (Windows-only check).** On Windows 10/11 x64 with a Logitech G USB peripheral attached, run `libreghub-probe --json`. On macOS this path is `verified-unreachable`; `WindowsHidTransport::enumerate_interfaces()` returns an unsupported-platform error and reports `interfaces_found: 0`.
 
 ## Gotchas
