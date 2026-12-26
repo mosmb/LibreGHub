@@ -2,7 +2,7 @@
 
 use domain::{
     BatteryStatus, ConnectionMode, DeviceCapability, DeviceKind, DomainError, DpiStage,
-    LightingConfig, LightingEffect, PollingRate, SidetoneLevel, UsbId,
+    LightingConfig, LightingEffect, PerKeyLightingFrame, PollingRate, SidetoneLevel, UsbId,
 };
 use hid_windows::{redact_sensitive_text, sanitize_device_label, WindowsHidTransport};
 use hidpp::{
@@ -89,6 +89,13 @@ pub trait CliBackend {
 
     /// Sets headset microphone sidetone level on device at `index`.
     fn set_sidetone(&mut self, index: usize, level: SidetoneLevel) -> Result<(), DomainError>;
+
+    /// Applies a live RAM-only `0x8081` per-key RGB lighting frame on device at `index`.
+    fn set_per_key_lighting(
+        &mut self,
+        index: usize,
+        frame: &PerKeyLightingFrame,
+    ) -> Result<(), DomainError>;
 }
 
 struct ManagedSession<T: HidTransport> {
@@ -397,6 +404,20 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
             .map_err(sanitize_domain_error)?;
         entry.snapshot.sidetone = Some(level);
         self.sync_snapshot(index);
+        Ok(())
+    }
+
+    fn set_per_key_lighting(
+        &mut self,
+        index: usize,
+        frame: &PerKeyLightingFrame,
+    ) -> Result<(), DomainError> {
+        let entry = self.entry_mut(index)?;
+        Self::ensure_writable(entry)?;
+        entry
+            .session
+            .set_per_key_lighting(frame)
+            .map_err(sanitize_domain_error)?;
         Ok(())
     }
 }

@@ -12,7 +12,8 @@ use domain::{
     normalize_process_name, AppProfileRule, AutoSwitchConfig, AutoSwitchStore, BatteryStatus,
     ButtonAction, ButtonMapping, ChargingState, DeviceCapability, DeviceKind, DomainError,
     DpiConfig, DpiStage, ImportReport, ImportWarning, LightingConfig, LightingEffect,
-    OnboardBackupStore, OnboardProfile, PollingRate, ProfileBackup, RgbColor, SidetoneLevel,
+    OnboardBackupStore, OnboardProfile, PerKeyLightingFrame, PerKeyPreset, PollingRate,
+    ProfileBackup, RgbColor, SidetoneLevel,
 };
 use hid_windows::{VirtualHidTransport, WindowsHidTransport};
 use hidpp::{
@@ -103,6 +104,14 @@ impl DeviceBackend {
             Self::Mock(s) => s.set_lighting(config),
             Self::Live(s) => s.set_lighting(config),
             Self::Virtual(s) => s.set_lighting(config),
+        }
+    }
+
+    fn set_per_key_lighting(&mut self, frame: &PerKeyLightingFrame) -> Result<(), DomainError> {
+        match self {
+            Self::Mock(s) => s.set_per_key_lighting(frame),
+            Self::Live(s) => s.set_per_key_lighting(frame),
+            Self::Virtual(s) => s.set_per_key_lighting(frame),
         }
     }
 
@@ -1365,6 +1374,60 @@ impl WorkbenchController {
                     };
                     if let Ok(cfg) = LightingConfig::new(zone_id, effect, b) {
                         let _ = dev.panel.set_lighting(vec![cfg]);
+                    }
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SelectPerKeyPreset(preset) => {
+                let theme = self.theme;
+                if let Some(dev) = self.active_device_mut() {
+                    if dev.panel.is_read_only || !dev.panel.supports_per_key_rgb {
+                        return ShellAction::Redraw;
+                    }
+                    if !dev.backend.has_feature(FeatureId::PER_KEY_LIGHTING) {
+                        return ShellAction::Redraw;
+                    }
+                    let accent = current_lighting_color(&dev.panel.lighting);
+                    let base = if preset == PerKeyPreset::Off {
+                        RgbColor::new(0, 0, 0)
+                    } else {
+                        RgbColor::new(0x10, 0x14, 0x20)
+                    };
+                    let brightness = if preset == PerKeyPreset::Off {
+                        0
+                    } else {
+                        dev.panel
+                            .lighting
+                            .first()
+                            .map(|z| z.brightness)
+                            .filter(|&b| b > 0)
+                            .unwrap_or(65)
+                    };
+                    match PerKeyLightingFrame::from_preset(preset, accent, base, brightness) {
+                        Ok(frame) => match dev.backend.set_per_key_lighting(&frame) {
+                            Ok(()) => {
+                                let _ = dev.panel.set_per_key_preset(preset);
+                                if !dev.panel.is_read_only {
+                                    dev.panel.safety_banner = None;
+                                }
+                            }
+                            Err(err) => {
+                                dev.panel.safety_banner = Some(SafetyBanner {
+                                    severity: BannerSeverity::Error,
+                                    title: "Per-key RGB update failed".to_string(),
+                                    detail: err.to_string(),
+                                    accent_color: theme.colors.danger,
+                                });
+                            }
+                        },
+                        Err(err) => {
+                            dev.panel.safety_banner = Some(SafetyBanner {
+                                severity: BannerSeverity::Error,
+                                title: "Per-key RGB update failed".to_string(),
+                                detail: err.to_string(),
+                                accent_color: theme.colors.danger,
+                            });
+                        }
                     }
                 }
                 ShellAction::Redraw

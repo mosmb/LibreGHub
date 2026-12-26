@@ -1,6 +1,6 @@
 //! Workbench layout constants, interactive hit targets, and hardware schematic maps.
 
-use domain::PollingRate;
+use domain::{PerKeyPreset, PollingRate};
 use win32_shell::ShellRect;
 
 /// Logical 96-DPI default desktop window width (`SPEC.md` Section 2.1).
@@ -106,6 +106,8 @@ pub enum HitTarget {
     SelectTklKey(usize),
     /// Select a LIGHTSYNC RGB lighting mode (`0=Solid, 1=Breathing, 2=ColorCycle, 3=Off`).
     SelectLightingMode(u8),
+    /// Select a `0x8081` per-key RGB preset pill.
+    SelectPerKeyPreset(PerKeyPreset),
     /// Select one of the 7 preset LIGHTSYNC color swatches.
     SelectLightingSwatch(usize),
     /// Interactive RGB brightness slider track (`0..=100`).

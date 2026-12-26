@@ -3,13 +3,14 @@
 use core_designsystem::DesignTheme;
 use domain::{
     ButtonMapping, DeviceCapability, DeviceInfo, DeviceKind, DomainError, DpiConfig, DpiStage,
-    LightingConfig, LightingEffect, OnboardProfile, PollingRate, RgbColor, SidetoneLevel,
+    LightingConfig, LightingEffect, OnboardProfile, PerKeyPreset, PollingRate, RgbColor,
+    SidetoneLevel,
 };
 
 use crate::{BannerSeverity, CommitBarState, SafetyBanner, V2ScopeNotice};
 
 /// Editable presentation state backing the Workbench device controls pane.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlPanelState {
     /// Selected device identifier.
     pub device_id: Option<String>,
@@ -39,6 +40,10 @@ pub struct ControlPanelState {
     pub high_speed_polling_supported: bool,
     /// Whether the device declares RGB/LIGHTSYNC lighting support.
     pub supports_rgb_lighting: bool,
+    /// Whether the device declares `0x8081` per-key RGB lighting support.
+    pub supports_per_key_rgb: bool,
+    /// Currently active `0x8081` per-key RGB layout preset.
+    pub per_key_preset: PerKeyPreset,
     /// Whether the device declares native USB HID headset sidetone support.
     pub supports_sidetone: bool,
     /// Whether hardware writes are fail-closed into read-only mode.
@@ -80,6 +85,7 @@ impl ControlPanelState {
         let supports_polling_rate = info.supports(DeviceCapability::PollingRate);
         let high_speed_polling_supported = info.supports(DeviceCapability::HighSpeedPolling);
         let supports_rgb_lighting = info.supports(DeviceCapability::RgbLighting);
+        let supports_per_key_rgb = info.supports(DeviceCapability::PerKeyRgb);
         let supports_sidetone = info.supports(DeviceCapability::HeadsetSidetone);
         let effective_reason = read_only_reason.or_else(|| info.read_only_reason.clone());
         let is_read_only = effective_reason.is_some();
@@ -133,6 +139,8 @@ impl ControlPanelState {
             supports_polling_rate,
             high_speed_polling_supported,
             supports_rgb_lighting,
+            supports_per_key_rgb,
+            per_key_preset: PerKeyPreset::Off,
             supports_sidetone,
             is_read_only,
             read_only_reason: effective_reason,
@@ -338,6 +346,18 @@ impl ControlPanelState {
             updated.push(next);
         }
         self.set_lighting(updated)
+    }
+
+    /// Updates the active `0x8081` per-key RGB layout preset when writable and supported.
+    pub fn set_per_key_preset(&mut self, preset: PerKeyPreset) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_per_key_rgb {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support per-key RGB (0x8081)".to_string(),
+            ));
+        }
+        self.per_key_preset = preset;
+        Ok(())
     }
 
     /// Inserts or replaces a button/key mapping for the active profile when writable.
@@ -550,5 +570,43 @@ impl ControlPanelState {
         } else {
             CommitBarState::Synced
         };
+    }
+}
+
+impl Default for ControlPanelState {
+    fn default() -> Self {
+        Self {
+            device_id: None,
+            device_kind: None,
+            slots: Vec::new(),
+            active_slot: 0,
+            dpi: None,
+            polling_rate: None,
+            lighting: Vec::new(),
+            button_mappings: Vec::new(),
+            sidetone: None,
+            supports_onboard_profiles: false,
+            supports_dpi: false,
+            supports_polling_rate: false,
+            high_speed_polling_supported: false,
+            supports_rgb_lighting: false,
+            supports_per_key_rgb: false,
+            per_key_preset: PerKeyPreset::Off,
+            supports_sidetone: false,
+            is_read_only: false,
+            read_only_reason: None,
+            is_dirty: false,
+            last_backup_label: None,
+            commit_bar: CommitBarState::default(),
+            v2_notice: None,
+            safety_banner: None,
+            committed_slots: Vec::new(),
+            committed_active_slot: 0,
+            committed_dpi: None,
+            committed_polling_rate: None,
+            committed_lighting: Vec::new(),
+            committed_button_mappings: Vec::new(),
+            committed_sidetone: None,
+        }
     }
 }

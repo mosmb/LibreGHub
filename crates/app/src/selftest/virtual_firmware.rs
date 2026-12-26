@@ -174,6 +174,12 @@ pub struct VirtualDeviceFirmware {
     pub lighting_sw_control_active: bool,
     /// Raw payload bytes of the most recent lighting effect write.
     pub last_lighting_write: Option<Vec<u8>>,
+    /// Volatile staging buffer for `0x8081` per-key RGB updates awaiting fn `0x07` commit.
+    pub per_key_staging: BTreeMap<u8, (u8, u8, u8)>,
+    /// Committed volatile RAM LED color map for `0x8081` per-key RGB.
+    pub per_key_leds: BTreeMap<u8, (u8, u8, u8)>,
+    /// Number of `0x8081` fn `0x07` commits processed.
+    pub per_key_commit_count: usize,
     /// Optional onboard profiles specification (`0x8100`).
     pub onboard: Option<VirtualOnboardSpec>,
     /// Pending staged flash write `(sector, offset, expected_count, bytes)`.
@@ -392,6 +398,9 @@ impl VirtualReceiverFirmware {
             }
             FeatureId::RGB_EFFECTS => {
                 handle_lighting_8071(dev, fn_id, params, &mut wrote, &mut malformed)
+            }
+            FeatureId::PER_KEY_LIGHTING => {
+                handle_per_key_lighting_8081(dev, fn_id, params, &mut wrote, &mut malformed)
             }
             FeatureId::ONBOARD_PROFILES => handle_onboard_8100(
                 dev,
@@ -977,6 +986,86 @@ fn handle_lighting_8071(
             dev.lighting_sw_control_active = true;
             *wrote = true;
             Ok(vec![0x01, 0x03, 0x05])
+        }
+        _ => Err(0x07),
+    }
+}
+
+fn handle_per_key_lighting_8081(
+    dev: &mut VirtualDeviceFirmware,
+    fn_id: u8,
+    params: &[u8],
+    wrote: &mut bool,
+    malformed: &mut bool,
+) -> Result<Vec<u8>, u8> {
+    if dev.feature_index_of(FeatureId::PER_KEY_LIGHTING).is_none() {
+        return Err(0x09);
+    }
+    match fn_id {
+        0x01 => {
+            if params.len() < 16 {
+                *malformed = true;
+                return Err(0x02);
+            }
+            let mut updates = Vec::with_capacity(4);
+            for slot in 0..4 {
+                let base = slot * 4;
+                let key_code = params[base];
+                if key_code == 0xFF {
+                    break;
+                }
+                if key_code == 0x00 {
+                    *malformed = true;
+                    return Err(0x02);
+                }
+                updates.push((
+                    key_code,
+                    (params[base + 1], params[base + 2], params[base + 3]),
+                ));
+            }
+            if updates.is_empty() {
+                *malformed = true;
+                return Err(0x02);
+            }
+            for (key_code, color) in updates {
+                dev.per_key_staging.insert(key_code, color);
+            }
+            *wrote = true;
+            Ok(params[..16].to_vec())
+        }
+        0x06 => {
+            if params.len() < 16 {
+                *malformed = true;
+                return Err(0x02);
+            }
+            let color = (params[0], params[1], params[2]);
+            let mut keys = Vec::with_capacity(13);
+            for &key_code in &params[3..16] {
+                if key_code == 0xFF {
+                    break;
+                }
+                if key_code == 0x00 {
+                    *malformed = true;
+                    return Err(0x02);
+                }
+                keys.push(key_code);
+            }
+            if keys.is_empty() {
+                *malformed = true;
+                return Err(0x02);
+            }
+            for key_code in keys {
+                dev.per_key_staging.insert(key_code, color);
+            }
+            *wrote = true;
+            Ok(params[..16].to_vec())
+        }
+        0x07 => {
+            let pending = std::mem::take(&mut dev.per_key_staging);
+            dev.per_key_leds.extend(pending);
+            dev.per_key_commit_count += 1;
+            *wrote = true;
+            Ok(Vec::new())
         }
         _ => Err(0x07),
     }
