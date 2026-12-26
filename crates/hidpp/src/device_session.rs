@@ -3,7 +3,7 @@
 use domain::{
     BatteryStatus, ButtonMapping, ConnectionMode, DeviceCapability, DeviceInfo, DeviceKind,
     DomainError, DpiConfig, DpiStage, LightingConfig, OnboardBackupStore, OnboardProfile,
-    PollingRate, ProfileBackup, SidetoneLevel,
+    PerKeyLightingFrame, PollingRate, ProfileBackup, SidetoneLevel,
 };
 
 use crate::codec::device_info::DeviceHardwareIdentity;
@@ -12,8 +12,8 @@ use crate::codec::dpi::ExtendedDpiCapabilities;
 use crate::codec::lighting::{LightingEffectInfo, LightingZoneInfo};
 use crate::codec::onboard_profiles::{OnboardMode, OnboardProfilesDescription};
 use crate::codec::{
-    battery, controls, device_info, device_name, dpi, lighting, onboard_profiles, polling_rate,
-    root, sidetone,
+    battery, controls, device_info, device_name, dpi, lighting, onboard_profiles, per_key_lighting,
+    polling_rate, root, sidetone,
 };
 use crate::packet::DEFAULT_SOFTWARE_ID;
 use crate::{
@@ -886,6 +886,35 @@ impl<T: HidTransport> DeviceSession<T> {
         Ok(())
     }
 
+    /// Returns `true` when the discovered feature table exposes `0x8081` (`PerKeyLightingV2`).
+    #[must_use]
+    pub fn supports_per_key_lighting(&self) -> bool {
+        self.features
+            .index_of(FeatureId::PER_KEY_LIGHTING)
+            .is_some()
+    }
+
+    /// Applies per-key RGB LED colors via `0x8081` (`PerKeyLightingV2`, RAM-only).
+    ///
+    /// Enforces the read-only latch first (`0` TX if read-only), encodes and validates
+    /// all frames before emitting any packet, sends `0x8071` software-control pre-flight
+    /// once when `0x8071` is present, and never touches `0x8100`.
+    pub fn set_per_key_lighting(&mut self, frame: &PerKeyLightingFrame) -> Result<(), DomainError> {
+        let idx = self.require_writable_feature_index(FeatureId::PER_KEY_LIGHTING)?;
+        let dev_idx = self.transport.device_index();
+        let packets = per_key_lighting::encode_per_key_frame_8081(dev_idx, idx, frame)?;
+        if let Some(rgb_idx) = self.features.index_of(FeatureId::RGB_EFFECTS) {
+            let sw_resp =
+                self.exchange_checked(&lighting::encode_set_sw_control_8071(dev_idx, rgb_idx)?)?;
+            sw_resp.check_error()?;
+        }
+        for pkt in &packets {
+            let resp = self.exchange_checked(pkt)?;
+            resp.check_error()?;
+        }
+        Ok(())
+    }
+
     /// Reads native headset sidetone level via `0x8300` (`0..=100` scale).
     pub fn read_sidetone(&mut self) -> Result<SidetoneLevel, DomainError> {
         let idx = self.require_feature_index(FeatureId::SIDETONE)?;
@@ -1021,6 +1050,9 @@ fn derive_capabilities(features: &FeatureTable) -> Vec<DeviceCapability> {
         || features.index_of(FeatureId::RGB_EFFECTS).is_some()
     {
         push_unique(DeviceCapability::RgbLighting);
+    }
+    if features.index_of(FeatureId::PER_KEY_LIGHTING).is_some() {
+        push_unique(DeviceCapability::PerKeyRgb);
     }
     if features.index_of(FeatureId::BATTERY_STATUS).is_some()
         || features.index_of(FeatureId::BATTERY_VOLTAGE).is_some()

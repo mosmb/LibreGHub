@@ -1011,6 +1011,7 @@ fn keyboard_wireless_caps() -> Vec<DeviceCapability> {
         DeviceCapability::OnboardProfiles,
         DeviceCapability::ProgrammableControls,
         DeviceCapability::RgbLighting,
+        DeviceCapability::PerKeyRgb,
         DeviceCapability::BatteryStatus,
     ]
 }
@@ -1020,6 +1021,7 @@ fn keyboard_wired_caps() -> Vec<DeviceCapability> {
         DeviceCapability::OnboardProfiles,
         DeviceCapability::ProgrammableControls,
         DeviceCapability::RgbLighting,
+        DeviceCapability::PerKeyRgb,
     ]
 }
 

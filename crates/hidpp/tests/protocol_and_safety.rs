@@ -1,11 +1,13 @@
 //! Integration tests covering HID++ 2.0 protocol codecs, priority devices, and safety invariants.
 
 use domain::{
-    ButtonAction, ButtonMapping, DomainError, DpiConfig, DpiStage, LightingConfig, LightingEffect,
-    OnboardBackupStore, OnboardProfile, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UsbId,
+    ButtonAction, ButtonMapping, DeviceCapability, DomainError, DpiConfig, DpiStage, KeyLedColor,
+    LightingConfig, LightingEffect, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame,
+    PerKeyPreset, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UsbId,
 };
 use hidpp::{
-    DeviceCatalog, DeviceSession, FeatureId, HidppPacket, MockTransport, ProtocolVersion, ReportId,
+    DeviceCatalog, DeviceSession, FeatureId, FeatureSafetyPolicy, HidppPacket, MockTransport,
+    ProtocolVersion, ReportId,
 };
 
 #[derive(Default)]
@@ -587,4 +589,185 @@ fn battery_status_1000_maps_almost_full_and_slow_recharge_per_spec() {
             .charging_state,
         domain::ChargingState::SlowRecharge
     );
+}
+
+#[test]
+fn per_key_lighting_8081_session_preflight_zero_8100_and_safety() {
+    assert!(FeatureSafetyPolicy::is_readable(
+        FeatureId::PER_KEY_LIGHTING
+    ));
+    assert!(FeatureSafetyPolicy::is_writable(
+        FeatureId::PER_KEY_LIGHTING
+    ));
+
+    for kb_id in [
+        "g915-x-lightspeed-tkl",
+        "g915-x-lightspeed",
+        "g915-tkl",
+        "g915-lightspeed",
+        "g515-lightspeed-tkl",
+        "g815-rgb",
+        "g-pro-keyboard",
+    ] {
+        let kb = DeviceCatalog::all_supported_devices()
+            .into_iter()
+            .find(|d| d.id == kb_id)
+            .unwrap_or_else(|| panic!("missing catalog keyboard {kb_id}"));
+        assert!(
+            kb.capabilities.contains(&DeviceCapability::PerKeyRgb),
+            "{kb_id} missing PerKeyRgb capability"
+        );
+    }
+    assert!(!DeviceCatalog::g_pro_x_lightspeed()
+        .capabilities
+        .contains(&DeviceCapability::PerKeyRgb));
+    assert!(!DeviceCatalog::g_pro_x_headset()
+        .capabilities
+        .contains(&DeviceCapability::PerKeyRgb));
+
+    let mut session = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
+    session.discover().unwrap();
+    assert!(session.supports_per_key_lighting());
+    let rgb_idx = session.features().index_of(FeatureId::RGB_EFFECTS).unwrap();
+    let perkey_idx = session
+        .features()
+        .index_of(FeatureId::PER_KEY_LIGHTING)
+        .unwrap();
+    let onboard_idx = session
+        .features()
+        .index_of(FeatureId::ONBOARD_PROFILES)
+        .unwrap();
+    session.transport_mut().clear_recorded_requests();
+
+    let fps = PerKeyLightingFrame::from_preset(
+        PerKeyPreset::FpsWasdZqsd,
+        RgbColor::new(0, 255, 200),
+        RgbColor::new(10, 10, 20),
+        100,
+    )
+    .unwrap();
+    session.set_per_key_lighting(&fps).unwrap();
+
+    assert!(session.transport().state().lighting_sw_control);
+    assert_eq!(session.transport().state().per_key_commits, 1);
+    assert!(session.transport().state().per_key_staging.is_empty());
+    assert_eq!(
+        session.transport().state().per_key_leds.get(&0x1A),
+        Some(&RgbColor::new(0, 255, 200))
+    );
+
+    let reqs = session.transport().recorded_requests();
+    assert_eq!(reqs[0].feature_index(), rgb_idx);
+    assert_eq!(reqs[0].function_id(), 0x05);
+    assert_eq!(&reqs[0].payload()[..3], &[0x01, 0x03, 0x05]);
+    assert!(reqs.iter().skip(1).all(|r| r.feature_index() == perkey_idx));
+    assert_eq!(reqs.last().unwrap().function_id(), 0x07);
+    assert!(reqs.iter().all(|r| r.feature_index() != onboard_idx));
+
+    let mut no_8071 = MockTransport::g915_x_lightspeed_tkl();
+    no_8071
+        .state_mut()
+        .features
+        .retain(|&f| f != FeatureId::RGB_EFFECTS);
+    let mut session_no_8071 = DeviceSession::new(no_8071);
+    session_no_8071.discover().unwrap();
+    session_no_8071.transport_mut().clear_recorded_requests();
+    let single = PerKeyLightingFrame::new(
+        vec![KeyLedColor::new(0x1A, RgbColor::new(255, 0, 0)).unwrap()],
+        100,
+    )
+    .unwrap();
+    session_no_8071.set_per_key_lighting(&single).unwrap();
+    let pk_idx_only = session_no_8071
+        .features()
+        .index_of(FeatureId::PER_KEY_LIGHTING)
+        .unwrap();
+    let reqs_only = session_no_8071.transport().recorded_requests();
+    assert_eq!(reqs_only.len(), 2);
+    assert!(reqs_only.iter().all(|r| r.feature_index() == pk_idx_only));
+    assert_eq!(reqs_only[0].function_id(), 0x01);
+    assert_eq!(reqs_only[1].function_id(), 0x07);
+
+    let mut ro_session = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
+    assert!(matches!(
+        ro_session.set_per_key_lighting(&single),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(ro_session.is_read_only());
+    assert!(ro_session.transport().recorded_requests().is_empty());
+
+    let mut mouse = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+    mouse.discover().unwrap();
+    assert!(!mouse.supports_per_key_lighting());
+    mouse.transport_mut().clear_recorded_requests();
+    assert!(matches!(
+        mouse.set_per_key_lighting(&single),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    assert!(mouse.transport().recorded_requests().is_empty());
+
+    let empty = PerKeyLightingFrame {
+        entries: Vec::new(),
+        brightness: 100,
+    };
+    session.transport_mut().clear_recorded_requests();
+    assert!(matches!(
+        session.set_per_key_lighting(&empty),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(session.transport().recorded_requests().is_empty());
+
+    session.transport_mut().clear_recorded_requests();
+    session.transport_mut().state_mut().inject_protocol_error = Some(0x08);
+    assert_eq!(
+        session.set_per_key_lighting(&single),
+        Err(DomainError::Protocol {
+            code: 0x08,
+            message: "device busy".into(),
+        })
+    );
+    let err_reqs = session.transport().recorded_requests();
+    assert_eq!(err_reqs.len(), 1);
+    assert_eq!(err_reqs[0].feature_index(), rgb_idx);
+    assert_eq!(err_reqs[0].function_id(), 0x05);
+    assert!(err_reqs.iter().all(|r| r.feature_index() != perkey_idx));
+
+    let mut staging_mock = MockTransport::g915_x_lightspeed_tkl();
+    let bad_small = HidppPacket::new_exact(
+        ReportId::Long,
+        0x02,
+        perkey_idx,
+        0x01,
+        0x0A,
+        &[0x1A, 1, 2, 3, 0x00, 4, 5, 6, 0xFF, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let bad_small_resp = hidpp::HidTransport::exchange(&mut staging_mock, &bad_small).unwrap();
+    assert_eq!(
+        bad_small_resp.check_error(),
+        Err(DomainError::Protocol {
+            code: 0x02,
+            message: "invalid argument".into(),
+        })
+    );
+    assert!(staging_mock.state().per_key_staging.is_empty());
+
+    let bad_big = HidppPacket::new_exact(
+        ReportId::Long,
+        0x02,
+        perkey_idx,
+        0x06,
+        0x0A,
+        &[10, 20, 30, 0x1A, 0x00, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let bad_big_resp = hidpp::HidTransport::exchange(&mut staging_mock, &bad_big).unwrap();
+    assert_eq!(
+        bad_big_resp.check_error(),
+        Err(DomainError::Protocol {
+            code: 0x02,
+            message: "invalid argument".into(),
+        })
+    );
+    assert!(staging_mock.state().per_key_staging.is_empty());
 }

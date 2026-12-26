@@ -39,6 +39,8 @@ impl FeatureId {
     pub const COLOR_LEDS: Self = Self(0x8070);
     /// `RgbEffects` — LIGHTSYNC RGB effects.
     pub const RGB_EFFECTS: Self = Self(0x8071);
+    /// `PerKeyLightingV2` — individual per-key RGB LED control (RAM-only).
+    pub const PER_KEY_LIGHTING: Self = Self(0x8081);
     /// `OnboardProfiles` — hardware onboard memory profiles.
     pub const ONBOARD_PROFILES: Self = Self(0x8100);
     /// `Sidetone` — headset microphone monitoring level.
