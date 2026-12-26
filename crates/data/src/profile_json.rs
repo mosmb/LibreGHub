@@ -183,7 +183,7 @@ pub fn backup_from_json(val: &JsonValue) -> Result<ProfileBackup, DomainError> {
     })
 }
 
-fn lighting_to_json(cfg: &LightingConfig) -> JsonValue {
+pub(crate) fn lighting_to_json(cfg: &LightingConfig) -> JsonValue {
     let effect = match cfg.effect {
         LightingEffect::Off => {
             JsonValue::Object(vec![("mode".into(), JsonValue::String("off".into()))])
@@ -212,7 +212,7 @@ fn lighting_to_json(cfg: &LightingConfig) -> JsonValue {
     ])
 }
 
-fn lighting_from_json(val: &JsonValue) -> Result<LightingConfig, DomainError> {
+pub(crate) fn lighting_from_json(val: &JsonValue) -> Result<LightingConfig, DomainError> {
     let zone_id = req_u8(val, "zone_id")?;
     let brightness = req_u8(val, "brightness")?;
     let eff = val
@@ -363,13 +363,13 @@ fn macro_from_json(val: &JsonValue) -> Result<MacroDefinition, DomainError> {
     MacroDefinition::new(id, name, steps)
 }
 
-fn req_str<'a>(obj: &'a JsonValue, key: &str) -> Result<&'a str, DomainError> {
+pub(crate) fn req_str<'a>(obj: &'a JsonValue, key: &str) -> Result<&'a str, DomainError> {
     obj.get(key)
         .and_then(JsonValue::as_str)
         .ok_or_else(|| DomainError::Storage(format!("missing string field '{key}'")))
 }
 
-fn req_u8(obj: &JsonValue, key: &str) -> Result<u8, DomainError> {
+pub(crate) fn req_u8(obj: &JsonValue, key: &str) -> Result<u8, DomainError> {
     let v = obj
         .get(key)
         .and_then(JsonValue::as_i64)
@@ -377,7 +377,7 @@ fn req_u8(obj: &JsonValue, key: &str) -> Result<u8, DomainError> {
     u8::try_from(v).map_err(|_| DomainError::Storage(format!("field '{key}' out of u8 range")))
 }
 
-fn req_u16(obj: &JsonValue, key: &str) -> Result<u16, DomainError> {
+pub(crate) fn req_u16(obj: &JsonValue, key: &str) -> Result<u16, DomainError> {
     let v = obj
         .get(key)
         .and_then(JsonValue::as_i64)
