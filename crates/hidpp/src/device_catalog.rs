@@ -16,6 +16,12 @@ impl DeviceCatalog {
         ]
     }
 
+    /// Returns `true` when the USB ID is a shared Logitech wireless receiver PID (`0xC52B..=0xC54F`).
+    #[must_use]
+    pub const fn is_shared_receiver_pid(usb_id: UsbId) -> bool {
+        usb_id.is_logitech() && usb_id.pid >= 0xC52B && usb_id.pid <= 0xC54F
+    }
+
     /// Looks up a cataloged device by USB VID:PID (matching primary ID or wireless receiver IDs).
     #[must_use]
     pub fn find_by_usb_id(usb_id: UsbId) -> Option<DeviceInfo> {
@@ -24,7 +30,7 @@ impl DeviceCatalog {
             .find(|dev| dev.usb_id == usb_id || dev.receiver_ids.contains(&usb_id))
     }
 
-    /// Logitech G PRO X LIGHTSPEED gaming mouse.
+    /// Logitech G PRO X LIGHTSPEED gaming mouse (also matches Superlight 2 wired `0xC09B`).
     #[must_use]
     pub fn g_pro_x_lightspeed() -> DeviceInfo {
         DeviceInfo {
@@ -32,7 +38,13 @@ impl DeviceCatalog {
             name: "Logitech G PRO X LIGHTSPEED".to_string(),
             kind: DeviceKind::Mouse,
             usb_id: UsbId::logitech(0xC094),
-            receiver_ids: vec![UsbId::logitech(0xC547), UsbId::logitech(0xC54D)],
+            receiver_ids: vec![
+                UsbId::logitech(0xC547),
+                UsbId::logitech(0xC54D),
+                UsbId::logitech(0xC539),
+                UsbId::logitech(0xC545),
+                UsbId::logitech(0xC09B),
+            ],
             connection_mode: ConnectionMode::Lightspeed,
             supported_connections: vec![ConnectionMode::WiredUsb, ConnectionMode::Lightspeed],
             capabilities: vec![
@@ -48,7 +60,7 @@ impl DeviceCatalog {
         }
     }
 
-    /// Logitech G915 X LIGHTSPEED TKL wireless mechanical keyboard.
+    /// Logitech G915 X LIGHTSPEED TKL wireless mechanical keyboard (also matches full-size `0xC356`).
     #[must_use]
     pub fn g915_x_lightspeed_tkl() -> DeviceInfo {
         DeviceInfo {
@@ -56,7 +68,11 @@ impl DeviceCatalog {
             name: "Logitech G915 X LIGHTSPEED TKL".to_string(),
             kind: DeviceKind::Keyboard,
             usb_id: UsbId::logitech(0xC357),
-            receiver_ids: vec![UsbId::logitech(0xC54B)],
+            receiver_ids: vec![
+                UsbId::logitech(0xC356),
+                UsbId::logitech(0xC547),
+                UsbId::logitech(0xC54B),
+            ],
             connection_mode: ConnectionMode::Lightspeed,
             supported_connections: vec![
                 ConnectionMode::WiredUsb,
