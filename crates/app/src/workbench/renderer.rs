@@ -1,15 +1,15 @@
 //! Pure-Rust Workbench window, import modal, and System Tray popover renderer.
 
 use core_designsystem::{ColorPalette, DesignTheme};
-use domain::{DeviceKind, LightingEffect, PollingRate};
+use domain::{DeviceKind, DpiStage, LightingEffect, PollingRate};
 use ui::{BannerSeverity, CommitBarState, ImportModalPhase, ImportModalState, SafetyBanner};
 use win32_shell::{HostMetrics, RenderedFrame, ShellColor, ShellRect, TextAlign};
 
 use crate::workbench::canvas::{rgb_to_shell, to_shell_color, Canvas};
 use crate::workbench::controller::{format_button_action, ManagedDevice, WorkbenchController};
 use crate::workbench::layout::{
-    HitRegion, HitTarget, IMPORT_MODAL_MAX_WIDTH, RAIL_WIDTH, STACK_BREAKPOINT_WIDTH,
-    STACK_DPI_SCALE, TITLEBAR_HEIGHT, TKL_KEYS,
+    HitRegion, HitTarget, DPI_SLIDER_MAX, IMPORT_MODAL_MAX_WIDTH, RAIL_WIDTH,
+    STACK_BREAKPOINT_WIDTH, STACK_DPI_SCALE, TITLEBAR_HEIGHT, TKL_KEYS,
 };
 use crate::workbench::schematics::{
     draw_headset_schematic, draw_keyboard_schematic, draw_mouse_schematic, stage_color,
@@ -27,14 +27,12 @@ pub fn render_main_window(
     let theme = &controller.theme;
     let scale = metrics.dpi_scale.clamp(0.75, 2.5);
     let lw = width as f32 / scale;
-    let lh = height as f32 / scale;
     let stacked = lw < STACK_BREAKPOINT_WIDTH || scale >= STACK_DPI_SCALE;
 
     let mut canvas = Canvas::new(width, height, to_shell_color(theme.colors.background));
     let mut hits = Vec::with_capacity(64);
     let any_read_only = controller.has_any_read_only();
 
-    // 1. Titlebar (`40 px` logical height)
     let titlebar_h = TITLEBAR_HEIGHT * scale;
     let titlebar = ShellRect::new(0.0, 0.0, width as f32, titlebar_h);
     draw_titlebar(
@@ -50,7 +48,6 @@ pub fn render_main_window(
 
     let mut body_top = titlebar_h;
 
-    // 2. Conditional full-width safety banner below titlebar.
     if let Some(banner) = controller
         .active_device()
         .and_then(|d| d.panel.safety_banner.as_ref())
@@ -69,7 +66,6 @@ pub fn render_main_window(
 
     let body_h = (height as f32 - body_top).max(1.0);
 
-    // 3. Left device rail + main workspace (or stacked column at narrow / 200% DPI).
     let main_rect = if stacked {
         let rail_h = draw_stacked_rail(
             &mut canvas,
@@ -99,7 +95,6 @@ pub fn render_main_window(
         ShellRect::new(rail_w, body_top, (width as f32 - rail_w).max(1.0), body_h)
     };
 
-    // 4. Main device workspace (or factual empty state when 0 devices detected).
     if let Some(device) = controller.active_device() {
         draw_device_workspace(
             &mut canvas,
@@ -116,11 +111,8 @@ pub fn render_main_window(
         draw_empty_workspace(&mut canvas, main_rect, scale, theme, &mut hits);
     }
 
-    // 5. Optional read-only G HUB `settings.db` import modal overlay.
     if let Some(modal) = &controller.import_modal {
         hits.clear();
-        // Clear underlying window text commands before rendering modal so background
-        // labels never bleed through the modal card on either Win32 GDI or PNG previews.
         canvas.texts.clear();
         draw_import_modal(
             &mut canvas,
@@ -133,7 +125,6 @@ pub fn render_main_window(
         );
     }
 
-    // Crisp outer window border for preview captures.
     if controller.draw_caption_buttons {
         canvas.stroke_rounded_rect(
             ShellRect::new(0.5, 0.5, width as f32 - 1.0, height as f32 - 1.0),
@@ -143,7 +134,6 @@ pub fn render_main_window(
         );
     }
 
-    let _ = lh;
     (
         RenderedFrame {
             framebuffer: canvas.fb,
@@ -196,7 +186,6 @@ fn draw_titlebar(
         false,
     );
 
-    // Status pill (`HID++ 2.0 verified` or amber `Read-only · HID++ unverified`).
     let pill_text = if any_read_only {
         if stacked {
             "Read-only"
@@ -253,7 +242,6 @@ fn draw_titlebar(
         false,
     );
 
-    // Right cluster: optional caption buttons + `Tray` + `Import G HUB`.
     let mut right_edge = rect.right() - 10.0 * scale;
     if draw_caption_buttons {
         let cap_w = 28.0 * scale;
@@ -452,7 +440,7 @@ fn draw_left_rail(
                 TextAlign::Left,
                 false,
             );
-            canvas.draw_text(
+            canvas.draw_numeric_text(
                 ShellRect::new(
                     tile.x + tile.w * 0.45,
                     meta_y,
@@ -462,10 +450,8 @@ fn draw_left_rail(
                 dev.summary.metric_label.clone(),
                 10.5 * scale,
                 600,
-                true,
                 to_shell_color(dev.summary.status_color),
                 TextAlign::Right,
-                false,
             );
 
             if let Some(pct) = dev.summary.battery_percentage {
@@ -495,7 +481,6 @@ fn draw_left_rail(
         }
     }
 
-    // Rail footer (`Local-only · No account`, `No firmware flashing`, optional RAM).
     let line_count = if memory_mb.is_some() { 3.0 } else { 2.0 };
     let footer_h = (line_count * 16.0 + 18.0) * scale;
     let footer_y = (rect.bottom() - footer_h).max(cy + 12.0 * scale);
@@ -529,15 +514,13 @@ fn draw_left_rail(
     );
     if let Some(mb) = memory_mb.filter(|v| v.is_finite() && *v >= 0.0) {
         fy += 16.0 * scale;
-        canvas.draw_text(
+        canvas.draw_numeric_text(
             ShellRect::new(rect.x + pad, fy, inner_w, 15.0 * scale),
             format!("Memory: {mb:.1} MB"),
             10.5 * scale,
             500,
-            true,
             to_shell_color(theme.colors.text_secondary),
             TextAlign::Left,
-            false,
         );
     }
 }
@@ -626,7 +609,7 @@ fn draw_stacked_rail(
             TextAlign::Left,
             false,
         );
-        canvas.draw_text(
+        canvas.draw_numeric_text(
             ShellRect::new(
                 tile.x + 6.0 * scale,
                 tile.y + 20.0 * scale,
@@ -636,10 +619,8 @@ fn draw_stacked_rail(
             dev.summary.metric_label.clone(),
             9.5 * scale,
             600,
-            true,
             to_shell_color(dev.summary.status_color),
             TextAlign::Left,
-            false,
         );
         hits.push(HitRegion::new(
             tile,
@@ -662,7 +643,6 @@ fn draw_device_workspace(
     reduced_motion: bool,
     hits: &mut Vec<HitRegion>,
 ) {
-    // Device header (`padding: 14 px 18 px`).
     let header_h = if stacked { 42.0 * scale } else { 52.0 * scale };
     let header = ShellRect::new(rect.x, rect.y, rect.w, header_h);
     canvas.draw_hline(
@@ -718,7 +698,6 @@ fn draw_device_workspace(
         false,
     );
 
-    // Bottom persistent commit bar (`48 px` logical).
     let commit_h = 48.0 * scale;
     let commit_rect = ShellRect::new(rect.x, rect.bottom() - commit_h, rect.w, commit_h);
     let split_rect = ShellRect::new(
@@ -728,7 +707,6 @@ fn draw_device_workspace(
         (rect.h - header_h - commit_h).max(1.0),
     );
 
-    // Split visual + controls panes (or vertical stack at narrow / 200% DPI).
     let (visual_rect, controls_rect) = if stacked {
         let vh = (split_rect.h * 0.40).clamp(185.0 * scale, 240.0 * scale);
         (
@@ -753,7 +731,6 @@ fn draw_device_workspace(
         )
     };
 
-    // Visual pane with 24 px engineering grid + cyan radial spot.
     canvas.fill_rect(visual_rect, to_shell_color(theme.colors.canvas));
     canvas.draw_grid(
         visual_rect,
@@ -811,7 +788,6 @@ fn draw_device_workspace(
                 theme,
                 device.panel.dpi.as_ref(),
                 controller.selected_mouse_zone,
-                !device.panel.is_read_only,
                 hits,
             );
         }
@@ -843,7 +819,6 @@ fn draw_device_workspace(
         }
     }
 
-    // Protocol guard strip beneath schematic.
     let guard_rect = ShellRect::new(
         visual_rect.x + vp,
         schematic_box.bottom() + 8.0 * scale,
@@ -897,8 +872,8 @@ fn draw_device_workspace(
         false,
     );
 
-    // Controls pane.
     canvas.push_clip(controls_rect);
+    let controls_hit_start = hits.len();
     let cp = 16.0 * scale;
     let cw = (controls_rect.w - cp * 2.0).max(80.0);
     let mut cy = controls_rect.y + cp - controller.controls_scroll_y * scale;
@@ -1026,6 +1001,14 @@ fn draw_device_workspace(
         }
     }
     canvas.pop_clip();
+    let mut clipped_hits = Vec::with_capacity(hits.len().saturating_sub(controls_hit_start));
+    for mut region in hits.drain(controls_hit_start..) {
+        if let Some(rect) = intersect_rect(region.rect, controls_rect) {
+            region.rect = rect;
+            clipped_hits.push(region);
+        }
+    }
+    hits.extend(clipped_hits);
 
     draw_commit_bar(canvas, commit_rect, scale, theme, device, hits);
 }
@@ -1057,7 +1040,6 @@ fn draw_onboard_slots_card(
         TextAlign::Left,
         false,
     );
-    // Emerald `Auto-backup before write` chip.
     let chip_txt = "Auto-backup before write";
     let chip_w = measure_text_width(chip_txt, 10.0 * scale, false) + 14.0 * scale;
     let chip = ShellRect::new(
@@ -1195,7 +1177,6 @@ fn draw_dpi_card(
         false,
     );
 
-    // Stage chip row.
     let gap = 7.0 * scale;
     let chip_count = dpi.stages.len().max(1) as f32;
     let chip_w = ((w - 28.0 * scale - gap * (chip_count - 1.0)) / chip_count).max(56.0);
@@ -1227,15 +1208,13 @@ fn draw_dpi_card(
         } else {
             format!("{}×{}", stage.x, stage.y)
         };
-        canvas.draw_text(
+        canvas.draw_numeric_text(
             ShellRect::new(cr.x + 22.0 * scale, cr.y, cr.w - 28.0 * scale, cr.h),
             lbl,
             12.0 * scale,
             600,
-            true,
             to_shell_color(theme.colors.text_primary).mul_alpha_u8(alpha_mult),
             TextAlign::Center,
-            false,
         );
         hits.push(HitRegion::new(
             cr,
@@ -1244,9 +1223,8 @@ fn draw_dpi_card(
         ));
     }
 
-    // Slider row + tabular readout box.
     let active_stage = dpi.current().unwrap_or(dpi.stages[0]);
-    let readout_w = 92.0 * scale;
+    let readout_w = 98.0 * scale;
     let readout_h = 30.0 * scale;
     let row_y = y + 82.0 * scale;
     let track = ShellRect::new(
@@ -1255,7 +1233,9 @@ fn draw_dpi_card(
         (w - 28.0 * scale - readout_w - 14.0 * scale).max(60.0),
         6.0 * scale,
     );
-    let ratio = ((f32::from(active_stage.x) - 100.0) / (3200.0 - 100.0)).clamp(0.0, 1.0);
+    let min_dpi = f32::from(DpiStage::MIN_DPI);
+    let max_dpi = f32::from(DPI_SLIDER_MAX);
+    let ratio = ((f32::from(active_stage.x) - min_dpi) / (max_dpi - min_dpi)).clamp(0.0, 1.0);
     draw_slider(canvas, track, ratio, scale, theme, enabled);
     hits.push(HitRegion::new(
         ShellRect::new(track.x - 6.0, row_y, track.w + 12.0, readout_h),
@@ -1316,7 +1296,7 @@ fn draw_polling_card(
         TextAlign::Left,
         false,
     );
-    canvas.draw_text(
+    canvas.draw_numeric_text(
         ShellRect::new(
             x + w * 0.45,
             y + 10.0 * scale,
@@ -1326,10 +1306,8 @@ fn draw_polling_card(
         format!("{interval_ms} report interval"),
         10.5 * scale,
         500,
-        true,
         to_shell_color(theme.colors.text_tertiary),
         TextAlign::Right,
-        false,
     );
 
     if !rates.is_empty() {
@@ -1363,19 +1341,17 @@ fn draw_polling_card(
                 PollingRate::Hz250 => "250 Hz",
                 PollingRate::Hz500 => "500 Hz",
             };
-            canvas.draw_text(
+            canvas.draw_numeric_text(
                 br,
                 label,
                 10.5 * scale,
                 600,
-                true,
                 if active {
                     to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
                 } else {
                     to_shell_color(theme.colors.text_secondary).mul_alpha_u8(alpha_mult)
                 },
                 TextAlign::Center,
-                false,
             );
             hits.push(HitRegion::new(
                 br,
@@ -1588,7 +1564,6 @@ fn draw_lightsync_card(
         false,
     );
 
-    // Mode segmented buttons.
     let modes = ["Solid", "Breathing", "Color Cycle", "Off"];
     let gap = 6.0 * scale;
     let mw = ((w - 28.0 * scale - gap * 3.0) / 4.0).max(52.0);
@@ -1638,7 +1613,6 @@ fn draw_lightsync_card(
         ));
     }
 
-    // 7 Preset swatches (`28 × 28 px`, radius `7 px`).
     let sy = y + 76.0 * scale;
     let sz = 28.0 * scale;
     let mut sx = x + 14.0 * scale;
@@ -1664,7 +1638,6 @@ fn draw_lightsync_card(
         sx += sz + 8.0 * scale;
     }
 
-    // Brightness slider row.
     let by = y + 114.0 * scale;
     let readout_w = 68.0 * scale;
     let readout_h = 28.0 * scale;
@@ -2206,7 +2179,6 @@ fn draw_import_modal(
     modal: &ImportModalState,
     hits: &mut Vec<HitRegion>,
 ) {
-    // Dim backdrop behind modal.
     canvas.fill_rect(
         ShellRect::new(0.0, 0.0, width, height),
         ShellColor::rgba(7, 9, 13, 198),
@@ -2216,7 +2188,6 @@ fn draw_import_modal(
     let mh = (500.0 * scale).min(height - 48.0 * scale);
     let card = ShellRect::new((width - mw) * 0.5, (height - mh) * 0.5, mw, mh);
 
-    // Shadow & modal surface (`level_3` elevation).
     canvas.fill_rounded_rect(
         ShellRect::new(card.x, card.y + 10.0 * scale, card.w, card.h),
         12.0 * scale,
@@ -2228,7 +2199,6 @@ fn draw_import_modal(
     let pad = 20.0 * scale;
     let inner_w = card.w - pad * 2.0;
 
-    // Header.
     let headline = modal.preview.as_ref().map_or_else(
         || "Import Logitech G HUB settings.db".to_string(),
         |p| p.headline.clone(),
@@ -2301,7 +2271,6 @@ fn draw_import_modal(
     cy += 12.0 * scale;
 
     if let Some(preview) = &modal.preview {
-        // Source path bar.
         let src_h = 54.0 * scale;
         let src = ShellRect::new(card.x + pad, cy, inner_w, src_h);
         canvas.fill_rounded_rect(src, 8.0 * scale, to_shell_color(theme.colors.input_well));
@@ -2382,7 +2351,6 @@ fn draw_import_modal(
         hits.push(HitRegion::new(browse, HitTarget::BrowseImportFile, true));
         cy = src.bottom() + 10.0 * scale;
 
-        // Warning banners (WAL sidecar first, etc.).
         for warning in &preview.warnings {
             let (bg, border, fg) = match warning.severity {
                 BannerSeverity::Warning => (
@@ -2418,7 +2386,6 @@ fn draw_import_modal(
             cy = wr.bottom() + 8.0 * scale;
         }
 
-        // Selectable profile preview checklist.
         for (idx, row) in preview.rows.iter().enumerate() {
             if cy + 54.0 * scale > card.bottom() - 64.0 * scale {
                 break;
@@ -2598,7 +2565,6 @@ fn draw_import_modal(
         );
     }
 
-    // Modal footer action bar.
     let footer_h = 54.0 * scale;
     let footer = ShellRect::new(card.x, card.bottom() - footer_h, card.w, footer_h);
     canvas.fill_rect(footer, to_shell_color(theme.colors.rail));
@@ -2691,7 +2657,6 @@ pub fn render_tray_popover(
         ShellColor::rgba(255, 255, 255, 34),
     );
 
-    // Header (`padding: 11 px 14 px`).
     let header_h = 44.0 * scale;
     let mark = ShellRect::new(
         14.0 * scale,
@@ -2742,7 +2707,6 @@ pub fn render_tray_popover(
     );
     canvas.draw_hline(0.0, header_h, w, to_shell_color(theme.colors.border));
 
-    // Device quick rows.
     let mut cy = header_h + 10.0 * scale;
     let pad = 12.0 * scale;
     let rw = w - pad * 2.0;
@@ -2776,7 +2740,7 @@ pub fn render_tray_popover(
             TextAlign::Left,
             false,
         );
-        canvas.draw_text(
+        canvas.draw_numeric_text(
             ShellRect::new(
                 rr.right() - 90.0 * scale,
                 rr.y + 7.0 * scale,
@@ -2786,16 +2750,13 @@ pub fn render_tray_popover(
             row.status_label.clone(),
             11.0 * scale,
             600,
-            true,
             to_shell_color(row.status_color),
             TextAlign::Right,
-            false,
         );
 
         let alpha_mult = if row.controls_enabled { 255 } else { 115 };
         match row.kind {
             DeviceKind::Mouse => {
-                // Line 2: compact DPI stage buttons.
                 let mut dx = rr.x + 10.0 * scale;
                 let dy = rr.y + 30.0 * scale;
                 let dh = 26.0 * scale;
@@ -2830,15 +2791,13 @@ pub fn render_tray_popover(
                         2.8 * scale,
                         stage_color(idx).mul_alpha_u8(alpha_mult),
                     );
-                    canvas.draw_text(
+                    canvas.draw_numeric_text(
                         ShellRect::new(dr.x + 16.0 * scale, dr.y, dr.w - 20.0 * scale, dh),
                         format!("{dpi}"),
                         10.5 * scale,
                         600,
-                        true,
                         to_shell_color(theme.colors.text_primary).mul_alpha_u8(alpha_mult),
                         TextAlign::Center,
-                        false,
                     );
                     hits.push(HitRegion::new(
                         dr,
@@ -2851,7 +2810,6 @@ pub fn render_tray_popover(
                     dx += dw + 6.0 * scale;
                 }
 
-                // Line 3: compact onboard slot pills.
                 let mut sx = rr.x + 10.0 * scale;
                 let sy = rr.y + 62.0 * scale;
                 let sh = 24.0 * scale;
@@ -2953,7 +2911,6 @@ pub fn render_tray_popover(
         cy = rr.bottom() + 8.0 * scale;
     }
 
-    // Footer (`Open LibreGHub`, `Import`, `Quit`).
     let footer_h = 48.0 * scale;
     let footer = ShellRect::new(0.0, h - footer_h, w, footer_h);
     canvas.fill_rect(footer, ShellColor::rgba(0, 0, 0, 62));
@@ -3072,15 +3029,13 @@ fn draw_numeric_readout(
         1.0,
         to_shell_color(theme.colors.border_strong).mul_alpha_u8(alpha_mult),
     );
-    canvas.draw_text(
+    canvas.draw_numeric_text(
         ShellRect::new(rect.x + 8.0 * scale, rect.y, rect.w - 16.0 * scale, rect.h),
         text,
         12.5 * scale,
         700,
-        true,
         to_shell_color(theme.colors.text_primary).mul_alpha_u8(alpha_mult),
         TextAlign::Right,
-        false,
     );
 }
 
@@ -3156,6 +3111,18 @@ fn draw_ghost_button(
         TextAlign::Center,
         false,
     );
+}
+
+fn intersect_rect(a: ShellRect, b: ShellRect) -> Option<ShellRect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(ShellRect::new(x0, y0, x1 - x0, y1 - y0))
+    }
 }
 
 trait MulAlphaU8 {

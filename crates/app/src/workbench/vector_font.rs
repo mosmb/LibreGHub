@@ -84,14 +84,19 @@ fn draw_text_cmd(canvas: &mut Canvas, cmd: &TextDrawCmd) {
             } else {
                 g.advance
             };
+            let x_scale = if cmd.monospace && g.advance > adv - 0.4 {
+                ((adv - 0.4) / g.advance).max(0.65)
+            } else {
+                1.0
+            };
             let cell_offset = if cmd.monospace || ch.is_ascii_digit() {
-                ((adv - g.advance) * 0.5).max(0.0) * unit
+                ((adv - g.advance * x_scale) * 0.5).max(0.0) * unit
             } else {
                 0.0
             };
             if ch == '●' || ch == '·' {
                 let r = if ch == '●' { 2.8 * unit } else { 1.15 * unit };
-                let cx = x + cell_offset + (g.advance * 0.5) * unit;
+                let cx = x + cell_offset + (g.advance * x_scale * 0.5) * unit;
                 let cy = y_top + 6.5 * unit;
                 canvas.fill_circle(cx, cy, r.max(0.9), cmd.color);
             } else {
@@ -99,7 +104,7 @@ fn draw_text_cmd(canvas: &mut Canvas, cmd: &TextDrawCmd) {
                     if poly.len() == 1 {
                         let (px, py) = poly[0];
                         canvas.fill_circle(
-                            x + cell_offset + px * unit,
+                            x + cell_offset + px * x_scale * unit,
                             y_top + py * unit,
                             (thickness * 0.68).max(0.8),
                             cmd.color,
@@ -111,9 +116,9 @@ fn draw_text_cmd(canvas: &mut Canvas, cmd: &TextDrawCmd) {
                         let (x1, y1) = pair[1];
                         draw_stroke(
                             canvas,
-                            x + cell_offset + x0 * unit,
+                            x + cell_offset + x0 * x_scale * unit,
                             y_top + y0 * unit,
-                            x + cell_offset + x1 * unit,
+                            x + cell_offset + x1 * x_scale * unit,
                             y_top + y1 * unit,
                             thickness,
                             cmd.color,
@@ -153,7 +158,6 @@ fn wrap_lines(text: &str, max_width: f32, size_px: f32, monospace: bool) -> Vec<
             if measure_text_width(&candidate, size_px, monospace) <= max_width || current.is_empty()
             {
                 if measure_text_width(&candidate, size_px, monospace) > max_width {
-                    // Break ultra-long path/token cleanly across lines (overflow-wrap: anywhere).
                     for ch in word.chars() {
                         let mut next = current.clone();
                         next.push(ch);
@@ -282,6 +286,10 @@ fn glyph_for(ch: char) -> Glyph {
         '\'' => Glyph {
             advance: 3.4,
             strokes: &[&[(1.7, 2.0), (1.7, 4.6)]],
+        },
+        '`' => Glyph {
+            advance: 4.4,
+            strokes: &[&[(1.4, 2.0), (3.0, 4.4)]],
         },
         '(' => Glyph {
             advance: 4.5,

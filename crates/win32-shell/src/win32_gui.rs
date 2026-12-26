@@ -4,7 +4,9 @@
 //! This is the only file in `crates/win32-shell` permitted to contain `unsafe`.
 //! Every Win32/GDI handle is owned by a dedicated RAII guard so resources cannot leak.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
@@ -47,15 +49,10 @@ const WS_EX_TOPMOST: u32 = 0x0000_0008;
 const SW_SHOW: i32 = 5;
 const SW_HIDE: i32 = 0;
 const SW_RESTORE: i32 = 9;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const HWND_TOPMOST: Hwnd = -1;
-
-static IN_MODAL_LOOP: AtomicBool = AtomicBool::new(false);
-static PENDING_FILE_PICKER: AtomicBool = AtomicBool::new(false);
 
 const GWLP_USERDATA: i32 = -21;
 const CW_USEDEFAULT: i32 = -2147483648;
@@ -312,6 +309,7 @@ extern "system" {
     fn SetProcessDpiAwarenessContext(value: isize) -> Bool;
     fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     fn RegisterClassExW(lpwcx: *const WndClassExW) -> Atom;
+    fn UnregisterClassW(lp_class_name: *const u16, h_instance: Hinstance) -> Bool;
     fn CreateWindowExW(
         dw_ex_style: Dword,
         lp_class_name: *const u16,
@@ -403,7 +401,6 @@ extern "system" {
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
     fn ReleaseCapture() -> Bool;
     fn IsWindowVisible(hwnd: Hwnd) -> Bool;
-    fn FillRect(hdc: Hdc, lprc: *const Rect, hbr: Hbrush) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -456,7 +453,6 @@ extern "system" {
         i_pitch_and_family: Dword,
         psz_face_name: *const u16,
     ) -> Hfont;
-    fn CreateSolidBrush(color: Dword) -> Hbrush;
 }
 
 #[link(name = "kernel32")]
@@ -490,26 +486,6 @@ extern "system" {
     ) -> Hresult;
 }
 
-struct HwndGuard(Hwnd);
-
-impl HwndGuard {
-    fn get(&self) -> Hwnd {
-        self.0
-    }
-}
-
-impl Drop for HwndGuard {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe {
-                SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
-                DestroyWindow(self.0);
-            }
-            self.0 = 0;
-        }
-    }
-}
-
 struct HdcReleaseGuard {
     hwnd: Hwnd,
     hdc: Hdc,
@@ -518,6 +494,7 @@ struct HdcReleaseGuard {
 impl Drop for HdcReleaseGuard {
     fn drop(&mut self) {
         if self.hdc != 0 {
+            // SAFETY: releases the DC obtained via GetDC for `self.hwnd`.
             unsafe {
                 ReleaseDC(self.hwnd, self.hdc);
             }
@@ -531,6 +508,7 @@ struct MemDcGuard(Hdc);
 impl Drop for MemDcGuard {
     fn drop(&mut self) {
         if self.0 != 0 {
+            // SAFETY: deletes the memory DC created by CreateCompatibleDC.
             unsafe {
                 DeleteDC(self.0);
             }
@@ -544,6 +522,7 @@ struct GdiObjGuard(Hgdiobj);
 impl Drop for GdiObjGuard {
     fn drop(&mut self) {
         if self.0 != 0 {
+            // SAFETY: caller ensures the GDI object is no longer selected into any DC.
             unsafe {
                 DeleteObject(self.0);
             }
@@ -557,6 +536,7 @@ struct IconGuard(Hicon);
 impl Drop for IconGuard {
     fn drop(&mut self) {
         if self.0 != 0 {
+            // SAFETY: destroys the icon created by CreateIconIndirect.
             unsafe {
                 DestroyIcon(self.0);
             }
@@ -570,48 +550,11 @@ struct MenuGuard(Hmenu);
 impl Drop for MenuGuard {
     fn drop(&mut self) {
         if self.0 != 0 {
+            // SAFETY: destroys the popup menu created by CreatePopupMenu.
             unsafe {
                 DestroyMenu(self.0);
             }
             self.0 = 0;
-        }
-    }
-}
-
-struct TrayIconGuard {
-    hwnd: Hwnd,
-    active: bool,
-}
-
-impl TrayIconGuard {
-    fn install(hwnd: Hwnd, icon: Hicon, tooltip: &str) -> Self {
-        let mut nid: NotifyIconDataW = unsafe { zeroed() };
-        nid.cb_size = size_of::<NotifyIconDataW>() as Dword;
-        nid.h_wnd = hwnd;
-        nid.u_id = TRAY_ICON_ID;
-        nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.u_callback_message = WM_TRAY_CALLBACK;
-        nid.h_icon = icon;
-        write_utf16_fixed(&mut nid.sz_tip, tooltip);
-        let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
-        Self {
-            hwnd,
-            active: ok != 0,
-        }
-    }
-}
-
-impl Drop for TrayIconGuard {
-    fn drop(&mut self) {
-        if self.active && self.hwnd != 0 {
-            let mut nid: NotifyIconDataW = unsafe { zeroed() };
-            nid.cb_size = size_of::<NotifyIconDataW>() as Dword;
-            nid.h_wnd = self.hwnd;
-            nid.u_id = TRAY_ICON_ID;
-            unsafe {
-                Shell_NotifyIconW(NIM_DELETE, &nid);
-            }
-            self.active = false;
         }
     }
 }
@@ -645,6 +588,7 @@ impl FontCache {
         }
         let face_name = if monospace { "Consolas" } else { "Segoe UI" };
         let wide = to_wide_null(face_name);
+        // SAFETY: `wide` is a null-terminated UTF-16 face name living for the duration of the call.
         let hfont = unsafe {
             CreateFontW(
                 -height_px.max(8),
@@ -670,13 +614,123 @@ impl FontCache {
     }
 }
 
-struct ShellState<'a> {
-    callbacks: &'a mut dyn ShellCallbacks,
-    config: ShellConfig,
-    main_hwnd: Hwnd,
+struct SelectObjGuard {
+    hdc: Hdc,
+    prev: Hgdiobj,
+}
+
+impl SelectObjGuard {
+    fn select(hdc: Hdc, obj: Hgdiobj) -> Self {
+        let prev = if hdc != 0 && obj != 0 {
+            // SAFETY: caller ensures `hdc` and `obj` are live GDI handles for the guard's scope.
+            unsafe { SelectObject(hdc, obj) }
+        } else {
+            0
+        };
+        Self { hdc, prev }
+    }
+}
+
+impl Drop for SelectObjGuard {
+    fn drop(&mut self) {
+        if self.hdc != 0 && self.prev != 0 {
+            // SAFETY: restores the object displaced by `SelectObjGuard::select` while `hdc` is live.
+            unsafe {
+                SelectObject(self.hdc, self.prev);
+            }
+            self.prev = 0;
+        }
+    }
+}
+
+struct ShellRuntime<'a> {
+    tray_hwnd: Hwnd,
+    tray_active: bool,
     popover_hwnd: Hwnd,
-    font_cache: FontCache,
-    bg_brush: GdiObjGuard,
+    main_hwnd: Hwnd,
+    state: *mut ShellState<'a>,
+    h_instance: Hinstance,
+    main_class: Vec<u16>,
+    pop_class: Vec<u16>,
+    main_class_registered: bool,
+    pop_class_registered: bool,
+    _app_icon: Option<IconGuard>,
+    _marker: PhantomData<Box<ShellState<'a>>>,
+}
+
+impl<'a> ShellRuntime<'a> {
+    fn state(&self) -> Option<&ShellState<'a>> {
+        if self.state.is_null() {
+            None
+        } else {
+            // SAFETY: `self.state` is a live boxed `ShellState` exclusively owned by `self`.
+            Some(unsafe { &*self.state })
+        }
+    }
+}
+
+impl Drop for ShellRuntime<'_> {
+    fn drop(&mut self) {
+        if self.tray_active && self.tray_hwnd != 0 {
+            // SAFETY: NotifyIconDataW is plain-old-data and zero is a valid initial state.
+            let mut nid: NotifyIconDataW = unsafe { zeroed() };
+            nid.cb_size = size_of::<NotifyIconDataW>() as Dword;
+            nid.h_wnd = self.tray_hwnd;
+            nid.u_id = TRAY_ICON_ID;
+            // SAFETY: removes the tray icon before destroying its owning HWND.
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            self.tray_active = false;
+        }
+        if self.main_hwnd != 0 {
+            // SAFETY: stops the animation timer before tearing down the main window.
+            unsafe {
+                KillTimer(self.main_hwnd, TIMER_ANIMATION_ID);
+            }
+        }
+        for hwnd in [self.popover_hwnd, self.main_hwnd] {
+            if hwnd != 0 {
+                // SAFETY: clear GWLP_USERDATA before DestroyWindow so teardown messages see null.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    DestroyWindow(hwnd);
+                }
+            }
+        }
+        self.popover_hwnd = 0;
+        self.main_hwnd = 0;
+        if !self.state.is_null() {
+            // SAFETY: both HWNDs have been destroyed with GWLP_USERDATA zeroed, so no alias remains.
+            unsafe {
+                drop(Box::from_raw(self.state));
+            }
+            self.state = null_mut();
+        }
+        if self.pop_class_registered {
+            // SAFETY: popover window is destroyed; unregistering its class cannot fail due to live HWND.
+            unsafe {
+                UnregisterClassW(self.pop_class.as_ptr(), self.h_instance);
+            }
+            self.pop_class_registered = false;
+        }
+        if self.main_class_registered {
+            // SAFETY: main window is destroyed; unregistering its class is now safe.
+            unsafe {
+                UnregisterClassW(self.main_class.as_ptr(), self.h_instance);
+            }
+            self.main_class_registered = false;
+        }
+    }
+}
+
+struct ShellState<'a> {
+    callbacks: RefCell<&'a mut dyn ShellCallbacks>,
+    font_cache: RefCell<FontCache>,
+    pending_file_picker: Cell<bool>,
+    config: ShellConfig,
+    main_hwnd: Cell<Hwnd>,
+    popover_hwnd: Cell<Hwnd>,
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -776,13 +830,11 @@ fn create_app_icon() -> Option<IconGuard> {
             let in_l = (9..=13).contains(&x) && (7..=24).contains(&y)
                 || (9..=23).contains(&x) && (20..=24).contains(&y);
             if in_l {
-                // Dark ink (#07131A) in BGRA
                 pixels[idx] = 0x1A;
                 pixels[idx + 1] = 0x13;
                 pixels[idx + 2] = 0x07;
                 pixels[idx + 3] = 255;
             } else {
-                // Cyan gradient (#38BDF8 -> #0EA5E9) in BGRA
                 let t = y as f32 / (SIZE - 1) as f32;
                 let r = (56.0 * (1.0 - t) + 14.0 * t) as u8;
                 let g = (189.0 * (1.0 - t) + 165.0 * t) as u8;
@@ -817,14 +869,17 @@ fn create_app_icon() -> Option<IconGuard> {
     }
 }
 
-fn paint_frame(hwnd: Hwnd, state: &mut ShellState<'_>, kind: WindowKind) {
+fn paint_frame(hwnd: Hwnd, state: &ShellState<'_>, kind: WindowKind) {
+    // SAFETY: PaintStruct is plain-old-data and zero is a valid initial state.
     let mut ps: PaintStruct = unsafe { zeroed() };
+    // SAFETY: called only during WM_PAINT before any RefCell borrow.
     let paint_dc = unsafe { BeginPaint(hwnd, &mut ps) };
     if paint_dc == 0 {
         return;
     }
 
     let mut rect = Rect::default();
+    // SAFETY: `hwnd` is live and `rect` is valid writable memory.
     unsafe {
         GetClientRect(hwnd, &mut rect);
     }
@@ -832,12 +887,21 @@ fn paint_frame(hwnd: Hwnd, state: &mut ShellState<'_>, kind: WindowKind) {
     let height = (rect.bottom - rect.top).max(1) as u32;
     let metrics = current_metrics(hwnd);
 
-    let frame: RenderedFrame = match kind {
-        WindowKind::Main => state.callbacks.render_main(width, height, metrics),
-        WindowKind::TrayPopover => state.callbacks.render_popover(width, height, metrics),
+    let frame: Option<RenderedFrame> = {
+        state
+            .callbacks
+            .try_borrow_mut()
+            .ok()
+            .map(|mut cb| match kind {
+                WindowKind::Main => cb.render_main(width, height, metrics),
+                WindowKind::TrayPopover => cb.render_popover(width, height, metrics),
+            })
     };
 
-    blit_frame_with_cleartype(paint_dc, &frame, &mut state.font_cache, state.bg_brush.0);
+    if let Some(frame) = frame {
+        blit_frame_with_cleartype(paint_dc, &frame, &state.font_cache);
+    }
+    // SAFETY: pairs strictly with BeginPaint above with no RefMut borrows held.
     unsafe {
         EndPaint(hwnd, &ps);
     }
@@ -846,8 +910,7 @@ fn paint_frame(hwnd: Hwnd, state: &mut ShellState<'_>, kind: WindowKind) {
 fn blit_frame_with_cleartype(
     paint_dc: Hdc,
     frame: &RenderedFrame,
-    font_cache: &mut FontCache,
-    fallback_brush: Hbrush,
+    font_cache: &RefCell<FontCache>,
 ) {
     let w = frame.framebuffer.width as i32;
     let h = frame.framebuffer.height as i32;
@@ -855,17 +918,9 @@ fn blit_frame_with_cleartype(
         return;
     }
 
+    // SAFETY: `paint_dc` is a valid device context from BeginPaint.
     let mem_dc = unsafe { CreateCompatibleDC(paint_dc) };
     if mem_dc == 0 {
-        let rc = Rect {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        };
-        unsafe {
-            FillRect(paint_dc, &rc, fallback_brush);
-        }
         return;
     }
     let _mem_guard = MemDcGuard(mem_dc);
@@ -885,17 +940,21 @@ fn blit_frame_with_cleartype(
     };
 
     let mut bits_ptr: *mut c_void = null_mut();
+    // SAFETY: `bmi` describes a 32-bit top-down RGB DIB matching `bits_ptr`.
     let dib = unsafe { CreateDIBSection(paint_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, 0, 0) };
     if dib == 0 || bits_ptr.is_null() {
         return;
     }
     let _dib_guard = GdiObjGuard(dib);
-    let old_bmp = unsafe { SelectObject(mem_dc, dib) };
+    // Declared after `_dib_guard` so Rust drops `_bmp_select` before `DeleteObject(dib)`.
+    let _bmp_select = SelectObjGuard::select(mem_dc, dib);
 
     let byte_len = (w as usize) * (h as usize) * 4;
+    // SAFETY: CreateDIBSection allocated `w * h * 4` bytes writable until `dib` is deleted.
     let dst = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len) };
     frame.framebuffer.copy_to_bgra(dst);
 
+    // SAFETY: `mem_dc` is a live memory DC owned by `_mem_guard`.
     unsafe {
         SetBkMode(mem_dc, TRANSPARENT);
     }
@@ -904,23 +963,24 @@ fn blit_frame_with_cleartype(
         draw_text_cmd(mem_dc, cmd, font_cache);
     }
 
+    // SAFETY: `paint_dc` and `mem_dc` are valid and hold identically sized surfaces.
     unsafe {
         BitBlt(paint_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-        SelectObject(mem_dc, old_bmp);
     }
 }
 
-fn draw_text_cmd(hdc: Hdc, cmd: &TextDrawCmd, font_cache: &mut FontCache) {
+fn draw_text_cmd(hdc: Hdc, cmd: &TextDrawCmd, font_cache: &RefCell<FontCache>) {
     if cmd.text.is_empty() {
         return;
     }
     let height_px = cmd.size_px.round().max(8.0) as i32;
-    let hfont = font_cache.get_or_create(height_px, cmd.weight, cmd.monospace);
-    let old_font = if hfont != 0 {
-        unsafe { SelectObject(hdc, hfont) }
-    } else {
-        0
-    };
+    let hfont = font_cache
+        .try_borrow_mut()
+        .ok()
+        .map(|mut cache| cache.get_or_create(height_px, cmd.weight, cmd.monospace))
+        .unwrap_or(0);
+    let _font_select = SelectObjGuard::select(hdc, hfont);
+    // SAFETY: `hdc` is a live memory DC for this paint pass.
     unsafe {
         SetTextColor(hdc, colorref(cmd.color));
     }
@@ -937,29 +997,36 @@ fn draw_text_cmd(hdc: Hdc, cmd: &TextDrawCmd, font_cache: &mut FontCache) {
     };
     let flags = if cmd.wrap {
         align_flag | DT_WORDBREAK | DT_NOPREFIX
+    } else if cmd.no_ellipsis {
+        align_flag | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
     } else {
         align_flag | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
     };
     let wide = to_wide_null(&cmd.text);
+    // SAFETY: `wide` is null-terminated and `rc` is valid writable memory.
     unsafe {
         DrawTextW(hdc, wide.as_ptr(), -1, &mut rc, flags);
-        if old_font != 0 {
-            SelectObject(hdc, old_font);
-        }
     }
 }
 
 fn position_and_show_popover(state: &ShellState<'_>) {
-    let hwnd = state.popover_hwnd;
+    let hwnd = state.popover_hwnd.get();
     if hwnd == 0 {
         return;
     }
-    let scale = window_dpi_scale(state.main_hwnd).max(1.0);
+    let desired_height = {
+        let Ok(cb) = state.callbacks.try_borrow() else {
+            return;
+        };
+        cb.desired_popover_height()
+    };
+    let scale = window_dpi_scale(state.main_hwnd.get()).max(1.0);
     let width = (state.config.popover_width as f32 * scale).round() as i32;
-    let height = (state.callbacks.desired_popover_height() as f32 * scale).round() as i32;
+    let height = (desired_height as f32 * scale).round() as i32;
     let margin = (10.0 * scale).round() as i32;
 
     let mut work_area = Rect::default();
+    // SAFETY: `work_area` is valid writable memory for SPI_GETWORKAREA.
     let ok = unsafe {
         SystemParametersInfoW(
             SPI_GETWORKAREA,
@@ -976,6 +1043,7 @@ fn position_and_show_popover(state: &ShellState<'_>) {
     } else {
         (100, 100)
     };
+    // SAFETY: no RefCell borrows are held across message-dispatching Win32 calls.
     unsafe {
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
         SetForegroundWindow(hwnd);
@@ -1014,51 +1082,59 @@ fn show_tray_context_menu(hwnd: Hwnd) {
     }
 }
 
-fn execute_action(state: &mut ShellState<'_>, action: ShellAction) {
+fn dispatch_event(state: &ShellState<'_>, event: ShellEvent) -> ShellAction {
+    let Ok(mut cb) = state.callbacks.try_borrow_mut() else {
+        return ShellAction::None;
+    };
+    cb.handle_event(event)
+}
+
+fn execute_action(state: &ShellState<'_>, action: ShellAction) {
+    let main_hwnd = state.main_hwnd.get();
+    let popover_hwnd = state.popover_hwnd.get();
     match action {
         ShellAction::None => {}
+        // SAFETY: no RefCell borrows are held across Win32 calls below.
         ShellAction::Redraw => unsafe {
-            if state.main_hwnd != 0 {
-                InvalidateRect(state.main_hwnd, null(), 0);
+            if main_hwnd != 0 {
+                InvalidateRect(main_hwnd, null(), 0);
             }
-            if state.popover_hwnd != 0 && IsWindowVisible(state.popover_hwnd) != 0 {
-                InvalidateRect(state.popover_hwnd, null(), 0);
+            if popover_hwnd != 0 && IsWindowVisible(popover_hwnd) != 0 {
+                InvalidateRect(popover_hwnd, null(), 0);
             }
         },
         ShellAction::ShowMain => unsafe {
-            if state.popover_hwnd != 0 {
-                ShowWindow(state.popover_hwnd, SW_HIDE);
+            if popover_hwnd != 0 {
+                ShowWindow(popover_hwnd, SW_HIDE);
             }
-            if state.main_hwnd != 0 {
-                ShowWindow(state.main_hwnd, SW_RESTORE);
-                ShowWindow(state.main_hwnd, SW_SHOW);
-                SetForegroundWindow(state.main_hwnd);
-                InvalidateRect(state.main_hwnd, null(), 0);
+            if main_hwnd != 0 {
+                ShowWindow(main_hwnd, SW_RESTORE);
+                ShowWindow(main_hwnd, SW_SHOW);
+                SetForegroundWindow(main_hwnd);
+                InvalidateRect(main_hwnd, null(), 0);
             }
         },
         ShellAction::HideMain => unsafe {
-            if state.main_hwnd != 0 {
-                ShowWindow(state.main_hwnd, SW_HIDE);
+            if main_hwnd != 0 {
+                ShowWindow(main_hwnd, SW_HIDE);
             }
         },
         ShellAction::TogglePopover => unsafe {
-            if state.popover_hwnd != 0 {
-                if IsWindowVisible(state.popover_hwnd) != 0 {
-                    ShowWindow(state.popover_hwnd, SW_HIDE);
+            if popover_hwnd != 0 {
+                if IsWindowVisible(popover_hwnd) != 0 {
+                    ShowWindow(popover_hwnd, SW_HIDE);
                 } else {
                     position_and_show_popover(state);
                 }
             }
         },
         ShellAction::HidePopover => unsafe {
-            if state.popover_hwnd != 0 {
-                ShowWindow(state.popover_hwnd, SW_HIDE);
+            if popover_hwnd != 0 {
+                ShowWindow(popover_hwnd, SW_HIDE);
             }
         },
         ShellAction::OpenFilePicker => {
-            // Defer modal GetOpenFileNameW until after DispatchMessageW unwinds
-            // so no `&mut ShellState` reference is live across nested OS message loops.
-            PENDING_FILE_PICKER.store(true, Ordering::Release);
+            state.pending_file_picker.set(true);
         }
         ShellAction::Quit => unsafe {
             PostQuitMessage(0);
@@ -1080,21 +1156,18 @@ unsafe extern "system" fn main_wnd_proc(
     w_param: Wparam,
     l_param: Lparam,
 ) -> Lresult {
-    if IN_MODAL_LOOP.load(Ordering::Acquire) {
-        return unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) };
-    }
     if msg == WM_TRAY_CALLBACK && ((l_param as u32) & 0xFFFF) == WM_RBUTTONUP {
-        // TrackPopupMenu runs a nested message loop; call before borrowing ShellState.
-        IN_MODAL_LOOP.store(true, Ordering::Release);
         show_tray_context_menu(hwnd);
-        IN_MODAL_LOOP.store(false, Ordering::Release);
         return 0;
     }
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ShellState<'_>;
+    // SAFETY: GWLP_USERDATA is either 0 or points to a live boxed ShellState owned by ShellRuntime.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ShellState<'_>;
     if ptr.is_null() {
+        // SAFETY: fallback to default Win32 window procedure when no ShellState is attached.
         return unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) };
     }
-    let state = unsafe { &mut *ptr };
+    // SAFETY: shared reference only; all mutable state uses RefCell::try_borrow_mut / Cell.
+    let state = unsafe { &*ptr };
 
     match msg {
         WM_ERASEBKGND => 1,
@@ -1103,6 +1176,7 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_GETMINMAXINFO => {
+            // SAFETY: Win32 guarantees `l_param` points to a valid MinMaxInfo for WM_GETMINMAXINFO.
             let mmi = unsafe { &mut *(l_param as *mut MinMaxInfo) };
             let scale = window_dpi_scale(hwnd).max(1.0);
             let mut rc = Rect {
@@ -1111,6 +1185,7 @@ unsafe extern "system" fn main_wnd_proc(
                 right: (state.config.min_width as f32 * scale).round() as i32,
                 bottom: (state.config.min_height as f32 * scale).round() as i32,
             };
+            // SAFETY: `rc` is valid writable memory.
             unsafe {
                 AdjustWindowRectExForDpi(
                     &mut rc,
@@ -1127,14 +1202,14 @@ unsafe extern "system" fn main_wnd_proc(
         WM_SIZE => {
             let width = ((l_param as usize) & 0xFFFF) as u32;
             let height = (((l_param as usize) >> 16) & 0xFFFF) as u32;
-            let action = state
-                .callbacks
-                .handle_event(ShellEvent::Resize { width, height });
+            let action = dispatch_event(state, ShellEvent::Resize { width, height });
             execute_action(state, action);
             0
         }
         WM_DPICHANGED => {
+            // SAFETY: Win32 guarantees `l_param` points to the suggested Rect for WM_DPICHANGED.
             let suggested = unsafe { &*(l_param as *const Rect) };
+            // SAFETY: no RefCell borrows are held across SetWindowPos/InvalidateRect.
             unsafe {
                 SetWindowPos(
                     hwnd,
@@ -1150,57 +1225,69 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_LBUTTONDOWN => {
+            // SAFETY: SetCapture is called with no RefCell borrows held.
             unsafe {
                 SetCapture(hwnd);
             }
-            let action = state.callbacks.handle_event(ShellEvent::PointerDown {
-                window: WindowKind::Main,
-                x: low_word_i16(l_param),
-                y: high_word_i16(l_param),
-            });
+            let action = dispatch_event(
+                state,
+                ShellEvent::PointerDown {
+                    window: WindowKind::Main,
+                    x: low_word_i16(l_param),
+                    y: high_word_i16(l_param),
+                },
+            );
             execute_action(state, action);
             0
         }
         WM_MOUSEMOVE => {
-            let action = state.callbacks.handle_event(ShellEvent::PointerMove {
-                window: WindowKind::Main,
-                x: low_word_i16(l_param),
-                y: high_word_i16(l_param),
-            });
+            let action = dispatch_event(
+                state,
+                ShellEvent::PointerMove {
+                    window: WindowKind::Main,
+                    x: low_word_i16(l_param),
+                    y: high_word_i16(l_param),
+                },
+            );
             execute_action(state, action);
             0
         }
         WM_LBUTTONUP => {
+            // SAFETY: ReleaseCapture is called with no RefCell borrows held.
             unsafe {
                 ReleaseCapture();
             }
-            let action = state.callbacks.handle_event(ShellEvent::PointerUp {
-                window: WindowKind::Main,
-                x: low_word_i16(l_param),
-                y: high_word_i16(l_param),
-            });
+            let action = dispatch_event(
+                state,
+                ShellEvent::PointerUp {
+                    window: WindowKind::Main,
+                    x: low_word_i16(l_param),
+                    y: high_word_i16(l_param),
+                },
+            );
             execute_action(state, action);
             0
         }
         WM_MOUSEWHEEL => {
             let wheel_raw = ((w_param >> 16) & 0xFFFF) as i16 as f32;
-            let action = state.callbacks.handle_event(ShellEvent::Wheel {
-                window: WindowKind::Main,
-                delta_y: wheel_raw / 120.0 * 48.0,
-            });
+            let action = dispatch_event(
+                state,
+                ShellEvent::Wheel {
+                    window: WindowKind::Main,
+                    delta_y: wheel_raw / 120.0 * 48.0,
+                },
+            );
             execute_action(state, action);
             0
         }
         WM_KEYDOWN => {
-            let action = state
-                .callbacks
-                .handle_event(ShellEvent::KeyDown { vk: w_param as u32 });
+            let action = dispatch_event(state, ShellEvent::KeyDown { vk: w_param as u32 });
             execute_action(state, action);
             0
         }
         WM_TIMER => {
             if w_param == TIMER_ANIMATION_ID && !is_reduced_motion_enabled() {
-                let action = state.callbacks.handle_event(ShellEvent::TimerTick);
+                let action = dispatch_event(state, ShellEvent::TimerTick);
                 execute_action(state, action);
             }
             0
@@ -1208,7 +1295,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_TRAY_CALLBACK => {
             let event_msg = (l_param as u32) & 0xFFFF;
             if event_msg == WM_LBUTTONUP {
-                let action = state.callbacks.handle_event(ShellEvent::TrayLeftClick);
+                let action = dispatch_event(state, ShellEvent::TrayLeftClick);
                 execute_action(state, action);
             }
             0
@@ -1222,23 +1309,25 @@ unsafe extern "system" fn main_wnd_proc(
                 _ => None,
             };
             if let Some(event) = ev {
-                let action = state.callbacks.handle_event(event);
+                let action = dispatch_event(state, event);
                 execute_action(state, action);
             }
             0
         }
         WM_CLOSE => {
-            let action = state.callbacks.handle_event(ShellEvent::WindowClose);
+            let action = dispatch_event(state, ShellEvent::WindowClose);
             execute_action(state, action);
             0
         }
         WM_DESTROY => {
+            // SAFETY: stop animation timer and signal the message loop to exit.
             unsafe {
                 KillTimer(hwnd, TIMER_ANIMATION_ID);
                 PostQuitMessage(0);
             }
             0
         }
+        // SAFETY: no RefCell borrows are held across DefWindowProcW.
         _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
     }
 }
@@ -1249,14 +1338,14 @@ unsafe extern "system" fn popover_wnd_proc(
     w_param: Wparam,
     l_param: Lparam,
 ) -> Lresult {
-    if IN_MODAL_LOOP.load(Ordering::Acquire) {
-        return unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) };
-    }
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ShellState<'_>;
+    // SAFETY: GWLP_USERDATA is either 0 or points to a live boxed ShellState owned by ShellRuntime.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ShellState<'_>;
     if ptr.is_null() {
+        // SAFETY: fallback to default Win32 window procedure when no ShellState is attached.
         return unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) };
     }
-    let state = unsafe { &mut *ptr };
+    // SAFETY: shared reference only; all mutable state uses RefCell::try_borrow_mut / Cell.
+    let state = unsafe { &*ptr };
 
     match msg {
         WM_ERASEBKGND => 1,
@@ -1265,37 +1354,42 @@ unsafe extern "system" fn popover_wnd_proc(
             0
         }
         WM_LBUTTONDOWN => {
-            let action = state.callbacks.handle_event(ShellEvent::PointerDown {
-                window: WindowKind::TrayPopover,
-                x: low_word_i16(l_param),
-                y: high_word_i16(l_param),
-            });
+            let action = dispatch_event(
+                state,
+                ShellEvent::PointerDown {
+                    window: WindowKind::TrayPopover,
+                    x: low_word_i16(l_param),
+                    y: high_word_i16(l_param),
+                },
+            );
             execute_action(state, action);
             0
         }
         WM_LBUTTONUP => {
-            let action = state.callbacks.handle_event(ShellEvent::PointerUp {
-                window: WindowKind::TrayPopover,
-                x: low_word_i16(l_param),
-                y: high_word_i16(l_param),
-            });
+            let action = dispatch_event(
+                state,
+                ShellEvent::PointerUp {
+                    window: WindowKind::TrayPopover,
+                    x: low_word_i16(l_param),
+                    y: high_word_i16(l_param),
+                },
+            );
             execute_action(state, action);
             0
         }
         WM_ACTIVATE => {
             if (w_param & 0xFFFF) == WA_INACTIVE {
-                let action = state.callbacks.handle_event(ShellEvent::FocusLostPopover);
+                let action = dispatch_event(state, ShellEvent::FocusLostPopover);
                 execute_action(state, action);
             }
             0
         }
         WM_KEYDOWN => {
-            let action = state
-                .callbacks
-                .handle_event(ShellEvent::KeyDown { vk: w_param as u32 });
+            let action = dispatch_event(state, ShellEvent::KeyDown { vk: w_param as u32 });
             execute_action(state, action);
             0
         }
+        // SAFETY: no RefCell borrows are held across DefWindowProcW.
         _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
     }
 }
@@ -1305,20 +1399,49 @@ pub(crate) fn run_win32_shell(
     config: ShellConfig,
     callbacks: &mut dyn ShellCallbacks,
 ) -> Result<(), String> {
+    // SAFETY: enables per-monitor DPI v2 before creating any top-level window.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    // SAFETY: null requests the current executable module handle.
     let h_instance = unsafe { GetModuleHandleW(null()) };
+    // SAFETY: IDC_ARROW is a standard system cursor resource ID.
     let cursor = unsafe { LoadCursorW(0, IDC_ARROW as *const u16) };
     let app_icon = create_app_icon();
-    let bg_brush = unsafe { CreateSolidBrush(colorref(ShellColor::rgb(18, 21, 28))) };
-    if bg_brush == 0 {
-        return Err("CreateSolidBrush failed".to_string());
-    }
-    let bg_brush_guard = GdiObjGuard(bg_brush);
-
+    let app_icon_handle = app_icon.as_ref().map_or(0, |g| g.0);
     let main_class = to_wide_null(MAIN_CLASS_NAME);
+    let pop_class = to_wide_null(POPOVER_CLASS_NAME);
+    let app_title = config.app_title.clone();
+    let default_width = config.default_width;
+    let default_height = config.default_height;
+    let popover_width = config.popover_width;
+    let popover_height = config.popover_height;
+
+    let state = Box::new(ShellState {
+        callbacks: RefCell::new(callbacks),
+        font_cache: RefCell::new(FontCache::new()),
+        pending_file_picker: Cell::new(false),
+        config,
+        main_hwnd: Cell::new(0),
+        popover_hwnd: Cell::new(0),
+    });
+
+    let mut runtime = ShellRuntime {
+        tray_hwnd: 0,
+        tray_active: false,
+        popover_hwnd: 0,
+        main_hwnd: 0,
+        state: Box::into_raw(state),
+        h_instance,
+        main_class,
+        pop_class,
+        main_class_registered: false,
+        pop_class_registered: false,
+        _app_icon: app_icon,
+        _marker: PhantomData,
+    };
+
     let main_wc = WndClassExW {
         cb_size: size_of::<WndClassExW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
@@ -1326,18 +1449,20 @@ pub(crate) fn run_win32_shell(
         cb_cls_extra: 0,
         cb_wnd_extra: 0,
         h_instance,
-        h_icon: app_icon.as_ref().map_or(0, |g| g.0),
+        h_icon: app_icon_handle,
         h_cursor: cursor,
-        hbr_background: bg_brush_guard.0,
+        // WM_ERASEBKGND returns 1 so no background brush is needed.
+        hbr_background: 0,
         lpsz_menu_name: null(),
-        lpsz_class_name: main_class.as_ptr(),
-        h_icon_sm: app_icon.as_ref().map_or(0, |g| g.0),
+        lpsz_class_name: runtime.main_class.as_ptr(),
+        h_icon_sm: app_icon_handle,
     };
+    // SAFETY: `runtime.main_class` stays pinned inside `runtime` until after UnregisterClassW.
     if unsafe { RegisterClassExW(&main_wc) } == 0 {
         return Err("RegisterClassExW (main window) failed".to_string());
     }
+    runtime.main_class_registered = true;
 
-    let pop_class = to_wide_null(POPOVER_CLASS_NAME);
     let pop_wc = WndClassExW {
         cb_size: size_of::<WndClassExW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
@@ -1347,26 +1472,29 @@ pub(crate) fn run_win32_shell(
         h_instance,
         h_icon: 0,
         h_cursor: cursor,
-        hbr_background: bg_brush_guard.0,
+        hbr_background: 0,
         lpsz_menu_name: null(),
-        lpsz_class_name: pop_class.as_ptr(),
+        lpsz_class_name: runtime.pop_class.as_ptr(),
         h_icon_sm: 0,
     };
+    // SAFETY: `runtime.pop_class` stays pinned inside `runtime` until after UnregisterClassW.
     if unsafe { RegisterClassExW(&pop_wc) } == 0 {
         return Err("RegisterClassExW (tray popover) failed".to_string());
     }
+    runtime.pop_class_registered = true;
 
-    let title_wide = to_wide_null(&config.app_title);
+    let title_wide = to_wide_null(&app_title);
+    // SAFETY: class name and window title are null-terminated UTF-16 buffers.
     let main_hwnd = unsafe {
         CreateWindowExW(
             0,
-            main_class.as_ptr(),
+            runtime.main_class.as_ptr(),
             title_wide.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            config.default_width as i32,
-            config.default_height as i32,
+            default_width as i32,
+            default_height as i32,
             0,
             0,
             h_instance,
@@ -1376,17 +1504,20 @@ pub(crate) fn run_win32_shell(
     if main_hwnd == 0 {
         return Err("CreateWindowExW (main window) failed".to_string());
     }
-    let main_guard = HwndGuard(main_hwnd);
-    apply_dark_titlebar(main_guard.get());
+    runtime.main_hwnd = main_hwnd;
+    if let Some(st) = runtime.state() {
+        st.main_hwnd.set(main_hwnd);
+    }
+    apply_dark_titlebar(main_hwnd);
 
-    // Adjust outer frame so client area matches requested DIP size cleanly.
-    let dpi_scale = window_dpi_scale(main_guard.get()).max(1.0);
+    let dpi_scale = window_dpi_scale(main_hwnd).max(1.0);
     let mut client_rect = Rect {
         left: 0,
         top: 0,
-        right: (config.default_width as f32 * dpi_scale).round() as i32,
-        bottom: (config.default_height as f32 * dpi_scale).round() as i32,
+        right: (default_width as f32 * dpi_scale).round() as i32,
+        bottom: (default_height as f32 * dpi_scale).round() as i32,
     };
+    // SAFETY: `main_hwnd` is live and `client_rect` is valid writable memory.
     unsafe {
         AdjustWindowRectExForDpi(
             &mut client_rect,
@@ -1396,7 +1527,7 @@ pub(crate) fn run_win32_shell(
             (dpi_scale * DEFAULT_DPI as f32).round() as u32,
         );
         SetWindowPos(
-            main_guard.get(),
+            main_hwnd,
             0,
             0,
             0,
@@ -1406,17 +1537,18 @@ pub(crate) fn run_win32_shell(
         );
     }
 
+    // SAFETY: class name, window title, and parent HWND are valid.
     let pop_hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            pop_class.as_ptr(),
+            runtime.pop_class.as_ptr(),
             title_wide.as_ptr(),
             WS_POPUP,
             0,
             0,
-            config.popover_width as i32,
-            config.popover_height as i32,
-            main_guard.get(),
+            popover_width as i32,
+            popover_height as i32,
+            main_hwnd,
             0,
             h_instance,
             null_mut(),
@@ -1425,91 +1557,92 @@ pub(crate) fn run_win32_shell(
     if pop_hwnd == 0 {
         return Err("CreateWindowExW (tray popover) failed".to_string());
     }
-    let pop_guard = HwndGuard(pop_hwnd);
-    apply_dark_titlebar(pop_guard.get());
+    runtime.popover_hwnd = pop_hwnd;
+    if let Some(st) = runtime.state() {
+        st.popover_hwnd.set(pop_hwnd);
+    }
+    apply_dark_titlebar(pop_hwnd);
 
-    let mut state = ShellState {
-        callbacks,
-        config,
-        main_hwnd: main_guard.get(),
-        popover_hwnd: pop_guard.get(),
-        font_cache: FontCache::new(),
-        bg_brush: bg_brush_guard,
-    };
-
+    // SAFETY: `runtime.state` outlives both HWNDs because `ShellRuntime::drop` destroys them first.
     unsafe {
-        SetWindowLongPtrW(
-            main_guard.get(),
-            GWLP_USERDATA,
-            (&mut state as *mut ShellState<'_>) as isize,
-        );
-        SetWindowLongPtrW(
-            pop_guard.get(),
-            GWLP_USERDATA,
-            (&mut state as *mut ShellState<'_>) as isize,
-        );
+        SetWindowLongPtrW(main_hwnd, GWLP_USERDATA, runtime.state as isize);
+        SetWindowLongPtrW(pop_hwnd, GWLP_USERDATA, runtime.state as isize);
     }
 
-    let _tray_guard = TrayIconGuard::install(
-        main_guard.get(),
-        app_icon.as_ref().map_or(0, |g| g.0),
-        &state.config.app_title,
-    );
+    // SAFETY: NotifyIconDataW is plain-old-data and zero is a valid initial state.
+    let mut nid: NotifyIconDataW = unsafe { zeroed() };
+    nid.cb_size = size_of::<NotifyIconDataW>() as Dword;
+    nid.h_wnd = main_hwnd;
+    nid.u_id = TRAY_ICON_ID;
+    nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.u_callback_message = WM_TRAY_CALLBACK;
+    nid.h_icon = app_icon_handle;
+    write_utf16_fixed(&mut nid.sz_tip, &app_title);
+    // SAFETY: registers the tray icon owned by `main_hwnd`; removed in `ShellRuntime::drop`.
+    let tray_ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+    runtime.tray_hwnd = main_hwnd;
+    runtime.tray_active = tray_ok != 0;
 
+    // SAFETY: `main_hwnd` is live with `GWLP_USERDATA` initialized.
     unsafe {
-        SetTimer(
-            main_guard.get(),
-            TIMER_ANIMATION_ID,
-            TIMER_ANIMATION_MS,
-            null(),
-        );
-        ShowWindow(main_guard.get(), SW_SHOW);
-        UpdateWindow(main_guard.get());
+        SetTimer(main_hwnd, TIMER_ANIMATION_ID, TIMER_ANIMATION_MS, null());
+        ShowWindow(main_hwnd, SW_SHOW);
+        UpdateWindow(main_hwnd);
     }
 
+    // SAFETY: Msg is plain-old-data and zero is a valid initial state.
     let mut msg: Msg = unsafe { zeroed() };
     loop {
+        // SAFETY: pumps messages for this thread until WM_QUIT or error.
         let ret = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
         if ret <= 0 {
             break;
         }
+        // SAFETY: `msg` was populated by GetMessageW.
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if PENDING_FILE_PICKER.swap(false, Ordering::AcqRel) {
-            IN_MODAL_LOOP.store(true, Ordering::Release);
-            let chosen = open_settings_db_dialog("Choose Logitech G HUB settings.db");
-            IN_MODAL_LOOP.store(false, Ordering::Release);
-            let next = state.callbacks.file_selected(chosen);
-            execute_action(&mut state, next);
+        if let Some(state) = runtime.state() {
+            if state.pending_file_picker.replace(false) {
+                let chosen =
+                    open_settings_db_dialog(main_hwnd, "Choose Logitech G HUB settings.db");
+                let next = state
+                    .callbacks
+                    .try_borrow_mut()
+                    .map(|mut cb| cb.file_selected(chosen))
+                    .unwrap_or(ShellAction::Redraw);
+                execute_action(state, next);
+                // SAFETY: ensures the main window repaints cleanly after the modal file dialog closes.
+                unsafe {
+                    InvalidateRect(main_hwnd, null(), 0);
+                }
+            }
         }
     }
 
-    // Remove tray icon before destroying its owning HWND, and destroy windows before `state` drops.
-    drop(_tray_guard);
-    drop(pop_guard);
-    drop(main_guard);
-    drop(state);
     Ok(())
 }
 
 /// Opens a native Windows file dialog (`GetOpenFileNameW`) for G HUB `settings.db` or JSON.
-pub(crate) fn open_settings_db_dialog(title: &str) -> Option<String> {
+pub(crate) fn open_settings_db_dialog(owner_hwnd: Hwnd, title: &str) -> Option<String> {
     let mut file_buf = vec![0u16; 1024];
     // Double-null-terminated UTF-16 filter pairs.
     let filter_str = "G HUB database & JSON (*.db;*.json)\0*.db;*.json\0All files (*.*)\0*.*\0\0";
     let filter_wide: Vec<u16> = filter_str.encode_utf16().collect();
     let title_wide = to_wide_null(title);
 
+    // SAFETY: OpenFileNameW is plain-old-data and zero is a valid initial state.
     let mut ofn: OpenFileNameW = unsafe { zeroed() };
     ofn.l_struct_size = size_of::<OpenFileNameW>() as Dword;
+    ofn.hwnd_owner = owner_hwnd;
     ofn.lpstr_filter = filter_wide.as_ptr();
     ofn.lpstr_file = file_buf.as_mut_ptr();
     ofn.n_max_file = file_buf.len() as Dword;
     ofn.lpstr_title = title_wide.as_ptr();
     ofn.flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
 
+    // SAFETY: all pointers in `ofn` refer to live stack/heap buffers for the duration of the call.
     let ok = unsafe { GetOpenFileNameW(&mut ofn) };
     if ok == 0 {
         return None;

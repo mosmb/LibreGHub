@@ -289,7 +289,6 @@ impl Canvas {
         let x1 = rect.right() - radius;
         let y0 = rect.y + radius;
         let y1 = rect.bottom() - radius;
-        // Top and bottom dashed edges.
         let mut x = x0;
         while x < x1 {
             let seg_end = (x + dash).min(x1);
@@ -304,7 +303,6 @@ impl Canvas {
             );
             x += period;
         }
-        // Left and right dashed edges.
         let mut y = y0;
         while y < y1 {
             let seg_end = (y + dash).min(y1);
@@ -319,7 +317,6 @@ impl Canvas {
             );
             y += period;
         }
-        // Corner quarter arcs.
         let cr = (radius - inset).max(1.0);
         self.stroke_arc(
             x0,
@@ -582,6 +579,38 @@ impl Canvas {
         align: TextAlign,
         wrap: bool,
     ) {
+        self.queue_text(
+            rect, text, size_px, weight, monospace, color, align, wrap, false,
+        );
+    }
+
+    /// Queues a single-line numeric readout text command with `DT_END_ELLIPSIS` disabled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_numeric_text(
+        &mut self,
+        rect: ShellRect,
+        text: impl Into<String>,
+        size_px: f32,
+        weight: u16,
+        color: ShellColor,
+        align: TextAlign,
+    ) {
+        self.queue_text(rect, text, size_px, weight, true, color, align, false, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_text(
+        &mut self,
+        rect: ShellRect,
+        text: impl Into<String>,
+        size_px: f32,
+        weight: u16,
+        monospace: bool,
+        color: ShellColor,
+        align: TextAlign,
+        wrap: bool,
+        no_ellipsis: bool,
+    ) {
         let clip = self.current_clip();
         if rect.right() <= clip.x
             || rect.x >= clip.right()
@@ -590,8 +619,6 @@ impl Canvas {
         {
             return;
         }
-        // Only emit text commands that fit vertically within the clip region to prevent
-        // partial overlap against sticky headers/commit bars on both GDI and PNG preview.
         if rect.y < clip.y - 2.0 || rect.bottom() > clip.bottom() + 2.0 {
             return;
         }
@@ -611,6 +638,7 @@ impl Canvas {
             color,
             align,
             wrap,
+            no_ellipsis,
         });
     }
 

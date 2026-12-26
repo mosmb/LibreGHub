@@ -22,7 +22,7 @@ pub fn run_shell(config: ShellConfig, callbacks: &mut dyn ShellCallbacks) -> Res
 pub fn pick_open_file(title: &str) -> Option<String> {
     #[cfg(windows)]
     {
-        crate::win32_gui::open_settings_db_dialog(title)
+        crate::win32_gui::open_settings_db_dialog(0, title)
     }
     #[cfg(not(windows))]
     {

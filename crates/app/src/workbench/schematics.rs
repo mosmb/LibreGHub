@@ -9,11 +9,11 @@ use crate::workbench::layout::{HitRegion, HitTarget, MouseZone, TKL_KEYS};
 
 /// Colors used for DPI stage LED dots (matching `SPEC.md` semantic signal rule).
 pub const DPI_STAGE_COLORS: [ShellColor; 5] = [
-    ShellColor::rgb(248, 250, 252), // Stage 1: white
-    ShellColor::rgb(56, 189, 248),  // Stage 2: cyan
-    ShellColor::rgb(52, 211, 153),  // Stage 3: emerald
-    ShellColor::rgb(251, 191, 36),  // Stage 4: amber
-    ShellColor::rgb(248, 113, 113), // Stage 5: coral
+    ShellColor::rgb(248, 250, 252),
+    ShellColor::rgb(56, 189, 248),
+    ShellColor::rgb(52, 211, 153),
+    ShellColor::rgb(251, 191, 36),
+    ShellColor::rgb(248, 113, 113),
 ];
 
 /// Returns the indicator LED color for a zero-based DPI stage index.
@@ -31,14 +31,12 @@ pub fn draw_mouse_schematic(
     theme: &DesignTheme,
     dpi: Option<&DpiConfig>,
     selected_zone: MouseZone,
-    interactive: bool,
     hits: &mut Vec<HitRegion>,
 ) {
     let pad = 12.0 * scale;
     let active_stage = dpi.map_or(0, |d| d.active_stage);
     let led_color = stage_color(active_stage);
 
-    // Top captions
     canvas.draw_text(
         ShellRect::new(
             bounds.x + pad,
@@ -55,7 +53,7 @@ pub fn draw_mouse_schematic(
         false,
     );
     let stage_lbl = format!("LED ● Stage {}", active_stage + 1);
-    canvas.draw_text(
+    canvas.draw_numeric_text(
         ShellRect::new(
             bounds.x + bounds.w * 0.60,
             bounds.y + 8.0 * scale,
@@ -65,13 +63,10 @@ pub fn draw_mouse_schematic(
         stage_lbl,
         11.0 * scale,
         600,
-        true,
         led_color,
         TextAlign::Right,
-        false,
     );
 
-    // Center the mouse blueprint inside the remaining card height.
     let area = ShellRect::new(
         bounds.x + pad,
         bounds.y + 30.0 * scale,
@@ -84,17 +79,14 @@ pub fn draw_mouse_schematic(
     let mw = mh * 0.52;
     let body = ShellRect::new(cx - mw * 0.5, cy - mh * 0.5, mw, mh);
 
-    // Ambient LED glow beneath shell.
     canvas.fill_radial_glow(cx, body.y + mh * 0.72, mw * 0.72, led_color.with_alpha(26));
 
-    // Soft outer chassis drop shadow.
     canvas.fill_rounded_rect(
         ShellRect::new(body.x + 2.0 * scale, body.y + 6.0 * scale, body.w, body.h),
         mw * 0.48,
         ShellColor::rgba(0, 0, 0, 90),
     );
 
-    // Main G PRO X LIGHTSPEED shell body.
     canvas.fill_rounded_rect_gradient(
         body,
         mw * 0.48,
@@ -108,7 +100,6 @@ pub fn draw_mouse_schematic(
         ShellColor::rgba(255, 255, 255, 46),
     );
 
-    // Subtle palm seam arc divider.
     let seam_y = body.y + mh * 0.41;
     canvas.draw_line(
         body.x + mw * 0.08,
@@ -118,7 +109,6 @@ pub fn draw_mouse_schematic(
         1.1 * scale,
         ShellColor::rgba(255, 255, 255, 28),
     );
-    // Center split line between LMB and RMB.
     canvas.draw_line(
         cx,
         body.y + mh * 0.03,
@@ -133,7 +123,6 @@ pub fn draw_mouse_schematic(
     let idle_fill = ShellColor::rgba(255, 255, 255, 10);
     let idle_stroke = ShellColor::rgba(255, 255, 255, 34);
 
-    // LMB zone.
     let lmb = ShellRect::new(body.x + mw * 0.11, body.y + mh * 0.06, mw * 0.35, mh * 0.32);
     let lmb_sel = selected_zone == MouseZone::Lmb;
     canvas.fill_rounded_rect(
@@ -153,7 +142,6 @@ pub fn draw_mouse_schematic(
         true,
     ));
 
-    // RMB zone.
     let rmb = ShellRect::new(cx + mw * 0.04, body.y + mh * 0.06, mw * 0.35, mh * 0.32);
     let rmb_sel = selected_zone == MouseZone::Rmb;
     canvas.fill_rounded_rect(
@@ -173,7 +161,6 @@ pub fn draw_mouse_schematic(
         true,
     ));
 
-    // Scroll wheel (MID) zone.
     let wheel_w = mw * 0.15;
     let wheel_h = mh * 0.16;
     let mid = ShellRect::new(cx - wheel_w * 0.5, body.y + mh * 0.12, wheel_w, wheel_h);
@@ -197,7 +184,6 @@ pub fn draw_mouse_schematic(
             ShellColor::rgba(255, 255, 255, 65)
         },
     );
-    // Scroll notches.
     for i in 1..=3 {
         let ny = mid.y + mid.h * (i as f32 / 4.0);
         canvas.draw_line(
@@ -215,7 +201,6 @@ pub fn draw_mouse_schematic(
         true,
     ));
 
-    // Side forward (G5) and side back (G4) buttons along left flank.
     let g5 = ShellRect::new(
         body.x - mw * 0.045,
         body.y + mh * 0.36,
@@ -280,7 +265,6 @@ pub fn draw_mouse_schematic(
         true,
     ));
 
-    // DPI status LED dot + subtle G emblem ring on palm.
     let led_y = body.y + mh * 0.48;
     canvas.fill_radial_glow(cx, led_y, 18.0 * scale, led_color.with_alpha(90));
     canvas.fill_circle(cx, led_y, 4.2 * scale, led_color);
@@ -292,7 +276,6 @@ pub fn draw_mouse_schematic(
         ShellColor::rgba(255, 255, 255, 28),
     );
 
-    // Callout leader lines & clickable zone badges (only when both width and height allow clean spacing).
     if area.w >= 210.0 * scale && mh >= 115.0 * scale {
         let callout_col = |zone: MouseZone| {
             if zone == selected_zone {
@@ -312,7 +295,6 @@ pub fn draw_mouse_schematic(
         let left_x = area.x + 2.0 * scale;
         let right_x = area.right() - 44.0 * scale;
 
-        // LMB callout
         draw_callout(
             canvas,
             lmb.x + 6.0 * scale,
@@ -331,7 +313,6 @@ pub fn draw_mouse_schematic(
             callout_col(MouseZone::Lmb),
             TextAlign::Left,
         );
-        // RMB callout
         draw_callout(
             canvas,
             rmb.right() - 6.0 * scale,
@@ -350,7 +331,6 @@ pub fn draw_mouse_schematic(
             callout_col(MouseZone::Rmb),
             TextAlign::Right,
         );
-        // MID callout
         draw_callout(
             canvas,
             mid.right(),
@@ -369,7 +349,6 @@ pub fn draw_mouse_schematic(
             callout_col(MouseZone::Mid),
             TextAlign::Right,
         );
-        // G5 callout
         draw_callout(
             canvas,
             g5.x,
@@ -388,7 +367,6 @@ pub fn draw_mouse_schematic(
             callout_col(MouseZone::G5),
             TextAlign::Left,
         );
-        // G4 callout
         draw_callout(
             canvas,
             g4.x,
@@ -407,8 +385,6 @@ pub fn draw_mouse_schematic(
             callout_col(MouseZone::G4),
             TextAlign::Left,
         );
-
-        let _ = interactive;
     }
 }
 
@@ -497,7 +473,6 @@ pub fn draw_keyboard_schematic(
             .max(118.0 * scale),
     );
 
-    // Subtle chassis ambient RGB reflection when LEDs are lit.
     if rgb_alpha > 0.04 {
         canvas.fill_radial_glow(
             chassis.x + chassis.w * 0.5,
@@ -507,7 +482,6 @@ pub fn draw_keyboard_schematic(
         );
     }
 
-    // Brushed aluminum dark chassis (`#21252F -> #14171E`).
     canvas.fill_rounded_rect_gradient(
         chassis,
         10.0 * scale,
@@ -521,7 +495,6 @@ pub fn draw_keyboard_schematic(
         ShellColor::rgba(255, 255, 255, 42),
     );
 
-    // Top strip: `M1 M2 M3 · MR` | `Low-Profile TKL`.
     let strip_y = chassis.y + 6.0 * scale;
     let mut mx = chassis.x + 10.0 * scale;
     for (idx, lbl) in ["M1", "M2", "M3"].iter().enumerate() {
@@ -588,7 +561,6 @@ pub fn draw_keyboard_schematic(
         false,
     );
 
-    // Keycap matrix.
     let inner_x = chassis.x + 8.0 * scale;
     let inner_y = chassis.y + 24.0 * scale;
     let inner_w = (chassis.w - 16.0 * scale).max(100.0);
@@ -633,7 +605,6 @@ pub fn draw_keyboard_schematic(
             },
         );
 
-        // Bottom LIGHTSYNC LED accent strip per keycap.
         if rgb_alpha > 0.02 {
             let bar_h = (2.0 * scale).max(1.4);
             let bar_color =
@@ -649,7 +620,6 @@ pub fn draw_keyboard_schematic(
             );
         }
 
-        // Custom bind dot indicator (`●`).
         if has_bind {
             canvas.fill_circle(
                 key_rect.right() - 3.6 * scale,
@@ -659,7 +629,6 @@ pub fn draw_keyboard_schematic(
             );
         }
 
-        // Keycap legend only when key is wide enough to stay readable.
         if kw >= 11.0 * scale && spec.label.len() <= 3 {
             canvas.draw_text(
                 ShellRect::new(kx, ky, kw, kh - 2.0 * scale),
@@ -691,7 +660,6 @@ pub fn draw_keyboard_schematic(
         hits.push(HitRegion::new(key_rect, HitTarget::SelectTklKey(idx), true));
     }
 
-    // Small status legend below chassis.
     let legend_y = chassis.bottom() + 10.0 * scale;
     let mode_label = match lighting.first().map(|z| z.effect) {
         Some(LightingEffect::Static { .. }) => "Mode: Solid",
@@ -801,7 +769,7 @@ pub fn draw_headset_schematic(
         TextAlign::Left,
         false,
     );
-    canvas.draw_text(
+    canvas.draw_numeric_text(
         ShellRect::new(
             bounds.x + bounds.w * 0.55,
             bounds.y + 8.0 * scale,
@@ -811,17 +779,14 @@ pub fn draw_headset_schematic(
         status_text,
         11.0 * scale,
         600,
-        true,
         status_color,
         TextAlign::Right,
-        false,
     );
 
     let cx = bounds.x + bounds.w * 0.5;
     let cy = bounds.y + bounds.h * 0.52;
     let r = (bounds.h * 0.25).min(68.0 * scale);
 
-    // Top connection pill inside schematic.
     let pill = ShellRect::new(
         cx - 42.0 * scale,
         bounds.y + 38.0 * scale,
@@ -846,7 +811,6 @@ pub fn draw_headset_schematic(
         false,
     );
 
-    // Concentric acoustic sidetone waves scaled by sidetone percentage (`0.0..=0.9`).
     let wave_strength = (f32::from(pct) / 100.0) * 0.9;
     let emerald = to_shell_color(theme.colors.success);
     if wave_strength > 0.02 {
@@ -866,7 +830,6 @@ pub fn draw_headset_schematic(
             let alpha = ((wave_strength * (1.0 - i as f32 * 0.26)) * 230.0)
                 .round()
                 .clamp(0.0, 255.0) as u8;
-            // Left waves
             canvas.stroke_arc(
                 cx - r * 0.92,
                 cy + 14.0 * scale,
@@ -876,7 +839,6 @@ pub fn draw_headset_schematic(
                 1.8 * scale,
                 emerald.with_alpha(alpha),
             );
-            // Right waves
             canvas.stroke_arc(
                 cx + r * 0.92,
                 cy + 14.0 * scale,
@@ -889,7 +851,6 @@ pub fn draw_headset_schematic(
         }
     }
 
-    // Headband outer arch.
     canvas.stroke_arc(
         cx,
         cy + 12.0 * scale,
@@ -909,7 +870,6 @@ pub fn draw_headset_schematic(
         ShellColor::rgba(255, 255, 255, 42),
     );
 
-    // Left and right earcups.
     let cup_w = 30.0 * scale;
     let cup_h = 56.0 * scale;
     let left_cup = ShellRect::new(cx - r - cup_w * 0.48, cy + 4.0 * scale, cup_w, cup_h);
@@ -929,7 +889,6 @@ pub fn draw_headset_schematic(
             ShellColor::rgba(255, 255, 255, 48),
         );
     }
-    // Inner subtle acoustic ring on each earcup.
     canvas.fill_circle(
         left_cup.x + cup_w * 0.5,
         left_cup.y + cup_h * 0.5,
@@ -943,7 +902,6 @@ pub fn draw_headset_schematic(
         ShellColor::rgb(16, 19, 26),
     );
 
-    // Detachable boom microphone arm sweeping toward center bottom.
     canvas.draw_line(
         left_cup.x + cup_w * 0.45,
         left_cup.bottom() - 8.0 * scale,

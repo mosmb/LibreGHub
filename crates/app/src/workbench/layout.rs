@@ -19,6 +19,8 @@ pub const TITLEBAR_HEIGHT: f32 = 40.0;
 pub const TRAY_POPOVER_WIDTH: f32 = 352.0;
 /// Logical import modal maximum width (`SPEC.md` Section 5).
 pub const IMPORT_MODAL_MAX_WIDTH: f32 = 680.0;
+/// Upper DPI slider ceiling matching HERO 25K / HERO 2 sensors in 50 DPI increments.
+pub const DPI_SLIDER_MAX: u16 = 25_600;
 
 /// Interactive zones on the Logitech G PRO X LIGHTSPEED mouse blueprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -208,7 +210,6 @@ pub struct TklKeySpec {
 
 /// Simplified full-width TKL keycap layout (6 rows × 18.5 units) matching G915 X TKL geometry.
 pub const TKL_KEYS: &[TklKeySpec] = &[
-    // Row 0: Function row + Print/Scroll/Pause
     TklKeySpec {
         label: "ESC",
         control_id: 0x0101,
@@ -321,7 +322,6 @@ pub const TKL_KEYS: &[TklKeySpec] = &[
         col_u: 17.0,
         width_u: 1.0,
     },
-    // Row 1: Number row + nav top
     TklKeySpec {
         label: "`",
         control_id: 0x0111,
@@ -441,7 +441,6 @@ pub const TKL_KEYS: &[TklKeySpec] = &[
         col_u: 17.0,
         width_u: 1.0,
     },
-    // Row 2: QWERTY
     TklKeySpec {
         label: "TAB",
         control_id: 0x0122,
@@ -561,7 +560,6 @@ pub const TKL_KEYS: &[TklKeySpec] = &[
         col_u: 17.0,
         width_u: 1.0,
     },
-    // Row 3: ASDF
     TklKeySpec {
         label: "CAP",
         control_id: 0x0133,
@@ -653,7 +651,6 @@ pub const TKL_KEYS: &[TklKeySpec] = &[
         col_u: 12.7,
         width_u: 1.8,
     },
-    // Row 4: ZXCV + Up arrow
     TklKeySpec {
         label: "SHF",
         control_id: 0x0140,
@@ -745,7 +742,6 @@ pub const TKL_KEYS: &[TklKeySpec] = &[
         col_u: 16.0,
         width_u: 1.0,
     },
-    // Row 5: Modifiers + space + arrows
     TklKeySpec {
         label: "CTL",
         control_id: 0x014D,
