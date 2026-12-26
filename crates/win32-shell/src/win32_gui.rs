@@ -135,7 +135,8 @@ const GUID_DEVINTERFACE_HID: Guid = Guid {
     data4: [0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30],
 };
 
-const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as usize as isize;
+const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as i32 as isize;
+const REG_OPTION_NON_VOLATILE: Dword = 0;
 const KEY_QUERY_VALUE: Dword = 0x0001;
 const KEY_SET_VALUE: Dword = 0x0002;
 const REG_SZ: Dword = 1;
@@ -360,6 +361,7 @@ const _: () = {
     assert!(size_of::<ProcessMemoryCounters>() == 72);
     assert!(size_of::<MinMaxInfo>() == 40);
     assert!(size_of::<DevBroadcastDeviceInterfaceW>() == 32);
+    assert!(HKEY_CURRENT_USER == -2_147_483_647isize);
 };
 
 #[link(name = "user32")]
@@ -537,6 +539,7 @@ extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
     fn GetModuleFileNameW(h_module: Hinstance, lp_filename: *mut u16, n_size: Dword) -> Dword;
     fn GetCurrentProcess() -> Handle;
+    fn GetCurrentProcessId() -> Dword;
     fn OpenProcess(
         dw_desired_access: Dword,
         b_inherit_handle: Bool,
@@ -559,6 +562,17 @@ extern "system" {
 
 #[link(name = "advapi32")]
 extern "system" {
+    fn RegCreateKeyExW(
+        h_key: Hkey,
+        lp_sub_key: *const u16,
+        reserved: Dword,
+        lp_class: *const u16,
+        dw_options: Dword,
+        sam_desired: Dword,
+        lp_security_attributes: *const c_void,
+        phk_result: *mut Hkey,
+        lpdw_disposition: *mut Dword,
+    ) -> i32;
     fn RegOpenKeyExW(
         h_key: Hkey,
         lp_sub_key: *const u16,
@@ -1173,17 +1187,16 @@ fn sync_tray_badge(state: &ShellState<'_>) {
     write_utf16_fixed(&mut nid.sz_tip, &tooltip);
 
     // SAFETY: `main_hwnd` owns the registered tray icon and `new_icon` remains live during the call.
-    unsafe {
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
-    }
-
-    if let Some(icon) = new_icon {
-        if let Ok(mut slot) = state.current_tray_icon.try_borrow_mut() {
-            *slot = Some(icon);
+    let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+    if ok != 0 {
+        if let Some(icon) = new_icon {
+            if let Ok(mut slot) = state.current_tray_icon.try_borrow_mut() {
+                *slot = Some(icon);
+            }
+            if let Ok(mut prev) = state.last_tray_badge.try_borrow_mut() {
+                *prev = Some(badge);
+            }
         }
-    }
-    if let Ok(mut prev) = state.last_tray_badge.try_borrow_mut() {
-        *prev = Some(badge);
     }
 }
 
@@ -1215,6 +1228,10 @@ fn resolve_foreground_process(hwnd: Hwnd) -> Option<String> {
         GetWindowThreadProcessId(hwnd, &mut pid);
     }
     if pid == 0 {
+        return None;
+    }
+    // SAFETY: returns the calling process ID with no preconditions.
+    if pid == unsafe { GetCurrentProcessId() } {
         return None;
     }
     // SAFETY: opens process with limited query rights; handle is released by OwnedKernelHandle.
@@ -1266,6 +1283,7 @@ fn handle_foreground_changed(state: &ShellState<'_>, fg_hwnd: Hwnd) {
     if changed {
         let action = dispatch_event(state, ShellEvent::ForegroundAppChanged { process_name });
         execute_action(state, action);
+        sync_tray_badge(state);
     }
 }
 
@@ -1356,21 +1374,43 @@ pub(crate) fn set_start_with_windows(enabled: bool) -> Result<(), String> {
     let subkey = to_wide_null(STARTUP_RUN_SUBKEY);
     let value_name = to_wide_null(STARTUP_VALUE_NAME);
     let mut raw_key: Hkey = 0;
-    // SAFETY: `subkey` is null-terminated and `raw_key` is owned by OwnedRegKey.
-    let open_status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut raw_key,
-        )
+    let key_status = if enabled {
+        // SAFETY: `subkey` is null-terminated and `raw_key` is owned by OwnedRegKey.
+        unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                null(),
+                &mut raw_key,
+                null_mut(),
+            )
+        }
+    } else {
+        // SAFETY: `subkey` is null-terminated and `raw_key` is owned by OwnedRegKey.
+        unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut raw_key,
+            )
+        }
     };
-    if open_status != ERROR_SUCCESS || raw_key == 0 {
-        if !enabled && open_status == ERROR_FILE_NOT_FOUND {
+    if key_status != ERROR_SUCCESS || raw_key == 0 {
+        if !enabled && key_status == ERROR_FILE_NOT_FOUND {
             return Ok(());
         }
-        return Err(format!("RegOpenKeyExW failed with code {open_status}."));
+        let op = if enabled {
+            "RegCreateKeyExW"
+        } else {
+            "RegOpenKeyExW"
+        };
+        return Err(format!("{op} failed with code {key_status}."));
     }
     let _key = OwnedRegKey(raw_key);
 
@@ -2184,7 +2224,7 @@ pub(crate) fn run_win32_shell(
     nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.u_callback_message = WM_TRAY_CALLBACK;
     nid.h_icon = app_icon_handle;
-    write_utf16_fixed(&mut nid.sz_tip, &app_title);
+    write_utf16_fixed(&mut nid.sz_tip, &format_tray_tooltip(&app_title));
     // SAFETY: registers the tray icon owned by `main_hwnd`; removed in `ShellRuntime::drop`.
     let tray_ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
     runtime.tray_hwnd = main_hwnd;

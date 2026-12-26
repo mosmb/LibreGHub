@@ -40,6 +40,8 @@ fn format_startup_command_quotes_spaces_and_rejects_unsafe_paths() {
     assert!(format_startup_command("C:\\app\0.exe").is_err());
     assert!(format_startup_command("C:\\app\r.exe").is_err());
     assert!(format_startup_command("C:\\app\n.exe").is_err());
+    assert!(format_startup_command("C:\\app\t.exe").is_err());
+    assert!(format_startup_command("C:\\app\\").is_err());
     assert!(format_startup_command("C:\\\"quoted\".exe").is_err());
 }
 
