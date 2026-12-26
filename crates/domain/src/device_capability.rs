@@ -17,6 +17,8 @@ pub enum DeviceCapability {
     ProgrammableControls,
     /// Hardware RGB / LIGHTSYNC lighting control.
     RgbLighting,
+    /// Per-key individual RGB LED matrix control (`0x8081`).
+    PerKeyRgb,
     /// Battery charge percentage and charging status.
     BatteryStatus,
     /// Native USB HID headset sidetone control.

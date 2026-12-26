@@ -1,9 +1,11 @@
 //! Golden wire-frame regression tests for verified Logitech HID++ 2.0 feature codecs.
 
 use domain::{
-    ButtonAction, ButtonMapping, ChargingState, ConnectionMode, DeviceCapability, DeviceKind,
-    DomainError, DpiConfig, DpiStage, LightingConfig, LightingEffect, OnboardBackupStore,
-    OnboardProfile, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UsbId,
+    expand_key_group, format_key_code, parse_key_code, parse_key_selector, ButtonAction,
+    ButtonMapping, ChargingState, ConnectionMode, DeviceCapability, DeviceKind, DomainError,
+    DpiConfig, DpiStage, KeyLedColor, LightingConfig, LightingEffect, OnboardBackupStore,
+    OnboardProfile, PerKeyLightingFrame, PerKeyPreset, PollingRate, ProfileBackup, RgbColor,
+    SidetoneLevel, UsbId,
 };
 use hidpp::codec::device_info::{
     decode_get_device_info, encode_get_device_info, TRANSPORT_BLE, TRANSPORT_BLUETOOTH,
@@ -27,6 +29,10 @@ use hidpp::codec::lighting::{
 };
 use hidpp::codec::onboard_profiles::{
     crc16_ccitt_false, update_sector_crc, verify_sector_crc, OnboardMode,
+};
+use hidpp::codec::per_key_lighting::{
+    encode_big_frame_8081, encode_commit_8081, encode_per_key_frame_8081, encode_small_frame_8081,
+    scale_channel,
 };
 use hidpp::codec::polling_rate::{
     decode_rate_8060, decode_rate_8061, decode_rate_list_8060, decode_rate_list_8061,
@@ -763,4 +769,345 @@ fn identify_device_and_shared_receiver_catalog_matching() {
     let g915_x_tkl_info = g915_x_tkl.identify_device();
     assert_eq!(g915_x_tkl_info.id, "g915-x-lightspeed-tkl");
     assert_eq!(g915_x_tkl_info.kind, DeviceKind::Keyboard);
+    assert!(g915_x_tkl_info
+        .capabilities
+        .contains(&DeviceCapability::PerKeyRgb));
+}
+
+#[test]
+fn per_key_domain_validation_keycodes_aliases_and_presets() {
+    assert!(KeyLedColor::new(0x00, RgbColor::new(255, 0, 0)).is_err());
+    assert!(KeyLedColor::new(0xFF, RgbColor::new(255, 0, 0)).is_err());
+    assert!(KeyLedColor::new(0x1A, RgbColor::new(255, 0, 0)).is_ok());
+
+    assert_eq!(parse_key_code("a").unwrap(), 0x04);
+    assert_eq!(parse_key_code("W").unwrap(), 0x1A);
+    assert_eq!(parse_key_code("space").unwrap(), 0x2C);
+    assert_eq!(parse_key_code("lshift").unwrap(), 0xE1);
+    assert_eq!(parse_key_code("logo").unwrap(), 0x01);
+    assert_eq!(parse_key_code("brightness").unwrap(), 0x99);
+    assert_eq!(parse_key_code("play").unwrap(), 0x9B);
+    assert_eq!(parse_key_code("prev").unwrap(), 0x9E);
+    assert_eq!(parse_key_code("0x4F").unwrap(), 0x4F);
+    assert_eq!(parse_key_code("0x0a").unwrap(), 0x0A);
+    assert!(parse_key_code("0x00").is_err());
+    assert!(parse_key_code("0xFF").is_err());
+    assert!(parse_key_code("0x100").is_err());
+    assert!(parse_key_code("NONEXISTENT").is_err());
+
+    assert_eq!(format_key_code(0x1A), "W");
+    assert_eq!(format_key_code(0x77), "0x77");
+
+    let wasd = expand_key_group("WASD").unwrap();
+    let zqsd = expand_key_group("zqsd").unwrap();
+    assert_eq!(wasd, &[0x1A, 0x04, 0x16, 0x07]);
+    assert_eq!(wasd, zqsd);
+    assert_eq!(
+        parse_key_selector("ARROWS").unwrap(),
+        &[0x52, 0x50, 0x51, 0x4F]
+    );
+    assert_eq!(parse_key_selector("FKEYS").unwrap().len(), 12);
+    assert_eq!(parse_key_selector("MODIFIERS").unwrap().len(), 8);
+    assert_eq!(parse_key_selector("ESC").unwrap(), &[0x29]);
+
+    // Deduplication keeps last color wins in deterministic order.
+    let frame = PerKeyLightingFrame::new(
+        vec![
+            KeyLedColor::new(0x1A, RgbColor::new(255, 0, 0)).unwrap(),
+            KeyLedColor::new(0x04, RgbColor::new(0, 255, 0)).unwrap(),
+            KeyLedColor::new(0x1A, RgbColor::new(0, 0, 255)).unwrap(),
+        ],
+        100,
+    )
+    .unwrap();
+    assert_eq!(frame.entries.len(), 2);
+    assert_eq!(
+        frame.entries[0],
+        KeyLedColor::new(0x1A, RgbColor::new(0, 0, 255)).unwrap()
+    );
+    assert_eq!(
+        frame.entries[1],
+        KeyLedColor::new(0x04, RgbColor::new(0, 255, 0)).unwrap()
+    );
+
+    assert!(PerKeyLightingFrame::new(vec![], 101).is_err());
+
+    for preset in PerKeyPreset::ALL {
+        assert_eq!(PerKeyPreset::parse_slug(preset.slug()).unwrap(), preset);
+        assert_eq!(preset.to_string(), preset.slug());
+    }
+    let accent = RgbColor::new(0, 200, 255);
+    let base = RgbColor::new(10, 10, 30);
+    let fps =
+        PerKeyLightingFrame::from_preset(PerKeyPreset::FpsWasdZqsd, accent, base, 80).unwrap();
+    assert_eq!(fps.brightness, 80);
+    for &key in &[0x1A, 0x04, 0x16, 0x07, 0xE1, 0xE0, 0x2C, 0x15, 0x08, 0x09] {
+        assert_eq!(
+            fps.entries
+                .iter()
+                .find(|e| e.key_code == key)
+                .unwrap()
+                .color,
+            accent
+        );
+    }
+    let off = PerKeyLightingFrame::from_preset(PerKeyPreset::Off, accent, base, 100).unwrap();
+    assert!(off
+        .entries
+        .iter()
+        .all(|e| e.color == RgbColor::new(0, 0, 0)));
+}
+
+#[test]
+fn per_key_8081_exact_20_byte_frames_and_optimal_packer() {
+    let dev = 0x02;
+    let feat = 0x08;
+    let sw = 0x0A;
+
+    // fn 0x01 with 1 key: terminator 0xFF at payload[4], zero-padded.
+    let s1 = encode_small_frame_8081(
+        dev,
+        feat,
+        &[KeyLedColor::new(0x1A, RgbColor::new(1, 2, 3)).unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        s1.to_bytes(),
+        vec![
+            0x11,
+            dev,
+            feat,
+            0x10 | sw,
+            0x1A,
+            1,
+            2,
+            3,
+            0xFF,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+    );
+
+    // fn 0x01 with 3 keys: terminator 0xFF at payload[12], zero-padded.
+    let s3 = encode_small_frame_8081(
+        dev,
+        feat,
+        &[
+            KeyLedColor::new(0x1A, RgbColor::new(10, 20, 30)).unwrap(),
+            KeyLedColor::new(0x04, RgbColor::new(40, 50, 60)).unwrap(),
+            KeyLedColor::new(0x16, RgbColor::new(70, 80, 90)).unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        s3.to_bytes(),
+        vec![
+            0x11,
+            dev,
+            feat,
+            0x10 | sw,
+            0x1A,
+            10,
+            20,
+            30,
+            0x04,
+            40,
+            50,
+            60,
+            0x16,
+            70,
+            80,
+            90,
+            0xFF,
+            0,
+            0,
+            0,
+        ]
+    );
+
+    // fn 0x01 with 4 keys: NO terminator byte.
+    let s4 = encode_small_frame_8081(
+        dev,
+        feat,
+        &[
+            KeyLedColor::new(0x1A, RgbColor::new(1, 0, 0)).unwrap(),
+            KeyLedColor::new(0x04, RgbColor::new(0, 2, 0)).unwrap(),
+            KeyLedColor::new(0x16, RgbColor::new(0, 0, 3)).unwrap(),
+            KeyLedColor::new(0x07, RgbColor::new(4, 5, 6)).unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        s4.to_bytes(),
+        vec![
+            0x11,
+            dev,
+            feat,
+            0x10 | sw,
+            0x1A,
+            1,
+            0,
+            0,
+            0x04,
+            0,
+            2,
+            0,
+            0x16,
+            0,
+            0,
+            3,
+            0x07,
+            4,
+            5,
+            6,
+        ]
+    );
+    assert!(encode_small_frame_8081(dev, feat, &[]).is_err());
+    assert!(encode_small_frame_8081(
+        dev,
+        feat,
+        &[KeyLedColor::new(0x04, RgbColor::new(1, 2, 3)).unwrap(); 5]
+    )
+    .is_err());
+
+    // fn 0x06 with 2 keys: terminator 0xFF at payload[5].
+    let b2 = encode_big_frame_8081(dev, feat, RgbColor::new(255, 128, 0), &[0x1A, 0x04]).unwrap();
+    assert_eq!(
+        b2.to_bytes(),
+        vec![
+            0x11,
+            dev,
+            feat,
+            0x60 | sw,
+            255,
+            128,
+            0,
+            0x1A,
+            0x04,
+            0xFF,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+    );
+
+    // fn 0x06 with 12 keys: terminator 0xFF at payload[15].
+    let keys12: Vec<u8> = (0x04..=0x0F).collect();
+    let b12 = encode_big_frame_8081(dev, feat, RgbColor::new(1, 2, 3), &keys12).unwrap();
+    let mut exp12 = vec![0x11, dev, feat, 0x60 | sw, 1, 2, 3];
+    exp12.extend_from_slice(&keys12);
+    exp12.push(0xFF);
+    assert_eq!(b12.to_bytes(), exp12);
+
+    // fn 0x06 with 13 keys: full, NO terminator byte.
+    let keys13: Vec<u8> = (0x04..=0x10).collect();
+    let b13 = encode_big_frame_8081(dev, feat, RgbColor::new(4, 5, 6), &keys13).unwrap();
+    let mut exp13 = vec![0x11, dev, feat, 0x60 | sw, 4, 5, 6];
+    exp13.extend_from_slice(&keys13);
+    assert_eq!(b13.to_bytes(), exp13);
+
+    // fn 0x06 rejects 0 or > 13 keys.
+    assert!(encode_big_frame_8081(dev, feat, RgbColor::new(1, 2, 3), &[]).is_err());
+    let keys14: Vec<u8> = (0x04..=0x11).collect();
+    assert!(encode_big_frame_8081(dev, feat, RgbColor::new(1, 2, 3), &keys14).is_err());
+
+    // fn 0x07 commit: exact 20 bytes, zero payload.
+    let commit = encode_commit_8081(dev, feat).unwrap();
+    assert_eq!(
+        commit.to_bytes(),
+        vec![
+            0x11,
+            dev,
+            feat,
+            0x70 | sw,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        ]
+    );
+
+    // Packer with 14 same-color keys emits 2 big frames (13 + 1 terminated) + 1 commit.
+    let frame14 = PerKeyLightingFrame::new(
+        keys14
+            .iter()
+            .map(|&k| KeyLedColor::new(k, RgbColor::new(200, 100, 50)).unwrap())
+            .collect(),
+        50,
+    )
+    .unwrap();
+    assert_eq!(scale_channel(201, 50), 101);
+    assert_eq!(scale_channel(255, 0), 0);
+    assert_eq!(scale_channel(255, 100), 255);
+    let pkts14 = encode_per_key_frame_8081(dev, feat, &frame14).unwrap();
+    assert_eq!(pkts14.len(), 3);
+    assert_eq!(pkts14[0].function_id(), 0x06);
+    assert_eq!(&pkts14[0].payload()[..3], &[100, 50, 25]);
+    assert_eq!(&pkts14[0].payload()[3..16], &keys14[..13]);
+    assert_eq!(pkts14[1].function_id(), 0x06);
+    assert_eq!(&pkts14[1].payload()[..6], &[100, 50, 25, 0x11, 0xFF, 0]);
+    assert_eq!(pkts14[2].function_id(), 0x07);
+
+    // Optimal grouping: 2 keys sharing red -> big frame; 2 singleton colors -> 1 small frame; 1 commit.
+    let mixed = PerKeyLightingFrame::new(
+        vec![
+            KeyLedColor::new(0x1A, RgbColor::new(255, 0, 0)).unwrap(),
+            KeyLedColor::new(0x04, RgbColor::new(0, 255, 0)).unwrap(),
+            KeyLedColor::new(0x16, RgbColor::new(255, 0, 0)).unwrap(),
+            KeyLedColor::new(0x07, RgbColor::new(0, 0, 255)).unwrap(),
+        ],
+        100,
+    )
+    .unwrap();
+    let mixed_pkts = encode_per_key_frame_8081(dev, feat, &mixed).unwrap();
+    assert_eq!(mixed_pkts.len(), 3);
+    assert_eq!(mixed_pkts[0].function_id(), 0x06);
+    assert_eq!(
+        &mixed_pkts[0].payload()[..6],
+        &[255, 0, 0, 0x1A, 0x16, 0xFF]
+    );
+    assert_eq!(mixed_pkts[1].function_id(), 0x01);
+    assert_eq!(
+        &mixed_pkts[1].payload()[..9],
+        &[0x04, 0, 255, 0, 0x07, 0, 0, 255, 0xFF]
+    );
+    assert_eq!(mixed_pkts[2].function_id(), 0x07);
+
+    // Empty frame rejected.
+    let empty = PerKeyLightingFrame {
+        entries: Vec::new(),
+        brightness: 100,
+    };
+    assert!(matches!(
+        encode_per_key_frame_8081(dev, feat, &empty),
+        Err(DomainError::Validation(_))
+    ));
 }
