@@ -3,9 +3,9 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Language: Rust](https://img.shields.io/badge/language-Rust-orange.svg)
 ![Target: Windows 10/11](https://img.shields.io/badge/target-Windows%2010%2F11-0078D4.svg)
-![Status: Pre-V1](https://img.shields.io/badge/status-Pre--V1%20(WIP)-yellow.svg)
+![Status: Pre-V1](https://img.shields.io/badge/status-Pre--V1%20%28WIP%29-yellow.svg)
 
-LibreGHub is an open-source, native Rust replacement for Logitech G HUB on Windows. It communicates directly with Logitech G mice and keyboards over USB HID++ 2.0 to configure onboard memory profiles, DPI stages, polling rates up to 8 kHz, button remapping, macros, LIGHTSYNC RGB lighting, and battery status without an account, cloud sync, or telemetry.
+LibreGHub is an open-source, native Rust Logitech G HUB alternative for Windows. It communicates directly with Logitech G mice and keyboards over USB HID++ 2.0 to configure onboard memory profiles, DPI stages, polling rates up to 8 kHz, button remapping, macros, LIGHTSYNC RGB lighting, and battery status without an account, cloud sync, or telemetry.
 
 > **Project status:** LibreGHub is Pre-V1 and under active development. No compiled release binaries exist yet. This repository currently holds project documentation, governance, issue templates, and local verification checks. The Rust workspace and HID++ 2.0 protocol crate arrive in the next milestone.
 
@@ -107,9 +107,9 @@ Contributions are welcome. Read these guides before opening a pull request or fi
 
 To report a problem or request support for a Logitech G peripheral, use the structured forms in this repository:
 
-- [Device support form](.github/ISSUE_TEMPLATE/device_support.yml)
-- [Bug report form](.github/ISSUE_TEMPLATE/bug_report.yml)
-- [Feature request form](.github/ISSUE_TEMPLATE/feature_request.yml)
+- [Device support form](https://github.com/mosmb/LibreGHub/issues/new?template=device_support.yml)
+- [Bug report form](https://github.com/mosmb/LibreGHub/issues/new?template=bug_report.yml)
+- [Feature request form](https://github.com/mosmb/LibreGHub/issues/new?template=feature_request.yml)
 
 ## Disclaimer
 
