@@ -1,20 +1,448 @@
 //! Control panel presentation state for the selected peripheral.
 
-use domain::{DpiConfig, LightingConfig, PollingRate, SidetoneLevel};
+use core_designsystem::DesignTheme;
+use domain::{
+    ButtonMapping, DeviceCapability, DeviceInfo, DeviceKind, DomainError, DpiConfig,
+    LightingConfig, LightingEffect, OnboardProfile, PollingRate, RgbColor, SidetoneLevel,
+};
 
-use crate::SafetyBanner;
+use crate::{BannerSeverity, CommitBarState, SafetyBanner, V2ScopeNotice};
 
-/// Editable presentation state backing future native desktop views.
+/// Editable presentation state backing the Workbench device controls pane.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ControlPanelState {
+    /// Selected device identifier.
+    pub device_id: Option<String>,
+    /// Selected device hardware category.
+    pub device_kind: Option<DeviceKind>,
+    /// Discovered onboard memory profile slots.
+    pub slots: Vec<OnboardProfile>,
+    /// Currently selected zero-based onboard slot index.
+    pub active_slot: u8,
     /// Selected mouse DPI configuration if supported.
     pub dpi: Option<DpiConfig>,
     /// Selected polling rate if supported.
     pub polling_rate: Option<PollingRate>,
     /// Configured lighting zones if supported.
     pub lighting: Vec<LightingConfig>,
+    /// Configured button or key remappings for the active profile.
+    pub button_mappings: Vec<ButtonMapping>,
     /// Headset sidetone level if supported.
     pub sidetone: Option<SidetoneLevel>,
+    /// Whether the device exposes onboard flash profile slots.
+    pub supports_onboard_profiles: bool,
+    /// Whether `2 kHz`–`8 kHz` polling rates are supported by the device.
+    pub high_speed_polling_supported: bool,
+    /// Whether hardware writes are fail-closed into read-only mode.
+    pub is_read_only: bool,
+    /// Reason describing why writes are locked in read-only mode.
+    pub read_only_reason: Option<String>,
+    /// Whether local edits differ from the last committed state.
+    pub is_dirty: bool,
+    /// Last backup timestamp/filename label displayed in the commit bar.
+    pub last_backup_label: Option<String>,
+    /// Persistent bottom commit bar state.
+    pub commit_bar: CommitBarState,
+    /// Optional factual notice for capabilities deferred to V2 (for example headsets).
+    pub v2_notice: Option<V2ScopeNotice>,
     /// Optional safety notice displayed above editable controls.
     pub safety_banner: Option<SafetyBanner>,
+    committed_slots: Vec<OnboardProfile>,
+    committed_active_slot: u8,
+    committed_dpi: Option<DpiConfig>,
+    committed_polling_rate: Option<PollingRate>,
+    committed_lighting: Vec<LightingConfig>,
+    committed_button_mappings: Vec<ButtonMapping>,
+    committed_sidetone: Option<SidetoneLevel>,
+}
+
+impl ControlPanelState {
+    /// Constructs a control panel initialized from device metadata and discovered state.
+    #[must_use]
+    pub fn from_device(
+        info: &DeviceInfo,
+        slots: Vec<OnboardProfile>,
+        active_slot: u8,
+        sidetone: Option<SidetoneLevel>,
+        read_only_reason: Option<String>,
+        theme: &DesignTheme,
+    ) -> Self {
+        let supports_onboard_profiles = info.supports(DeviceCapability::OnboardProfiles);
+        let high_speed_polling_supported = info.supports(DeviceCapability::HighSpeedPolling);
+        let effective_reason = read_only_reason.or_else(|| info.read_only_reason.clone());
+        let is_read_only = effective_reason.is_some();
+
+        let resolved_slot = slots
+            .iter()
+            .find(|profile| profile.slot == active_slot)
+            .or_else(|| slots.first());
+        let resolved_slot_index = resolved_slot.map_or(active_slot, |profile| profile.slot);
+
+        let dpi = resolved_slot.and_then(|profile| profile.dpi.clone());
+        let polling_rate = resolved_slot.and_then(|profile| profile.polling_rate);
+        let lighting = resolved_slot
+            .map(|profile| profile.lighting.clone())
+            .unwrap_or_default();
+        let button_mappings = resolved_slot
+            .map(|profile| profile.button_mappings.clone())
+            .unwrap_or_default();
+
+        let safety_banner = effective_reason
+            .as_deref()
+            .map(|reason| SafetyBanner::read_only(reason, theme));
+        let commit_bar = match &effective_reason {
+            Some(reason) => CommitBarState::WriteLocked {
+                reason: reason.clone(),
+            },
+            None if supports_onboard_profiles => CommitBarState::Synced,
+            None => CommitBarState::DirectWrite,
+        };
+        let v2_notice = (info.kind == DeviceKind::Headset).then(V2ScopeNotice::headset_audio);
+
+        Self {
+            device_id: Some(info.id.clone()),
+            device_kind: Some(info.kind),
+            committed_slots: slots.clone(),
+            committed_active_slot: resolved_slot_index,
+            committed_dpi: dpi.clone(),
+            committed_polling_rate: polling_rate,
+            committed_lighting: lighting.clone(),
+            committed_button_mappings: button_mappings.clone(),
+            committed_sidetone: sidetone,
+            slots,
+            active_slot: resolved_slot_index,
+            dpi,
+            polling_rate,
+            lighting,
+            button_mappings,
+            sidetone,
+            supports_onboard_profiles,
+            high_speed_polling_supported,
+            is_read_only,
+            read_only_reason: effective_reason,
+            is_dirty: false,
+            last_backup_label: None,
+            commit_bar,
+            v2_notice,
+            safety_banner,
+        }
+    }
+
+    /// Returns polling rates permitted by the device's declared capabilities.
+    #[must_use]
+    pub fn available_polling_rates(&self) -> Vec<PollingRate> {
+        let mut rates = vec![
+            PollingRate::Hz125,
+            PollingRate::Hz250,
+            PollingRate::Hz500,
+            PollingRate::Hz1000,
+        ];
+        if self.high_speed_polling_supported {
+            rates.push(PollingRate::Hz2000);
+            rates.push(PollingRate::Hz4000);
+            rates.push(PollingRate::Hz8000);
+        }
+        rates
+    }
+
+    /// Returns the currently active onboard profile slot if loaded.
+    #[must_use]
+    pub fn active_profile(&self) -> Option<&OnboardProfile> {
+        self.slots
+            .iter()
+            .find(|profile| profile.slot == self.active_slot)
+    }
+
+    /// Locks the panel into read-only safety mode and disables all mutations.
+    pub fn set_read_only(&mut self, reason: impl Into<String>, theme: &DesignTheme) {
+        let reason = reason.into();
+        self.is_read_only = true;
+        self.read_only_reason = Some(reason.clone());
+        self.safety_banner = Some(SafetyBanner::read_only(reason.clone(), theme));
+        self.commit_bar = CommitBarState::WriteLocked { reason };
+    }
+
+    /// Switches the active onboard memory slot when writable.
+    pub fn select_slot(&mut self, slot: u8) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        let profile = self
+            .slots
+            .iter()
+            .find(|profile| profile.slot == slot)
+            .cloned()
+            .ok_or_else(|| {
+                DomainError::Validation(format!("onboard profile slot {slot} not found"))
+            })?;
+
+        self.active_slot = profile.slot;
+        self.dpi = profile.dpi;
+        self.polling_rate = profile.polling_rate;
+        self.lighting = profile.lighting;
+        self.button_mappings = profile.button_mappings;
+        self.recompute_dirty_state();
+        Ok(())
+    }
+
+    /// Updates DPI configuration for the active profile when writable.
+    pub fn set_dpi(&mut self, dpi: DpiConfig) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        self.dpi = Some(dpi.clone());
+        if let Some(slot) = self.active_slot_mut() {
+            slot.dpi = Some(dpi);
+        }
+        self.recompute_dirty_state();
+        Ok(())
+    }
+
+    /// Selects an active DPI stage index within the current DPI configuration.
+    pub fn set_active_dpi_stage(&mut self, stage_index: u8) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        let current = self.dpi.clone().ok_or_else(|| {
+            DomainError::UnsupportedFeature("device has no active DPI config".to_string())
+        })?;
+        let updated = DpiConfig::new(stage_index, current.stages)?;
+        self.set_dpi(updated)
+    }
+
+    /// Updates polling rate when writable and supported by device capabilities.
+    pub fn set_polling_rate(&mut self, rate: PollingRate) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if rate.is_high_speed() && !self.high_speed_polling_supported {
+            return Err(DomainError::UnsupportedFeature(format!(
+                "polling rate {rate} requires HighSpeedPolling capability"
+            )));
+        }
+        self.polling_rate = Some(rate);
+        if let Some(slot) = self.active_slot_mut() {
+            slot.polling_rate = Some(rate);
+        }
+        self.recompute_dirty_state();
+        Ok(())
+    }
+
+    /// Replaces lighting zone configurations for the active profile when writable.
+    pub fn set_lighting(&mut self, lighting: Vec<LightingConfig>) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        self.lighting.clone_from(&lighting);
+        if let Some(slot) = self.active_slot_mut() {
+            slot.lighting = lighting;
+        }
+        self.recompute_dirty_state();
+        Ok(())
+    }
+
+    /// Toggles all lighting zones off or restores a static color at the provided brightness.
+    pub fn toggle_rgb(
+        &mut self,
+        default_color: RgbColor,
+        default_brightness: u8,
+    ) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if self.lighting.is_empty() {
+            return Err(DomainError::UnsupportedFeature(
+                "device has no configurable lighting zones".to_string(),
+            ));
+        }
+        let any_active = self
+            .lighting
+            .iter()
+            .any(|zone| !matches!(zone.effect, LightingEffect::Off) && zone.brightness > 0);
+        let mut updated = Vec::with_capacity(self.lighting.len());
+        for zone in &self.lighting {
+            let next = if any_active {
+                LightingConfig::new(zone.zone_id, LightingEffect::Off, 0)?
+            } else {
+                LightingConfig::new(
+                    zone.zone_id,
+                    LightingEffect::Static {
+                        color: default_color,
+                    },
+                    default_brightness,
+                )?
+            };
+            updated.push(next);
+        }
+        self.set_lighting(updated)
+    }
+
+    /// Inserts or replaces a button/key mapping for the active profile when writable.
+    pub fn set_button_mapping(&mut self, mapping: ButtonMapping) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if let Some(existing) = self
+            .button_mappings
+            .iter_mut()
+            .find(|entry| entry.control_id == mapping.control_id)
+        {
+            *existing = mapping;
+        } else {
+            self.button_mappings.push(mapping);
+        }
+        let updated = self.button_mappings.clone();
+        if let Some(slot) = self.active_slot_mut() {
+            slot.button_mappings = updated;
+        }
+        self.recompute_dirty_state();
+        Ok(())
+    }
+
+    /// Updates headset sidetone level when writable.
+    pub fn set_sidetone(&mut self, level: SidetoneLevel) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        self.sidetone = Some(level);
+        self.recompute_dirty_state();
+        Ok(())
+    }
+
+    /// Discards pending local edits and restores the last committed state.
+    pub fn revert(&mut self) {
+        self.slots.clone_from(&self.committed_slots);
+        self.active_slot = self.committed_active_slot;
+        self.dpi.clone_from(&self.committed_dpi);
+        self.polling_rate = self.committed_polling_rate;
+        self.lighting.clone_from(&self.committed_lighting);
+        self.button_mappings
+            .clone_from(&self.committed_button_mappings);
+        self.sidetone = self.committed_sidetone;
+        self.is_dirty = false;
+        self.commit_bar = self.resting_commit_bar();
+    }
+
+    /// Transitions the commit bar to `Writing` before running backup and HID++ writes.
+    pub fn begin_write(&mut self) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_onboard_profiles {
+            return Err(DomainError::UnsupportedFeature(
+                "device has no onboard profile slots".to_string(),
+            ));
+        }
+        if !self.is_dirty {
+            return Err(DomainError::Validation(
+                "no pending onboard changes to write".to_string(),
+            ));
+        }
+        self.commit_bar = CommitBarState::Writing;
+        Ok(())
+    }
+
+    /// Marks the pending onboard write and pre-write backup as verified and committed.
+    pub fn complete_write(&mut self, backup_label: impl Into<String>) {
+        let label = backup_label.into();
+        self.committed_slots.clone_from(&self.slots);
+        self.committed_active_slot = self.active_slot;
+        self.committed_dpi.clone_from(&self.dpi);
+        self.committed_polling_rate = self.polling_rate;
+        self.committed_lighting.clone_from(&self.lighting);
+        self.committed_button_mappings
+            .clone_from(&self.button_mappings);
+        self.committed_sidetone = self.sidetone;
+        self.is_dirty = false;
+        self.last_backup_label = Some(label.clone());
+        if self
+            .safety_banner
+            .as_ref()
+            .is_some_and(|banner| banner.severity == BannerSeverity::Error)
+        {
+            self.safety_banner = None;
+        }
+        self.commit_bar = if self.is_read_only {
+            CommitBarState::WriteLocked {
+                reason: self
+                    .read_only_reason
+                    .clone()
+                    .unwrap_or_else(|| "read-only safety lock active".to_string()),
+            }
+        } else {
+            CommitBarState::Saved {
+                backup_label: label,
+            }
+        };
+    }
+
+    /// Records a failed backup or write while preserving dirty edits for retry or revert.
+    pub fn fail_write(&mut self, error: &DomainError, theme: &DesignTheme) {
+        self.is_dirty = true;
+        self.commit_bar = if self.is_read_only {
+            CommitBarState::WriteLocked {
+                reason: self
+                    .read_only_reason
+                    .clone()
+                    .unwrap_or_else(|| "read-only safety lock active".to_string()),
+            }
+        } else if self.supports_onboard_profiles {
+            CommitBarState::Dirty
+        } else {
+            CommitBarState::DirectWrite
+        };
+        self.safety_banner = Some(SafetyBanner {
+            severity: BannerSeverity::Error,
+            title: "Onboard write failed".to_string(),
+            detail: error.to_string(),
+            accent_color: theme.colors.danger,
+        });
+    }
+
+    fn ensure_writable(&self) -> Result<(), DomainError> {
+        if self.is_read_only {
+            return Err(DomainError::ReadOnlyMode {
+                reason: self
+                    .read_only_reason
+                    .clone()
+                    .unwrap_or_else(|| "read-only safety lock active".to_string()),
+            });
+        }
+        if matches!(self.commit_bar, CommitBarState::Writing) {
+            return Err(DomainError::Validation(
+                "write already in progress".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn active_slot_mut(&mut self) -> Option<&mut OnboardProfile> {
+        let active_slot = self.active_slot;
+        self.slots
+            .iter_mut()
+            .find(|profile| profile.slot == active_slot)
+    }
+
+    fn resting_commit_bar(&self) -> CommitBarState {
+        if self.is_read_only {
+            CommitBarState::WriteLocked {
+                reason: self
+                    .read_only_reason
+                    .clone()
+                    .unwrap_or_else(|| "read-only safety lock active".to_string()),
+            }
+        } else if !self.supports_onboard_profiles {
+            CommitBarState::DirectWrite
+        } else {
+            CommitBarState::Synced
+        }
+    }
+
+    fn recompute_dirty_state(&mut self) {
+        let dirty = self.slots != self.committed_slots
+            || self.active_slot != self.committed_active_slot
+            || self.dpi != self.committed_dpi
+            || self.polling_rate != self.committed_polling_rate
+            || self.lighting != self.committed_lighting
+            || self.button_mappings != self.committed_button_mappings
+            || self.sidetone != self.committed_sidetone;
+
+        self.is_dirty = dirty && self.supports_onboard_profiles;
+        self.commit_bar = if self.is_read_only {
+            CommitBarState::WriteLocked {
+                reason: self
+                    .read_only_reason
+                    .clone()
+                    .unwrap_or_else(|| "read-only safety lock active".to_string()),
+            }
+        } else if !self.supports_onboard_profiles {
+            CommitBarState::DirectWrite
+        } else if self.is_dirty {
+            CommitBarState::Dirty
+        } else {
+            CommitBarState::Synced
+        };
+    }
 }

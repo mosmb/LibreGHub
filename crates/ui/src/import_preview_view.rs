@@ -5,6 +5,10 @@ use domain::{ImportReport, ImportWarningCode, ImportedProfile};
 
 use crate::{BannerSeverity, SafetyBanner};
 
+/// Factual warning message rendered when a sibling `settings.db-wal` file is detected.
+const WAL_SIDECAR_FACTUAL_DETAIL: &str =
+    "Sibling settings.db-wal file detected · uncheckpointed G HUB changes are not included while G HUB is open.";
+
 /// Single row summarizing one imported profile inside the import preview modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportPreviewRow {
@@ -25,6 +29,8 @@ pub struct ImportPreviewView {
     pub headline: String,
     /// Source database path or label.
     pub source_label: String,
+    /// Source file byte size reported by the importer.
+    pub source_bytes: usize,
     /// Number of imported profiles.
     pub profile_count: usize,
     /// Number of skipped cards, rows, or entries.
@@ -56,33 +62,37 @@ impl ImportPreviewView {
             .warnings
             .iter()
             .map(|warning| {
-                let (severity, title, accent_color) = match warning.code {
+                let (severity, title, detail, accent_color) = match warning.code {
                     ImportWarningCode::WalSidecarPresent => (
                         BannerSeverity::Warning,
                         "Active G HUB session detected".to_string(),
+                        WAL_SIDECAR_FACTUAL_DETAIL.to_string(),
                         theme.colors.warning,
                     ),
                     ImportWarningCode::UnsupportedFeatureCard => (
                         BannerSeverity::Info,
                         "Skipped unsupported feature".to_string(),
+                        warning.message.clone(),
                         theme.colors.accent,
                     ),
                     ImportWarningCode::UnknownDeviceModel => (
                         BannerSeverity::Info,
                         "Unrecognized device model".to_string(),
+                        warning.message.clone(),
                         theme.colors.accent,
                     ),
                     ImportWarningCode::SkippedInvalidEntry
                     | ImportWarningCode::InvalidProfileField => (
                         BannerSeverity::Warning,
                         "Partial setting skipped".to_string(),
+                        warning.message.clone(),
                         theme.colors.warning,
                     ),
                 };
                 SafetyBanner {
                     severity,
                     title,
-                    detail: warning.message.clone(),
+                    detail,
                     accent_color,
                 }
             })
@@ -99,6 +109,7 @@ impl ImportPreviewView {
         Self {
             headline,
             source_label: report.source_label.clone(),
+            source_bytes: report.source_bytes,
             profile_count,
             skipped_count: report.skipped_count,
             wal_detected: report.wal_detected,
