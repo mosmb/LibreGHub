@@ -570,7 +570,15 @@ fn import_preview_and_modal_enforce_factual_wal_copy_selection_and_read_only_loc
     assert_eq!(modal.primary_cta_label(), "Open Devices");
     assert_eq!(
         modal.footer_message(),
-        "Imported 1 profiles locally · Pre-import backup saved to backups/slot0.json"
+        "Imported 1 profile locally · Pre-import backup saved to backups/slot0.json"
+    );
+
+    let mut multi = ImportModalState::from_report(&report, &theme, false, None);
+    multi.begin_import().unwrap();
+    multi.complete_import(2, "backups/slots.json");
+    assert_eq!(
+        multi.footer_message(),
+        "Imported 2 profiles locally · Pre-import backup saved to backups/slots.json"
     );
 
     let mut failed = ImportModalState::from_report(&report, &theme, false, None);
@@ -579,13 +587,17 @@ fn import_preview_and_modal_enforce_factual_wal_copy_selection_and_read_only_loc
         &DomainError::BackupFailed("permission denied".into()),
         &theme,
     );
-    assert!(matches!(failed.phase, ImportModalPhase::Error { .. }));
+    assert_eq!(failed.phase, ImportModalPhase::PreviewReady);
     assert!(failed.preview.is_some());
+    assert!(failed.can_import());
     assert_eq!(failed.selected_rows, vec![true, true]);
     assert_eq!(
         failed.error_banner.as_ref().map(|b| b.severity),
         Some(BannerSeverity::Error)
     );
+    // Retry succeeds after backup failure keeps PreviewReady
+    assert_eq!(failed.begin_import().unwrap(), vec![0, 1]);
+    assert_eq!(failed.phase, ImportModalPhase::Importing);
 
     let mut locked =
         ImportModalState::from_report(&report, &theme, true, Some("unverified protocol".into()));
@@ -612,6 +624,7 @@ fn import_preview_and_modal_enforce_factual_wal_copy_selection_and_read_only_loc
         missing.phase,
         ImportModalPhase::NoFileFound { .. }
     ));
+    assert_eq!(missing.primary_cta_label(), "Choose settings.db...");
     assert!(!missing.can_import());
 
     let errored = ImportModalState::from_error(
@@ -621,8 +634,516 @@ fn import_preview_and_modal_enforce_factual_wal_copy_selection_and_read_only_loc
         None,
     );
     assert!(matches!(errored.phase, ImportModalPhase::Error { .. }));
+    assert_eq!(errored.primary_cta_label(), "Choose another file...");
     assert_eq!(
         errored.error_banner.as_ref().map(|b| b.severity),
         Some(BannerSeverity::Error)
     );
+}
+
+#[test]
+fn import_modal_phase_gates_selection_mutations_and_no_preview_failure() {
+    let theme = DesignTheme::dark_default();
+    let report = sample_import_report();
+
+    let mut importing = ImportModalState::from_report(&report, &theme, false, None);
+    importing.begin_import().unwrap();
+    assert!(matches!(
+        importing.toggle_row(0),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        importing.set_row_selected(0, false),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        importing.set_all_selected(false),
+        Err(DomainError::Validation(_))
+    ));
+    assert_eq!(importing.selected_rows, vec![true, true]);
+
+    let mut complete = ImportModalState::from_report(&report, &theme, false, None);
+    complete.begin_import().unwrap();
+    complete.complete_import(2, "backups/done.json");
+    assert!(matches!(
+        complete.toggle_row(0),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        complete.set_row_selected(1, false),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        complete.set_all_selected(false),
+        Err(DomainError::Validation(_))
+    ));
+
+    let mut missing = ImportModalState::no_file_found("settings.db", false, None);
+    assert!(matches!(
+        missing.toggle_row(0),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        missing.set_row_selected(0, true),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        missing.set_all_selected(true),
+        Err(DomainError::Validation(_))
+    ));
+
+    // fail_import without a preview transitions to Error
+    missing.fail_import(&DomainError::BackupFailed("no folder".into()), &theme);
+    assert!(matches!(missing.phase, ImportModalPhase::Error { .. }));
+    assert!(matches!(
+        missing.toggle_row(0),
+        Err(DomainError::Validation(_))
+    ));
+
+    let mut errored =
+        ImportModalState::from_error(&DomainError::Storage("bad db".into()), &theme, false, None);
+    assert!(matches!(
+        errored.toggle_row(0),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        errored.set_row_selected(0, true),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        errored.set_all_selected(false),
+        Err(DomainError::Validation(_))
+    ));
+}
+
+#[test]
+fn control_panel_guards_writing_revert_complete_and_fail_write_invariants() {
+    let theme = DesignTheme::dark_default();
+    let mut panel =
+        ControlPanelState::from_device(&sample_mouse(true), mouse_slots(), 0, None, None, &theme);
+
+    // complete_write is a no-op when not in Writing
+    panel.complete_write("premature.json");
+    assert_eq!(panel.commit_bar, CommitBarState::Synced);
+    assert!(panel.last_backup_label.is_none());
+
+    panel.set_polling_rate(PollingRate::Hz4000).unwrap();
+    panel.begin_write().unwrap();
+    assert_eq!(panel.commit_bar, CommitBarState::Writing);
+
+    // revert is a no-op during Writing
+    panel.revert();
+    assert_eq!(panel.commit_bar, CommitBarState::Writing);
+    assert_eq!(panel.polling_rate, Some(PollingRate::Hz4000));
+    assert!(panel.is_dirty);
+
+    // All mutations are rejected during Writing
+    assert!(matches!(
+        panel.select_slot(1),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        panel.set_dpi(DpiConfig::new(0, vec![DpiStage::symmetric(0, 800).unwrap()]).unwrap()),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        panel.set_active_dpi_stage(0),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        panel.set_polling_rate(PollingRate::Hz500),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        panel.set_lighting(Vec::new()),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        panel.toggle_rgb(RgbColor::new(56, 189, 248), 50),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        panel.set_button_mapping(ButtonMapping {
+            control_id: 0x0053,
+            action: ButtonAction::Disabled,
+            diverted: false,
+        }),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        panel.set_sidetone(SidetoneLevel::new(40).unwrap()),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        panel.begin_write(),
+        Err(DomainError::Validation(_))
+    ));
+
+    // fail_write returns to Dirty with error banner; revert clears stale error banner
+    panel.fail_write(&DomainError::BackupFailed("io error".into()), &theme);
+    assert_eq!(panel.commit_bar, CommitBarState::Dirty);
+    assert!(panel.is_dirty);
+    assert_eq!(
+        panel.safety_banner.as_ref().map(|b| b.severity),
+        Some(BannerSeverity::Error)
+    );
+    panel.revert();
+    assert_eq!(panel.commit_bar, CommitBarState::Synced);
+    assert!(!panel.is_dirty);
+    assert!(panel.safety_banner.is_none());
+    assert_eq!(panel.polling_rate, Some(PollingRate::Hz1000));
+
+    // complete_write on Saved state is a no-op
+    panel.set_polling_rate(PollingRate::Hz2000).unwrap();
+    panel.begin_write().unwrap();
+    panel.complete_write("first.json");
+    assert_eq!(
+        panel.commit_bar,
+        CommitBarState::Saved {
+            backup_label: "first.json".into()
+        }
+    );
+    panel.complete_write("second.json");
+    assert_eq!(panel.last_backup_label.as_deref(), Some("first.json"));
+    // revert is a no-op when Saved
+    panel.revert();
+    assert_eq!(
+        panel.commit_bar,
+        CommitBarState::Saved {
+            backup_label: "first.json".into()
+        }
+    );
+
+    // DirectWrite headset keeps committed_sidetone in sync and never becomes dirty on fail_write
+    let mut headset = ControlPanelState::from_device(
+        &sample_headset(),
+        Vec::new(),
+        0,
+        Some(SidetoneLevel::new(35).unwrap()),
+        None,
+        &theme,
+    );
+    headset
+        .set_sidetone(SidetoneLevel::new(75).unwrap())
+        .unwrap();
+    headset.revert();
+    assert_eq!(headset.sidetone.map(|s| s.as_percent()), Some(75));
+    assert_eq!(headset.commit_bar, CommitBarState::DirectWrite);
+    headset.fail_write(&DomainError::Transport("usb disconnect".into()), &theme);
+    assert!(!headset.is_dirty);
+    assert_eq!(headset.commit_bar, CommitBarState::DirectWrite);
+    assert_eq!(
+        headset.safety_banner.as_ref().map(|b| b.severity),
+        Some(BannerSeverity::Error)
+    );
+
+    // WriteLocked preserves amber read-only banner and never marks dirty on fail_write
+    let mut locked = ControlPanelState::from_device(
+        &sample_mouse(true),
+        mouse_slots(),
+        0,
+        None,
+        Some("unknown feature 0xBEEF".into()),
+        &theme,
+    );
+    let original_banner = locked.safety_banner.clone();
+    locked.fail_write(&DomainError::Transport("blocked".into()), &theme);
+    assert!(!locked.is_dirty);
+    assert_eq!(locked.safety_banner, original_banner);
+    assert_eq!(
+        locked.safety_banner.as_ref().map(|b| b.severity),
+        Some(BannerSeverity::Warning)
+    );
+    locked.complete_write("should-not-commit.json");
+    assert!(locked.last_backup_label.is_none());
+    assert!(matches!(
+        locked.commit_bar,
+        CommitBarState::WriteLocked { .. }
+    ));
+}
+
+#[test]
+fn control_panel_validates_pub_field_dpi_and_lighting_inputs() {
+    let theme = DesignTheme::dark_default();
+    let mut mouse =
+        ControlPanelState::from_device(&sample_mouse(true), mouse_slots(), 0, None, None, &theme);
+
+    let invalid_dpis = vec![
+        // DPI = 0
+        DpiConfig {
+            active_stage: 0,
+            stages: vec![DpiStage {
+                index: 0,
+                x: 0,
+                y: 800,
+            }],
+        },
+        // DPI = 50_000
+        DpiConfig {
+            active_stage: 0,
+            stages: vec![DpiStage {
+                index: 0,
+                x: 50_000,
+                y: 50_000,
+            }],
+        },
+        // Empty stages
+        DpiConfig {
+            active_stage: 0,
+            stages: Vec::new(),
+        },
+        // > 5 stages
+        DpiConfig {
+            active_stage: 0,
+            stages: vec![
+                DpiStage {
+                    index: 0,
+                    x: 400,
+                    y: 400,
+                },
+                DpiStage {
+                    index: 1,
+                    x: 800,
+                    y: 800,
+                },
+                DpiStage {
+                    index: 2,
+                    x: 1200,
+                    y: 1200,
+                },
+                DpiStage {
+                    index: 3,
+                    x: 1600,
+                    y: 1600,
+                },
+                DpiStage {
+                    index: 4,
+                    x: 2400,
+                    y: 2400,
+                },
+                DpiStage {
+                    index: 4,
+                    x: 3200,
+                    y: 3200,
+                },
+            ],
+        },
+        // Duplicate stage indices
+        DpiConfig {
+            active_stage: 0,
+            stages: vec![
+                DpiStage {
+                    index: 0,
+                    x: 400,
+                    y: 400,
+                },
+                DpiStage {
+                    index: 0,
+                    x: 800,
+                    y: 800,
+                },
+            ],
+        },
+        // Missing active_stage
+        DpiConfig {
+            active_stage: 3,
+            stages: vec![
+                DpiStage {
+                    index: 0,
+                    x: 400,
+                    y: 400,
+                },
+                DpiStage {
+                    index: 1,
+                    x: 800,
+                    y: 800,
+                },
+            ],
+        },
+    ];
+    for bad in invalid_dpis {
+        assert!(
+            matches!(mouse.set_dpi(bad), Err(DomainError::Validation(_))),
+            "expected invalid DPI config to be rejected"
+        );
+    }
+    assert!(!mouse.is_dirty);
+
+    let mut kb =
+        ControlPanelState::from_device(&sample_keyboard(), keyboard_slots(), 0, None, None, &theme);
+    let bad_lighting = vec![LightingConfig {
+        zone_id: 0,
+        effect: LightingEffect::Static {
+            color: RgbColor::new(56, 189, 248),
+        },
+        brightness: 150,
+    }];
+    assert!(matches!(
+        kb.set_lighting(bad_lighting),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(!kb.is_dirty);
+}
+
+#[test]
+fn control_panel_gates_unsupported_capabilities() {
+    let theme = DesignTheme::dark_default();
+    let mut mouse =
+        ControlPanelState::from_device(&sample_mouse(true), mouse_slots(), 0, None, None, &theme);
+    assert!(matches!(
+        mouse.set_lighting(Vec::new()),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    assert!(matches!(
+        mouse.toggle_rgb(RgbColor::new(56, 189, 248), 50),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    assert!(matches!(
+        mouse.set_sidetone(SidetoneLevel::new(50).unwrap()),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+
+    let mut kb =
+        ControlPanelState::from_device(&sample_keyboard(), keyboard_slots(), 0, None, None, &theme);
+    assert!(kb.available_polling_rates().is_empty());
+    assert!(matches!(
+        kb.set_polling_rate(PollingRate::Hz1000),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    assert!(matches!(
+        kb.set_dpi(DpiConfig::new(0, vec![DpiStage::symmetric(0, 800).unwrap()]).unwrap()),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    assert!(matches!(
+        kb.set_active_dpi_stage(0),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+
+    let mut headset = ControlPanelState::from_device(
+        &sample_headset(),
+        Vec::new(),
+        0,
+        Some(SidetoneLevel::new(35).unwrap()),
+        None,
+        &theme,
+    );
+    assert!(headset.available_polling_rates().is_empty());
+    assert!(matches!(
+        headset.set_polling_rate(PollingRate::Hz1000),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    assert!(matches!(
+        headset.set_dpi(DpiConfig::new(0, vec![DpiStage::symmetric(0, 800).unwrap()]).unwrap()),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    assert!(matches!(
+        headset.set_lighting(Vec::new()),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+}
+
+#[test]
+fn device_summary_and_tray_popover_fail_closed_and_guard_inputs() {
+    let theme = DesignTheme::dark_default();
+    let mut ro_mouse = sample_mouse(true);
+    ro_mouse.read_only_reason = Some("unverified HID++ feature".into());
+
+    // Even if caller passes is_read_only = false, info.read_only_reason forces fail-closed
+    let summary = DeviceSummaryView::from_device(
+        &ro_mouse,
+        Some(BatteryStatus::new(80, None, ChargingState::Discharging).unwrap()),
+        false,
+        &theme,
+    );
+    assert!(summary.is_read_only);
+    assert_eq!(summary.metric_label, "Read-only");
+    assert_eq!(summary.status_color, theme.colors.read_only);
+
+    // Tray fails closed when panel is read-only even if summary wasn't flagged
+    let writable_summary = DeviceSummaryView::from_device(
+        &sample_mouse(true),
+        Some(BatteryStatus::new(80, None, ChargingState::Discharging).unwrap()),
+        false,
+        &theme,
+    );
+    let ro_panel = ControlPanelState::from_device(
+        &sample_mouse(true),
+        mouse_slots(),
+        0,
+        None,
+        Some("feature check failed".into()),
+        &theme,
+    );
+    let mut state = AppViewState::empty(theme);
+    state.devices = vec![writable_summary];
+    let tray = TrayPopoverView::from_app_state_with_panels(
+        &state,
+        &[("g-pro-x-lightspeed", &ro_panel)],
+        Some(12.5),
+    );
+    assert!(tray.has_read_only_device);
+    assert_eq!(tray.status_label, "Read-only");
+    assert_eq!(tray.status_color, theme.colors.read_only);
+    assert!(tray.rows[0].is_read_only);
+    assert!(!tray.rows[0].controls_enabled);
+    assert_eq!(tray.rows[0].status_label, "Read-only");
+
+    // Non-finite and negative RAM readings fall back to "HID++ OK"
+    let mut kb_state = AppViewState::empty(theme);
+    kb_state.devices = vec![DeviceSummaryView::from_device(
+        &sample_keyboard(),
+        None,
+        false,
+        &theme,
+    )];
+    let mut kb_panel =
+        ControlPanelState::from_device(&sample_keyboard(), keyboard_slots(), 0, None, None, &theme);
+    kb_panel
+        .set_lighting(vec![
+            LightingConfig::new(0, LightingEffect::Off, 0).unwrap(),
+            LightingConfig::new(
+                1,
+                LightingEffect::Static {
+                    color: RgbColor::new(56, 189, 248),
+                },
+                85,
+            )
+            .unwrap(),
+            LightingConfig::new(
+                2,
+                LightingEffect::Static {
+                    color: RgbColor::new(52, 211, 153),
+                },
+                40,
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+
+    for bad_ram in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+        let t = TrayPopoverView::from_app_state_with_panels(
+            &kb_state,
+            &[("g915-x-lightspeed-tkl", &kb_panel)],
+            Some(bad_ram),
+        );
+        assert_eq!(t.status_label, "HID++ OK");
+        assert_eq!(t.rows[0].rgb_enabled, Some(true));
+        assert_eq!(t.rows[0].rgb_brightness, Some(85));
+    }
+
+    // All zones Off falls back to first zone brightness
+    kb_panel
+        .set_lighting(vec![
+            LightingConfig::new(0, LightingEffect::Off, 10).unwrap(),
+            LightingConfig::new(1, LightingEffect::Off, 90).unwrap(),
+        ])
+        .unwrap();
+    let all_off = TrayPopoverView::from_app_state_with_panels(
+        &kb_state,
+        &[("g915-x-lightspeed-tkl", &kb_panel)],
+        Some(0.0),
+    );
+    assert_eq!(all_off.status_label, "Memory: 0.0 MB");
+    assert_eq!(all_off.rows[0].rgb_enabled, Some(false));
+    assert_eq!(all_off.rows[0].rgb_brightness, Some(10));
 }

@@ -2,7 +2,7 @@
 
 use core_designsystem::DesignTheme;
 use domain::{
-    ButtonMapping, DeviceCapability, DeviceInfo, DeviceKind, DomainError, DpiConfig,
+    ButtonMapping, DeviceCapability, DeviceInfo, DeviceKind, DomainError, DpiConfig, DpiStage,
     LightingConfig, LightingEffect, OnboardProfile, PollingRate, RgbColor, SidetoneLevel,
 };
 
@@ -31,8 +31,16 @@ pub struct ControlPanelState {
     pub sidetone: Option<SidetoneLevel>,
     /// Whether the device exposes onboard flash profile slots.
     pub supports_onboard_profiles: bool,
+    /// Whether the device declares DPI configuration support.
+    pub supports_dpi: bool,
+    /// Whether the device declares polling rate configuration support.
+    pub supports_polling_rate: bool,
     /// Whether `2 kHz`–`8 kHz` polling rates are supported by the device.
     pub high_speed_polling_supported: bool,
+    /// Whether the device declares RGB/LIGHTSYNC lighting support.
+    pub supports_rgb_lighting: bool,
+    /// Whether the device declares native USB HID headset sidetone support.
+    pub supports_sidetone: bool,
     /// Whether hardware writes are fail-closed into read-only mode.
     pub is_read_only: bool,
     /// Reason describing why writes are locked in read-only mode.
@@ -68,7 +76,11 @@ impl ControlPanelState {
         theme: &DesignTheme,
     ) -> Self {
         let supports_onboard_profiles = info.supports(DeviceCapability::OnboardProfiles);
+        let supports_dpi = info.supports(DeviceCapability::Dpi);
+        let supports_polling_rate = info.supports(DeviceCapability::PollingRate);
         let high_speed_polling_supported = info.supports(DeviceCapability::HighSpeedPolling);
+        let supports_rgb_lighting = info.supports(DeviceCapability::RgbLighting);
+        let supports_sidetone = info.supports(DeviceCapability::HeadsetSidetone);
         let effective_reason = read_only_reason.or_else(|| info.read_only_reason.clone());
         let is_read_only = effective_reason.is_some();
 
@@ -117,7 +129,11 @@ impl ControlPanelState {
             button_mappings,
             sidetone,
             supports_onboard_profiles,
+            supports_dpi,
+            supports_polling_rate,
             high_speed_polling_supported,
+            supports_rgb_lighting,
+            supports_sidetone,
             is_read_only,
             read_only_reason: effective_reason,
             is_dirty: false,
@@ -131,6 +147,9 @@ impl ControlPanelState {
     /// Returns polling rates permitted by the device's declared capabilities.
     #[must_use]
     pub fn available_polling_rates(&self) -> Vec<PollingRate> {
+        if !self.supports_polling_rate {
+            return Vec::new();
+        }
         let mut rates = vec![
             PollingRate::Hz125,
             PollingRate::Hz250,
@@ -183,12 +202,32 @@ impl ControlPanelState {
         Ok(())
     }
 
-    /// Updates DPI configuration for the active profile when writable.
+    /// Updates DPI configuration for the active profile when writable and supported.
     pub fn set_dpi(&mut self, dpi: DpiConfig) -> Result<(), DomainError> {
         self.ensure_writable()?;
-        self.dpi = Some(dpi.clone());
+        if !self.supports_dpi {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support DPI configuration".to_string(),
+            ));
+        }
+        let mut validated_stages = Vec::with_capacity(dpi.stages.len());
+        for stage in &dpi.stages {
+            let valid = DpiStage::new(stage.index, stage.x, stage.y)?;
+            if validated_stages
+                .iter()
+                .any(|existing: &DpiStage| existing.index == valid.index)
+            {
+                return Err(DomainError::Validation(format!(
+                    "duplicate DPI stage index {}",
+                    valid.index
+                )));
+            }
+            validated_stages.push(valid);
+        }
+        let validated = DpiConfig::new(dpi.active_stage, validated_stages)?;
+        self.dpi = Some(validated.clone());
         if let Some(slot) = self.active_slot_mut() {
-            slot.dpi = Some(dpi);
+            slot.dpi = Some(validated);
         }
         self.recompute_dirty_state();
         Ok(())
@@ -197,6 +236,11 @@ impl ControlPanelState {
     /// Selects an active DPI stage index within the current DPI configuration.
     pub fn set_active_dpi_stage(&mut self, stage_index: u8) -> Result<(), DomainError> {
         self.ensure_writable()?;
+        if !self.supports_dpi {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support DPI configuration".to_string(),
+            ));
+        }
         let current = self.dpi.clone().ok_or_else(|| {
             DomainError::UnsupportedFeature("device has no active DPI config".to_string())
         })?;
@@ -207,6 +251,11 @@ impl ControlPanelState {
     /// Updates polling rate when writable and supported by device capabilities.
     pub fn set_polling_rate(&mut self, rate: PollingRate) -> Result<(), DomainError> {
         self.ensure_writable()?;
+        if !self.supports_polling_rate {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support polling rate configuration".to_string(),
+            ));
+        }
         if rate.is_high_speed() && !self.high_speed_polling_supported {
             return Err(DomainError::UnsupportedFeature(format!(
                 "polling rate {rate} requires HighSpeedPolling capability"
@@ -220,12 +269,25 @@ impl ControlPanelState {
         Ok(())
     }
 
-    /// Replaces lighting zone configurations for the active profile when writable.
+    /// Replaces lighting zone configurations for the active profile when writable and supported.
     pub fn set_lighting(&mut self, lighting: Vec<LightingConfig>) -> Result<(), DomainError> {
         self.ensure_writable()?;
-        self.lighting.clone_from(&lighting);
+        if !self.supports_rgb_lighting {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support RGB lighting".to_string(),
+            ));
+        }
+        let mut validated = Vec::with_capacity(lighting.len());
+        for zone in &lighting {
+            validated.push(LightingConfig::new(
+                zone.zone_id,
+                zone.effect,
+                zone.brightness,
+            )?);
+        }
+        self.lighting.clone_from(&validated);
         if let Some(slot) = self.active_slot_mut() {
-            slot.lighting = lighting;
+            slot.lighting = validated;
         }
         self.recompute_dirty_state();
         Ok(())
@@ -238,6 +300,11 @@ impl ControlPanelState {
         default_brightness: u8,
     ) -> Result<(), DomainError> {
         self.ensure_writable()?;
+        if !self.supports_rgb_lighting {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support RGB lighting".to_string(),
+            ));
+        }
         if self.lighting.is_empty() {
             return Err(DomainError::UnsupportedFeature(
                 "device has no configurable lighting zones".to_string(),
@@ -285,16 +352,27 @@ impl ControlPanelState {
         Ok(())
     }
 
-    /// Updates headset sidetone level when writable.
+    /// Updates headset sidetone level when writable and supported.
     pub fn set_sidetone(&mut self, level: SidetoneLevel) -> Result<(), DomainError> {
         self.ensure_writable()?;
+        if !self.supports_sidetone {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support headset sidetone".to_string(),
+            ));
+        }
         self.sidetone = Some(level);
+        if !self.supports_onboard_profiles {
+            self.committed_sidetone = Some(level);
+        }
         self.recompute_dirty_state();
         Ok(())
     }
 
     /// Discards pending local edits and restores the last committed state.
     pub fn revert(&mut self) {
+        if !self.commit_bar.can_revert() {
+            return;
+        }
         self.slots.clone_from(&self.committed_slots);
         self.active_slot = self.committed_active_slot;
         self.dpi.clone_from(&self.committed_dpi);
@@ -304,6 +382,13 @@ impl ControlPanelState {
             .clone_from(&self.committed_button_mappings);
         self.sidetone = self.committed_sidetone;
         self.is_dirty = false;
+        if self
+            .safety_banner
+            .as_ref()
+            .is_some_and(|banner| banner.severity == BannerSeverity::Error)
+        {
+            self.safety_banner = None;
+        }
         self.commit_bar = self.resting_commit_bar();
     }
 
@@ -326,6 +411,9 @@ impl ControlPanelState {
 
     /// Marks the pending onboard write and pre-write backup as verified and committed.
     pub fn complete_write(&mut self, backup_label: impl Into<String>) {
+        if self.is_read_only || !matches!(self.commit_bar, CommitBarState::Writing) {
+            return;
+        }
         let label = backup_label.into();
         self.committed_slots.clone_from(&self.slots);
         self.committed_active_slot = self.active_slot;
@@ -344,23 +432,14 @@ impl ControlPanelState {
         {
             self.safety_banner = None;
         }
-        self.commit_bar = if self.is_read_only {
-            CommitBarState::WriteLocked {
-                reason: self
-                    .read_only_reason
-                    .clone()
-                    .unwrap_or_else(|| "read-only safety lock active".to_string()),
-            }
-        } else {
-            CommitBarState::Saved {
-                backup_label: label,
-            }
+        self.commit_bar = CommitBarState::Saved {
+            backup_label: label,
         };
     }
 
     /// Records a failed backup or write while preserving dirty edits for retry or revert.
     pub fn fail_write(&mut self, error: &DomainError, theme: &DesignTheme) {
-        self.is_dirty = true;
+        self.is_dirty = self.supports_onboard_profiles && !self.is_read_only;
         self.commit_bar = if self.is_read_only {
             CommitBarState::WriteLocked {
                 reason: self
@@ -373,12 +452,14 @@ impl ControlPanelState {
         } else {
             CommitBarState::DirectWrite
         };
-        self.safety_banner = Some(SafetyBanner {
-            severity: BannerSeverity::Error,
-            title: "Onboard write failed".to_string(),
-            detail: error.to_string(),
-            accent_color: theme.colors.danger,
-        });
+        if !self.is_read_only {
+            self.safety_banner = Some(SafetyBanner {
+                severity: BannerSeverity::Error,
+                title: "Onboard write failed".to_string(),
+                detail: error.to_string(),
+                accent_color: theme.colors.danger,
+            });
+        }
     }
 
     fn ensure_writable(&self) -> Result<(), DomainError> {
