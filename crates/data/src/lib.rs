@@ -1,0 +1,17 @@
+//! Local JSON persistence for LibreGHub profiles and onboard backups.
+
+pub mod file_backup_store;
+pub mod file_profile_repository;
+pub mod in_memory_backup_store;
+pub mod json_parser;
+pub mod json_serializer;
+pub mod json_value;
+pub mod profile_json;
+
+pub use file_backup_store::FileBackupStore;
+pub use file_profile_repository::FileProfileRepository;
+pub use in_memory_backup_store::InMemoryBackupStore;
+pub use json_parser::parse_json;
+pub use json_serializer::serialize_json;
+pub use json_value::JsonValue;
+pub use profile_json::{backup_from_json, backup_to_json, profile_from_json, profile_to_json};

@@ -1,0 +1,15 @@
+[package]
+name = "ui"
+description = "Presentation state models assembled from domain and core-designsystem."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+domain = { path = "../domain" }
+core-designsystem = { path = "../core-designsystem" }
+
+[lints]
+workspace = true

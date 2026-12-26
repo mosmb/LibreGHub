@@ -1,0 +1,14 @@
+[package]
+name = "hidpp"
+description = "Hardware-safe HID++ 2.0 protocol engine, feature codecs, device catalog, and mock transport."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+domain = { path = "../domain" }
+
+[lints]
+workspace = true

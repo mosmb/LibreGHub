@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ -d "${HOME}/.cargo/bin" ]]; then
+  export PATH="${HOME}/.cargo/bin:${PATH}"
+fi
+
 start_ns="$(python3 -c 'import time; print(int(time.time() * 1000))')"
 
 repo_root="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/.." && pwd))"
@@ -478,10 +482,107 @@ PY
 
 echo "==> Checking Rust workspace"
 if [[ -f "Cargo.toml" ]]; then
+  echo "==> Checking crate architecture boundaries"
+  python3 - <<'PY'
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+expected_deps = {
+    "domain": set(),
+    "core-designsystem": set(),
+    "hidpp": {"domain"},
+    "data": {"domain"},
+    "ui": {"domain", "core-designsystem"},
+    "app": {"domain", "hidpp", "data", "core-designsystem", "ui"},
+}
+
+meta_raw = subprocess.check_output(
+    ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+    text=True,
+)
+meta = json.loads(meta_raw)
+workspace_names = {pkg["name"] for pkg in meta["packages"]}
+
+errors = []
+for pkg in meta["packages"]:
+    name = pkg["name"]
+    if name not in expected_deps:
+        errors.append(f"Unexpected workspace crate '{name}' not declared in boundary rules.")
+        continue
+    local_deps = {
+        dep["name"]
+        for dep in pkg.get("dependencies", [])
+        if dep["name"] in workspace_names and dep.get("kind") in (None, "normal")
+    }
+    allowed = expected_deps[name]
+    forbidden = local_deps - allowed
+    if forbidden:
+        errors.append(f"Crate '{name}' has forbidden workspace dependencies: {sorted(forbidden)} (allowed: {sorted(allowed)})")
+    if local_deps != allowed:
+        missing = allowed - local_deps
+        if missing:
+            errors.append(f"Crate '{name}' is missing expected workspace dependencies: {sorted(missing)}")
+
+missing_crates = set(expected_deps) - workspace_names
+if missing_crates:
+    errors.append(f"Missing expected workspace crates: {sorted(missing_crates)}")
+
+# Thin crate root (lib.rs / mod.rs) rule: only comments, attributes, mod, and use items.
+forbidden_root_item = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(fn|struct|enum|trait|impl|const|static|type|macro_rules!)\b"
+)
+for root_file in sorted(pathlib.Path("crates").rglob("*.rs")):
+    if root_file.name not in ("lib.rs", "mod.rs"):
+        continue
+    for line_no, line in enumerate(root_file.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//") or stripped.startswith("#[") or stripped.startswith("#!["):
+            continue
+        if forbidden_root_item.match(line):
+            errors.append(f"{root_file}:{line_no}: crate/module root must only declare/re-export modules: {stripped}")
+
+# Hardware safety static guard: forbid DFU/firmware/bootloader IDs & commands and unsafe blocks in src/.
+forbidden_safety_patterns = [
+    (re.compile(r"\b0x00(?:c2|c3|d0|d1)\b", re.IGNORECASE), "DFU/firmware HID++ feature ID"),
+    (re.compile(r"\b(?:dfu_write|flash_firmware|enter_bootloader|firmware_update)\b", re.IGNORECASE), "DFU/firmware command identifier"),
+    (re.compile(r"^\s*unsafe\b|\bunsafe\s*\{"), "unsafe Rust code"),
+]
+for src_file in sorted(pathlib.Path("crates").glob("*/src/**/*.rs")):
+    in_cfg_test = False
+    brace_depth = 0
+    for line_no, line in enumerate(src_file.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = line.strip()
+        if stripped.startswith("#[cfg(test)]"):
+            in_cfg_test = True
+            brace_depth = 0
+            continue
+        if in_cfg_test:
+            brace_depth += line.count("{") - line.count("}")
+            if brace_depth <= 0 and "}" in line:
+                in_cfg_test = False
+            continue
+        code = stripped.split("//", 1)[0]
+        if not code:
+            continue
+        for pat, desc in forbidden_safety_patterns:
+            if pat.search(code):
+                errors.append(f"{src_file}:{line_no}: forbidden {desc}: {code}")
+
+if errors:
+    for err in errors:
+        print(f"FAIL: {err}", file=sys.stderr)
+    sys.exit(1)
+
+print("OK: Crate boundaries, thin lib.rs/mod.rs, and hardware safety static guards passed.")
+PY
+
   echo "Cargo.toml detected; running cargo fmt, clippy, and test."
   cargo fmt --check
-  cargo clippy --all-targets -- -D warnings
-  cargo test
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace
   echo "OK: Cargo checks passed."
 else
   echo "INFO: Cargo.toml not found yet; skipping cargo fmt/clippy/test."

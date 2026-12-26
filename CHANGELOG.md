@@ -10,6 +10,11 @@ No release binaries exist yet. LibreGHub is Pre-V1.
 
 ### Added
 
+- Rust workspace (`domain`, `hidpp`, `data`, `core-designsystem`, `ui`, `app`) with zero external dependencies and `#![forbid(unsafe_code)]` enforced via workspace lints.
+- HID++ 2.0 protocol engine with strict 7/20/64-byte frame validation, `IRoot`/`IFeatureSet` discovery, codecs for DPI (`0x2201`/`0x2202`), polling rate up to 8 kHz (`0x8060`/`0x8061`), onboard profiles (`0x8100`) with mandatory pre-write backup, button remapping (`0x1B04`), LIGHTSYNC RGB (`0x8070`/`0x8071`), battery status (`0x1000`/`0x1004`), device name (`0x0005`), and headset sidetone (`0x8300`).
+- Built-in device catalog and deterministic mock HID++ 2.0 transport fixtures for Logitech G PRO X LIGHTSPEED, G915 X LIGHTSPEED TKL, and G PRO X headset.
+- Pure-Rust local JSON codec, atomic file-backed profile/backup stores, and in-memory backup store with failure injection.
+- Automated crate-boundary, thin `lib.rs`/`mod.rs`, and static DFU/unsafe checks in `scripts/pr-check.sh`.
 - Flagship `README.md` covering Pre-V1 status, comparison targets against Logitech G HUB, feature roadmap, hardware safety pledge, planned architecture diagram, and trademark disclaimer.
 - Community and governance documents: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `AGENTS.md`, and `.gitignore`.
 - Structured GitHub issue forms (`bug_report.yml`, `device_support.yml`, `feature_request.yml`, `config.yml`) and `.github/PULL_REQUEST_TEMPLATE.md` with no GitHub Actions workflows.
