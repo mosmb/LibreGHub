@@ -269,7 +269,20 @@ impl<T: HidTransport> DeviceSession<T> {
             derive_capabilities(&self.features)
         };
 
-        let catalog_match = match_catalog_identity(&name, kind, base.usb_id);
+        let catalog_match = match_catalog_identity(
+            &name,
+            kind,
+            hw.as_ref().map(|h| h.model_id_hex.as_str()),
+            base.usb_id,
+        );
+        if let Some(reason) = catalog_match
+            .as_ref()
+            .and_then(|entry| entry.read_only_reason.clone())
+        {
+            if self.read_only_reason.is_none() {
+                self.latch_read_only(reason);
+            }
+        }
         let id = catalog_match.as_ref().map_or_else(
             || {
                 let label = if name.trim().is_empty() {
@@ -1020,17 +1033,28 @@ fn derive_capabilities(features: &FeatureTable) -> Vec<DeviceCapability> {
 fn match_catalog_identity(
     name: &str,
     kind: DeviceKind,
+    model_id_hex: Option<&str>,
     usb_id: domain::UsbId,
 ) -> Option<DeviceInfo> {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("g915 x") {
-        return Some(DeviceCatalog::g915_x_lightspeed_tkl());
+    if let Some(hex) = model_id_hex {
+        if let Some(entry) = DeviceCatalog::find_by_model_id_hex(hex) {
+            return Some(entry);
+        }
     }
-    if lower.contains("g pro x") && kind == DeviceKind::Mouse {
-        return Some(DeviceCatalog::g_pro_x_lightspeed());
-    }
-    if lower.contains("g pro x") && kind == DeviceKind::Headset {
-        return Some(DeviceCatalog::g_pro_x_headset());
+    if let Some(entry) = DeviceCatalog::find_by_name(name) {
+        if entry.kind == kind {
+            return Some(entry);
+        }
+        let compact: String = name
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect();
+        if kind == DeviceKind::Mouse
+            && matches!(compact.as_str(), "logitechgprox" | "gprox" | "prox")
+        {
+            return Some(DeviceCatalog::g_pro_x_lightspeed());
+        }
     }
     if !DeviceCatalog::is_shared_receiver_pid(usb_id) {
         return DeviceCatalog::find_by_usb_id(usb_id);

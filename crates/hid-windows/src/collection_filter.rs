@@ -103,11 +103,15 @@ pub const fn is_shared_receiver_usb_id(usb_id: UsbId) -> bool {
         && usb_id.pid <= SHARED_RECEIVER_PID_END
 }
 
-/// Returns `true` when `usb_id` is a verified V1 shared LIGHTSPEED receiver PID whose paired
-/// peripherals are typed and hydrated dynamically from HID++ 2.0 discovery (`0x0005`).
+/// Returns `true` when `usb_id` is a verified shared LIGHTSPEED receiver PID whose paired
+/// peripherals are typed and hydrated dynamically from HID++ 2.0 discovery (`0x0003` / `0x0005`).
 #[must_use]
 pub const fn is_verified_shared_receiver_usb_id(usb_id: UsbId) -> bool {
-    usb_id.is_logitech() && matches!(usb_id.pid, 0xC539 | 0xC545 | 0xC547 | 0xC54B | 0xC54D)
+    usb_id.is_logitech()
+        && matches!(
+            usb_id.pid,
+            0xC539 | 0xC53A | 0xC53D | 0xC53F | 0xC541 | 0xC545 | 0xC547 | 0xC54B | 0xC54D
+        )
 }
 
 /// Returns the matching [`ReportId`] for an exact HID++ frame byte length, if valid.
