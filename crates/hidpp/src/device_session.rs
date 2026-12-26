@@ -231,7 +231,12 @@ impl<T: HidTransport> DeviceSession<T> {
                 None
             })
             .unwrap_or_else(|| {
-                if lower_name.contains("headset") || lower_name.contains("g733") {
+                if lower_name.contains("headset")
+                    || lower_name.contains("g733")
+                    || lower_name.contains("g535")
+                    || lower_name.contains("g935")
+                    || (lower_name.contains("pro x 2") && !lower_name.contains("superlight"))
+                {
                     DeviceKind::Headset
                 } else {
                     base.kind
@@ -1041,20 +1046,8 @@ fn match_catalog_identity(
             return Some(entry);
         }
     }
-    if let Some(entry) = DeviceCatalog::find_by_name(name) {
-        if entry.kind == kind {
-            return Some(entry);
-        }
-        let compact: String = name
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .map(|ch| ch.to_ascii_lowercase())
-            .collect();
-        if kind == DeviceKind::Mouse
-            && matches!(compact.as_str(), "logitechgprox" | "gprox" | "prox")
-        {
-            return Some(DeviceCatalog::g_pro_x_lightspeed());
-        }
+    if let Some(entry) = DeviceCatalog::find_by_name_and_kind(name, Some(kind)) {
+        return Some(entry);
     }
     if !DeviceCatalog::is_shared_receiver_pid(usb_id) {
         return DeviceCatalog::find_by_usb_id(usb_id);

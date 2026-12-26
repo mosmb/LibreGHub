@@ -58,7 +58,7 @@ USB PIDs, receiver PIDs, and WPIDs below are verified against `libratbag`, `Sola
 | Model | Wired / Primary PID | Aliases | WPID | Receivers | Connections |
 | --- | --- | --- | --- | --- | --- |
 | G PRO X LIGHTSPEED | `0xC094` | — | `4093` | `0xC547`, `0xC54D` | Wired USB, LIGHTSPEED |
-| G PRO X SUPERLIGHT 2 | `0xC09B` | — | — | `0xC54D`, `0xC547` | Wired USB, LIGHTSPEED |
+| G PRO X SUPERLIGHT 2 | `0xC09B` | — | `40A9` | `0xC54D`, `0xC547` | Wired USB, LIGHTSPEED |
 | G PRO Wireless | `0xC088` | — | `4079` | `0xC539`, `0xC53A` | Wired USB, LIGHTSPEED |
 | G502 X PLUS | `0xC095` | — | `4099` | `0xC547`, `0xC53A` | Wired USB, LIGHTSPEED |
 | G502 X LIGHTSPEED | `0xC098` | — | `409F` | `0xC547`, `0xC53A` | Wired USB, LIGHTSPEED |
@@ -76,8 +76,8 @@ USB PIDs, receiver PIDs, and WPIDs below are verified against `libratbag`, `Sola
 
 | Model | Wired / Primary PID | WPID | Receivers | Connections |
 | --- | --- | --- | --- | --- |
-| G915 X LIGHTSPEED TKL | `0xC357` | `B378` | `0xC547`, `0xC54B` | Wired USB, LIGHTSPEED, Bluetooth |
-| G915 X LIGHTSPEED | `0xC356` | — | `0xC547`, `0xC54B` | Wired USB, LIGHTSPEED, Bluetooth |
+| G915 X LIGHTSPEED TKL | `0xC357` | `40B6` | `0xC547`, `0xC54B` | Wired USB, LIGHTSPEED, Bluetooth |
+| G915 X LIGHTSPEED | `0xC356` | `40B5` | `0xC547`, `0xC54B` | Wired USB, LIGHTSPEED, Bluetooth |
 | G915 TKL LIGHTSPEED | `0xC343` | `408E` | `0xC545`, `0xC547` | Wired USB, LIGHTSPEED, Bluetooth |
 | G915 LIGHTSPEED | `0xC33E` | — | `0xC541`, `0xC547` | Wired USB, LIGHTSPEED, Bluetooth |
 | G515 LIGHTSPEED TKL | `0xC355` | `40B4` | `0xC547` | Wired USB, LIGHTSPEED, Bluetooth |

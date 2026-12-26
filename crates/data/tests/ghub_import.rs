@@ -875,5 +875,32 @@ fn device_matcher_resolves_all_26_catalog_models_without_overlap() {
         match_ghub_device(Some("0b1f"), None).device_id,
         "g733-lightspeed"
     );
+    assert_eq!(
+        match_ghub_device(Some("PRO X"), Some("MOUSE")).device_id,
+        "g-pro-x-lightspeed"
+    );
+    assert_eq!(
+        match_ghub_device(Some("PRO X Wireless Gaming Headset"), Some("HEADSET")).device_id,
+        "g-pro-x-headset"
+    );
+    assert_eq!(
+        match_ghub_device(Some("PRO X 2"), Some("MOUSE")).device_id,
+        "g-pro-x-superlight-2"
+    );
+    assert_eq!(
+        match_ghub_device(Some("G502 X Wireless"), None).device_id,
+        "g502-x-lightspeed"
+    );
+    assert_eq!(
+        match_ghub_device(Some("G915 X LS TKL"), None).device_id,
+        "g915-x-lightspeed-tkl"
+    );
+    assert_eq!(
+        match_ghub_device(Some("g915_x_lightspeed_tkl_c547"), None).device_id,
+        "g915-x-lightspeed-tkl"
+    );
+    let mismatched_rx = match_ghub_device(Some("c547"), Some("KEYBOARD"));
+    assert!(mismatched_rx.is_unknown);
+    assert_eq!(mismatched_rx.device_kind, Some(DeviceKind::Keyboard));
     assert!(match_ghub_device(Some("G999 Experimental"), None).is_unknown);
 }

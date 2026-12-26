@@ -4,235 +4,410 @@ use domain::{ConnectionMode, DeviceCapability, DeviceInfo, DeviceKind, UsbId};
 
 struct CatalogSpec {
     build: fn() -> DeviceInfo,
+    kind: DeviceKind,
     alias_pids: &'static [u16],
     model_ids: &'static [&'static str],
     name_patterns: &'static [&'static str],
     exact_names: &'static [&'static str],
+    kind_exact_names: &'static [&'static str],
+    compound_all: &'static [&'static str],
+    compound_none: &'static [&'static str],
+}
+
+impl CatalogSpec {
+    fn matches_name(&self, norm: &str, explicit_kind: Option<DeviceKind>) -> bool {
+        if self.name_patterns.iter().any(|pat| norm.contains(pat))
+            || self.exact_names.contains(&norm)
+        {
+            return true;
+        }
+        if explicit_kind == Some(self.kind) && self.kind_exact_names.contains(&norm) {
+            return true;
+        }
+        !self.compound_all.is_empty()
+            && self.compound_all.iter().all(|tok| norm.contains(tok))
+            && self.compound_none.iter().all(|tok| !norm.contains(tok))
+    }
 }
 
 const CENTURION_READ_ONLY_REASON: &str =
     "G PRO X 2 uses Centurion transport; staying read-only in V1 pending Centurion support";
 
-const CATALOG_SPECS: &[CatalogSpec] = &[
-    CatalogSpec {
-        build: DeviceCatalog::g_pro_x_lightspeed,
-        alias_pids: &[],
-        model_ids: &["4093"],
-        name_patterns: &[
-            "gproxsuperlight",
-            "proxsuperlight",
-            "gproxlightspeed",
-            "proxlightspeed",
-            "gproxwireless",
-            "proxwireless",
-        ],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g915_x_lightspeed_tkl,
-        alias_pids: &[],
-        model_ids: &["B378"],
-        name_patterns: &["g915xlightspeedtkl", "g915xtkl"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g_pro_x_headset,
-        alias_pids: &[0x0AA7],
-        model_ids: &[],
-        name_patterns: &["gproxheadset", "proxheadset"],
-        exact_names: &["logitechgprox", "gprox", "prox"],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g_pro_x_superlight_2,
-        alias_pids: &[],
-        model_ids: &[],
-        name_patterns: &["gproxsuperlight2", "proxsuperlight2", "prox2superlight"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g_pro_wireless,
-        alias_pids: &[],
-        model_ids: &["4079"],
-        name_patterns: &["gprowireless", "prowireless"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g502_x_plus,
-        alias_pids: &[],
-        model_ids: &["4099"],
-        name_patterns: &["g502xplus"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g502_x_lightspeed,
-        alias_pids: &[],
-        model_ids: &["409F"],
-        name_patterns: &["g502xlightspeed"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g502_x,
-        alias_pids: &[],
-        model_ids: &[],
-        name_patterns: &["g502x"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g502_lightspeed,
-        alias_pids: &[],
-        model_ids: &["407F"],
-        name_patterns: &["g502lightspeed"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g502_hero,
-        alias_pids: &[],
-        model_ids: &[],
-        name_patterns: &["g502hero"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g305_lightspeed,
-        alias_pids: &[],
-        model_ids: &["4074"],
-        name_patterns: &["g305lightspeed", "g305"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g303_shroud_edition,
-        alias_pids: &[],
-        model_ids: &[],
-        name_patterns: &["g303shroudedition", "g303shroud", "g303"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g703_hero,
-        alias_pids: &[0xC087],
-        model_ids: &["4086", "4070"],
-        name_patterns: &["g703herolightspeed", "g703hero", "g703lightspeed", "g703"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g903_hero,
-        alias_pids: &[0xC086],
-        model_ids: &["4087", "4067"],
-        name_patterns: &["g903herolightspeed", "g903hero", "g903lightspeed", "g903"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g203_lightsync,
-        alias_pids: &[0xC09D, 0xC084],
-        model_ids: &[],
-        name_patterns: &["g203lightsync", "g203"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g403_hero,
-        alias_pids: &[],
-        model_ids: &[],
-        name_patterns: &["g403hero", "g403"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g915_x_lightspeed,
-        alias_pids: &[],
-        model_ids: &[],
-        name_patterns: &["g915xlightspeed", "g915x"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g915_tkl,
-        alias_pids: &[],
-        model_ids: &["408E"],
-        name_patterns: &["g915tkllightspeed", "g915lightspeedtkl", "g915tkl"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g915_lightspeed,
-        alias_pids: &[],
-        model_ids: &[],
-        name_patterns: &["g915lightspeed", "g915"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g515_lightspeed_tkl,
-        alias_pids: &[],
-        model_ids: &["40B4"],
-        name_patterns: &["g515lightspeedtkl", "g515tkl", "g515"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g815_rgb,
-        alias_pids: &[],
-        model_ids: &[],
-        name_patterns: &["g815rgbmechanical", "g815rgb", "g815"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g_pro_keyboard,
-        alias_pids: &[],
-        model_ids: &[],
-        name_patterns: &["gprokeyboard", "gprotenkeyless", "gprotkl"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g733_lightspeed,
-        alias_pids: &[0x0AFE, 0x0B1F],
-        model_ids: &[],
-        name_patterns: &["g733lightspeed", "g733"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g535_lightspeed,
-        alias_pids: &[],
-        model_ids: &[],
-        name_patterns: &["g535lightspeed", "g535"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g935_wireless,
-        alias_pids: &[],
-        model_ids: &[],
-        name_patterns: &["g935wireless", "g935"],
-        exact_names: &[],
-    },
-    CatalogSpec {
-        build: DeviceCatalog::g_pro_x_2_lightspeed,
-        alias_pids: &[],
-        model_ids: &[],
-        name_patterns: &["gprox2lightspeed", "prox2lightspeed", "gprox2", "prox2"],
-        exact_names: &[],
-    },
+const SPEC_G_PRO_X_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g_pro_x_lightspeed,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &["4093"],
+    name_patterns: &[
+        "gproxsuperlight",
+        "proxsuperlight",
+        "gproxlightspeed",
+        "proxlightspeed",
+        "gproxwireless",
+        "proxwireless",
+    ],
+    exact_names: &[],
+    kind_exact_names: &["logitechgprox", "gprox", "prox"],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G915_X_LIGHTSPEED_TKL: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g915_x_lightspeed_tkl,
+    kind: DeviceKind::Keyboard,
+    alias_pids: &[],
+    model_ids: &["40B6"],
+    name_patterns: &["g915xlightspeedtkl", "g915xtkl"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &["g915x", "tkl"],
+    compound_none: &[],
+};
+
+const SPEC_G_PRO_X_HEADSET: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g_pro_x_headset,
+    kind: DeviceKind::Headset,
+    alias_pids: &[0x0AA7],
+    model_ids: &[],
+    name_patterns: &["gproxheadset", "proxheadset"],
+    exact_names: &["logitechgprox", "gprox", "prox"],
+    kind_exact_names: &[],
+    compound_all: &["prox", "headset"],
+    compound_none: &["prox2", "superlight"],
+};
+
+const SPEC_G_PRO_X_SUPERLIGHT_2: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g_pro_x_superlight_2,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &["40A9"],
+    name_patterns: &["gproxsuperlight2", "proxsuperlight2", "prox2superlight"],
+    exact_names: &[],
+    kind_exact_names: &["logitechgprox2", "gprox2", "prox2"],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G_PRO_WIRELESS: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g_pro_wireless,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &["4079"],
+    name_patterns: &["gprowireless", "prowireless"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G502_X_PLUS: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g502_x_plus,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &["4099"],
+    name_patterns: &["g502xplus"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G502_X_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g502_x_lightspeed,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &["409F"],
+    name_patterns: &["g502xlightspeed", "g502xwireless"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G502_X: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g502_x,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g502x"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G502_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g502_lightspeed,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &["407F"],
+    name_patterns: &["g502lightspeed"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G502_HERO: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g502_hero,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g502hero"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G305_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g305_lightspeed,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &["4074"],
+    name_patterns: &["g305lightspeed", "g305"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G303_SHROUD_EDITION: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g303_shroud_edition,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g303shroudedition", "g303shroud", "g303"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G703_HERO: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g703_hero,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[0xC087],
+    model_ids: &["4086", "4070"],
+    name_patterns: &["g703herolightspeed", "g703hero", "g703lightspeed", "g703"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G903_HERO: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g903_hero,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[0xC086],
+    model_ids: &["4087", "4067"],
+    name_patterns: &["g903herolightspeed", "g903hero", "g903lightspeed", "g903"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G203_LIGHTSYNC: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g203_lightsync,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[0xC09D, 0xC084],
+    model_ids: &[],
+    name_patterns: &["g203lightsync", "g203"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G403_HERO: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g403_hero,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g403hero", "g403"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G915_X_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g915_x_lightspeed,
+    kind: DeviceKind::Keyboard,
+    alias_pids: &[],
+    model_ids: &["40B5"],
+    name_patterns: &["g915xlightspeed", "g915x"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G915_TKL: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g915_tkl,
+    kind: DeviceKind::Keyboard,
+    alias_pids: &[],
+    model_ids: &["408E"],
+    name_patterns: &["g915tkllightspeed", "g915lightspeedtkl", "g915tkl"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &["g915", "tkl"],
+    compound_none: &["g915x"],
+};
+
+const SPEC_G915_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g915_lightspeed,
+    kind: DeviceKind::Keyboard,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g915lightspeed", "g915"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G515_LIGHTSPEED_TKL: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g515_lightspeed_tkl,
+    kind: DeviceKind::Keyboard,
+    alias_pids: &[],
+    model_ids: &["40B4"],
+    name_patterns: &["g515lightspeedtkl", "g515tkl", "g515"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G815_RGB: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g815_rgb,
+    kind: DeviceKind::Keyboard,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g815rgbmechanical", "g815rgb", "g815"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G_PRO_KEYBOARD: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g_pro_keyboard,
+    kind: DeviceKind::Keyboard,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["gprokeyboard", "gprotenkeyless", "gprotkl"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G733_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g733_lightspeed,
+    kind: DeviceKind::Headset,
+    alias_pids: &[0x0AFE, 0x0B1F],
+    model_ids: &[],
+    name_patterns: &["g733lightspeed", "g733"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G535_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g535_lightspeed,
+    kind: DeviceKind::Headset,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g535lightspeed", "g535"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G935_WIRELESS: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g935_wireless,
+    kind: DeviceKind::Headset,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g935wireless", "g935"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G_PRO_X_2_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g_pro_x_2_lightspeed,
+    kind: DeviceKind::Headset,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["gprox2lightspeed", "prox2lightspeed", "gprox2", "prox2"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &["prox2", "headset"],
+    compound_none: &["superlight"],
+};
+
+const CATALOG_SPECS: &[&CatalogSpec] = &[
+    &SPEC_G_PRO_X_LIGHTSPEED,
+    &SPEC_G915_X_LIGHTSPEED_TKL,
+    &SPEC_G_PRO_X_HEADSET,
+    &SPEC_G_PRO_X_SUPERLIGHT_2,
+    &SPEC_G_PRO_WIRELESS,
+    &SPEC_G502_X_PLUS,
+    &SPEC_G502_X_LIGHTSPEED,
+    &SPEC_G502_X,
+    &SPEC_G502_LIGHTSPEED,
+    &SPEC_G502_HERO,
+    &SPEC_G305_LIGHTSPEED,
+    &SPEC_G303_SHROUD_EDITION,
+    &SPEC_G703_HERO,
+    &SPEC_G903_HERO,
+    &SPEC_G203_LIGHTSYNC,
+    &SPEC_G403_HERO,
+    &SPEC_G915_X_LIGHTSPEED,
+    &SPEC_G915_TKL,
+    &SPEC_G915_LIGHTSPEED,
+    &SPEC_G515_LIGHTSPEED_TKL,
+    &SPEC_G815_RGB,
+    &SPEC_G_PRO_KEYBOARD,
+    &SPEC_G733_LIGHTSPEED,
+    &SPEC_G535_LIGHTSPEED,
+    &SPEC_G935_WIRELESS,
+    &SPEC_G_PRO_X_2_LIGHTSPEED,
 ];
 
-// Ordered from most-specific to least-specific to prevent prefix collisions.
-const NAME_LOOKUP_ORDER: &[usize] = &[
-    3,  // g-pro-x-superlight-2 before g-pro-x-lightspeed
-    25, // g-pro-x-2-lightspeed before g-pro-x-headset
-    0,  // g-pro-x-lightspeed before g-pro-wireless
-    4,  // g-pro-wireless
-    5,  // g502-x-plus before g502-x
-    6,  // g502-x-lightspeed before g502-x
-    7,  // g502-x
-    8,  // g502-lightspeed
-    9,  // g502-hero
-    10, // g305-lightspeed
-    11, // g303-shroud-edition
-    12, // g703-hero
-    13, // g903-hero
-    14, // g203-lightsync
-    15, // g403-hero
-    1,  // g915-x-lightspeed-tkl before g915-x-lightspeed
-    16, // g915-x-lightspeed before g915-lightspeed
-    17, // g915-tkl before g915-lightspeed
-    18, // g915-lightspeed
-    19, // g515-lightspeed-tkl
-    20, // g815-rgb
-    21, // g-pro-keyboard
-    22, // g733-lightspeed
-    23, // g535-lightspeed
-    24, // g935-wireless
-    2,  // g-pro-x-headset last for bare PRO X names
+const NAME_LOOKUP_SPECS: &[&CatalogSpec] = &[
+    &SPEC_G_PRO_X_SUPERLIGHT_2,
+    &SPEC_G_PRO_X_2_LIGHTSPEED,
+    &SPEC_G_PRO_X_HEADSET,
+    &SPEC_G_PRO_X_LIGHTSPEED,
+    &SPEC_G_PRO_WIRELESS,
+    &SPEC_G502_X_PLUS,
+    &SPEC_G502_X_LIGHTSPEED,
+    &SPEC_G502_X,
+    &SPEC_G502_LIGHTSPEED,
+    &SPEC_G502_HERO,
+    &SPEC_G305_LIGHTSPEED,
+    &SPEC_G303_SHROUD_EDITION,
+    &SPEC_G703_HERO,
+    &SPEC_G903_HERO,
+    &SPEC_G203_LIGHTSYNC,
+    &SPEC_G403_HERO,
+    &SPEC_G915_X_LIGHTSPEED_TKL,
+    &SPEC_G915_X_LIGHTSPEED,
+    &SPEC_G915_TKL,
+    &SPEC_G915_LIGHTSPEED,
+    &SPEC_G515_LIGHTSPEED_TKL,
+    &SPEC_G815_RGB,
+    &SPEC_G_PRO_KEYBOARD,
+    &SPEC_G733_LIGHTSPEED,
+    &SPEC_G535_LIGHTSPEED,
+    &SPEC_G935_WIRELESS,
 ];
 
 /// Built-in metadata catalog for recognized Logitech G devices.
@@ -304,15 +479,30 @@ impl DeviceCatalog {
     /// Looks up a cataloged device by marketing name (`0x0005`), ordered most-specific first.
     #[must_use]
     pub fn find_by_name(name: &str) -> Option<DeviceInfo> {
+        Self::find_by_name_and_kind(name, None)
+    }
+
+    /// Looks up a cataloged device by marketing name (`0x0005`) constrained to an optional [`DeviceKind`].
+    #[must_use]
+    pub fn find_by_name_and_kind(name: &str, kind: Option<DeviceKind>) -> Option<DeviceInfo> {
         let norm = normalize_name(name);
         if norm.is_empty() {
             return None;
         }
-        for &idx in NAME_LOOKUP_ORDER {
-            let spec = &CATALOG_SPECS[idx];
-            if spec.name_patterns.iter().any(|pat| norm.contains(pat))
-                || spec.exact_names.contains(&norm.as_str())
-            {
+        let effective_kind = kind.or_else(|| {
+            if norm.contains("headset") {
+                Some(DeviceKind::Headset)
+            } else {
+                None
+            }
+        });
+        for spec in NAME_LOOKUP_SPECS {
+            if let Some(expected) = effective_kind {
+                if spec.kind != expected {
+                    continue;
+                }
+            }
+            if spec.matches_name(&norm, effective_kind) {
                 return Some((spec.build)());
             }
         }
