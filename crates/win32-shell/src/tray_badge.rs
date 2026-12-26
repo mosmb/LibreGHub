@@ -31,17 +31,17 @@ pub fn normalize_process_basename(full_path: &str) -> Option<String> {
 
 /// Formats a Windows `Run` registry command line launching the executable minimized.
 ///
-/// Rejects empty paths and paths containing NUL, CR, LF, or embedded double quotes.
+/// Rejects empty paths, trailing backslashes, control characters, and embedded double quotes.
 pub fn format_startup_command(exe_path: &str) -> Result<String, String> {
     let trimmed = exe_path.trim();
     if trimmed.is_empty() {
         return Err("Executable path must not be empty.".to_string());
     }
-    if trimmed
-        .chars()
-        .any(|c| matches!(c, '\0' | '\r' | '\n' | '"'))
-    {
-        return Err("Executable path contains forbidden control or quote characters.".to_string());
+    if trimmed.ends_with('\\') || trimmed.chars().any(|c| c.is_control() || c == '"') {
+        return Err(
+            "Executable path contains forbidden control, quote, or trailing backslash characters."
+                .to_string(),
+        );
     }
     Ok(format!("\"{trimmed}\" --minimized"))
 }
