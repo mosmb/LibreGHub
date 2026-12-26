@@ -140,6 +140,7 @@ impl ImportModalState {
     /// Toggles the checked state for a single preview row.
     pub fn toggle_row(&mut self, index: usize) -> Result<(), DomainError> {
         self.ensure_writable()?;
+        self.ensure_preview_ready()?;
         let current = *self
             .selected_rows
             .get(index)
@@ -150,6 +151,7 @@ impl ImportModalState {
     /// Sets the checked state for a single preview row when writable.
     pub fn set_row_selected(&mut self, index: usize, selected: bool) -> Result<(), DomainError> {
         self.ensure_writable()?;
+        self.ensure_preview_ready()?;
         let slot = self
             .selected_rows
             .get_mut(index)
@@ -161,6 +163,7 @@ impl ImportModalState {
     /// Sets the checked state for all preview rows when writable.
     pub fn set_all_selected(&mut self, selected: bool) -> Result<(), DomainError> {
         self.ensure_writable()?;
+        self.ensure_preview_ready()?;
         self.selected_rows.fill(selected);
         Ok(())
     }
@@ -168,11 +171,7 @@ impl ImportModalState {
     /// Validates preconditions and transitions the modal into `Importing`.
     pub fn begin_import(&mut self) -> Result<Vec<usize>, DomainError> {
         self.ensure_writable()?;
-        if !matches!(self.phase, ImportModalPhase::PreviewReady) {
-            return Err(DomainError::Validation(
-                "import modal is not ready to import".to_string(),
-            ));
-        }
+        self.ensure_preview_ready()?;
         let indices = self.selected_indices();
         if indices.is_empty() {
             return Err(DomainError::Validation(
@@ -202,7 +201,11 @@ impl ImportModalState {
             detail: message.clone(),
             accent_color: theme.colors.danger,
         });
-        self.phase = ImportModalPhase::Error { message };
+        if self.preview.is_some() {
+            self.phase = ImportModalPhase::PreviewReady;
+        } else {
+            self.phase = ImportModalPhase::Error { message };
+        }
     }
 
     /// Returns the factual footer copy matching the current modal state.
@@ -215,8 +218,13 @@ impl ImportModalState {
             backup_label,
         } = &self.phase
         {
+            let noun = if *imported_count == 1 {
+                "profile"
+            } else {
+                "profiles"
+            };
             format!(
-                "Imported {imported_count} profiles locally · Pre-import backup saved to {backup_label}"
+                "Imported {imported_count} {noun} locally · Pre-import backup saved to {backup_label}"
             )
         } else {
             "G HUB settings.db is never modified · Existing onboard slots backed up first"
@@ -228,9 +236,11 @@ impl ImportModalState {
     #[must_use]
     pub fn primary_cta_label(&self) -> String {
         match self.phase {
+            ImportModalPhase::NoFileFound { .. } => "Choose settings.db...".to_string(),
+            ImportModalPhase::Error { .. } => "Choose another file...".to_string(),
             ImportModalPhase::Complete { .. } => "Open Devices".to_string(),
             ImportModalPhase::Importing => "Backing up & importing...".to_string(),
-            _ => {
+            ImportModalPhase::PreviewReady => {
                 let count = self.selected_count();
                 if count == 1 {
                     "Import 1 profile".to_string()
@@ -239,6 +249,15 @@ impl ImportModalState {
                 }
             }
         }
+    }
+
+    fn ensure_preview_ready(&self) -> Result<(), DomainError> {
+        if !matches!(self.phase, ImportModalPhase::PreviewReady) {
+            return Err(DomainError::Validation(
+                "import modal is not ready to modify selection".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn ensure_writable(&self) -> Result<(), DomainError> {

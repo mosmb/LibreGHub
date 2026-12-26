@@ -95,18 +95,25 @@ impl TrayDeviceRow {
                     .lighting
                     .iter()
                     .any(|zone| !matches!(zone.effect, LightingEffect::Off) && zone.brightness > 0);
-                let brightness = p.lighting.first().map(|zone| zone.brightness);
+                let brightness = p
+                    .lighting
+                    .iter()
+                    .filter(|zone| !matches!(zone.effect, LightingEffect::Off))
+                    .map(|zone| zone.brightness)
+                    .max()
+                    .or_else(|| p.lighting.first().map(|zone| zone.brightness));
                 let label = if enabled { "RGB Off" } else { "RGB On" };
                 (Some(enabled), brightness, Some(label))
             }
             _ => (None, None, None),
         };
 
+        let is_read_only = summary.is_read_only || panel.is_some_and(|p| p.is_read_only);
         let sidetone_percent = panel
             .and_then(|p| p.sidetone)
             .map(|level| level.as_percent());
 
-        let (status_label, status_color) = if summary.is_read_only {
+        let (status_label, status_color) = if is_read_only {
             ("Read-only".to_string(), theme.colors.read_only)
         } else if let Some(battery_label) = &summary.battery_label {
             (
@@ -138,8 +145,8 @@ impl TrayDeviceRow {
             rgb_brightness,
             rgb_toggle_label,
             sidetone_percent,
-            is_read_only: summary.is_read_only,
-            controls_enabled: !summary.is_read_only,
+            is_read_only,
+            controls_enabled: !is_read_only,
         }
     }
 }
@@ -189,16 +196,7 @@ impl TrayPopoverView {
         process_memory_mb: Option<f32>,
     ) -> Self {
         let theme = &state.theme;
-        let has_read_only_device = state.devices.iter().any(|device| device.is_read_only);
-        let (status_label, status_color) = if has_read_only_device {
-            ("Read-only".to_string(), theme.colors.read_only)
-        } else if let Some(ram_mb) = process_memory_mb {
-            (format!("Memory: {ram_mb:.1} MB"), theme.colors.success)
-        } else {
-            ("HID++ OK".to_string(), theme.colors.success)
-        };
-
-        let rows = state
+        let rows: Vec<TrayDeviceRow> = state
             .devices
             .iter()
             .map(|summary| {
@@ -209,6 +207,15 @@ impl TrayPopoverView {
                 TrayDeviceRow::from_summary(summary, panel, theme)
             })
             .collect();
+
+        let has_read_only_device = rows.iter().any(|row| row.is_read_only);
+        let (status_label, status_color) = if has_read_only_device {
+            ("Read-only".to_string(), theme.colors.read_only)
+        } else if let Some(ram_mb) = process_memory_mb.filter(|v| v.is_finite() && *v >= 0.0) {
+            (format!("Memory: {ram_mb:.1} MB"), theme.colors.success)
+        } else {
+            ("HID++ OK".to_string(), theme.colors.success)
+        };
 
         Self {
             title: "LibreGHub",

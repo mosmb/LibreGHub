@@ -37,6 +37,7 @@ impl DeviceSummaryView {
         is_read_only: bool,
         theme: &DesignTheme,
     ) -> Self {
+        let is_read_only = is_read_only || info.read_only_reason.is_some();
         let battery_percentage = battery.map(|b| b.percentage);
         let battery_label = battery.map(format_battery_label);
         let battery_color = battery_percentage.map(|pct| battery_threshold_color(pct, theme));
