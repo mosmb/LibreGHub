@@ -1,11 +1,15 @@
 //! CLI command execution, device resolution, and text/JSON formatting.
 
 use data::{serialize_json, JsonValue};
-use domain::{DeviceCapability, DeviceKind, DpiStage, LightingConfig, LightingEffect};
+use domain::{
+    tkl_matrix_keys, DeviceCapability, DeviceKind, DpiStage, KeyLedColor, LightingConfig,
+    LightingEffect, PerKeyLightingFrame, PerKeyPreset, RgbColor,
+};
 use hid_windows::redact_sensitive_text;
 
 use crate::cli::args::{
-    help_text, version_text, CliCommand, CliOptions, LodLevel, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE,
+    help_text, version_text, CliCommand, CliOptions, LodLevel, DEFAULT_PER_KEY_ACCENT,
+    DEFAULT_PER_KEY_BASE, DEFAULT_RGB_BRIGHTNESS, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE,
 };
 use crate::cli::backend::{CliBackend, CliDeviceSnapshot, LiveCliBackend, MockCliBackend};
 
@@ -98,6 +102,21 @@ pub fn execute_cli<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliO
             zone,
         } => run_set_rgb(options, backend, *effect, *brightness, *zone),
         CliCommand::SetSidetone { level } => run_set_sidetone(options, backend, *level),
+        CliCommand::SetKeys {
+            preset,
+            base,
+            accent,
+            brightness,
+            overrides,
+        } => run_set_keys(
+            options,
+            backend,
+            *preset,
+            *base,
+            *accent,
+            *brightness,
+            overrides,
+        ),
     }
 }
 
@@ -601,6 +620,112 @@ fn run_set_sidetone<B: CliBackend>(
         dev.name,
         dev.id,
         level.as_percent()
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_set_keys<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    preset: Option<PerKeyPreset>,
+    base: Option<RgbColor>,
+    accent: Option<RgbColor>,
+    brightness: Option<u8>,
+    overrides: &[KeyLedColor],
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::PerKeyRgb,
+        "set-keys",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+
+    let resolved_brightness = brightness.unwrap_or(
+        if preset == Some(PerKeyPreset::Off) && overrides.is_empty() {
+            0
+        } else {
+            DEFAULT_RGB_BRIGHTNESS
+        },
+    );
+
+    let frame = match preset {
+        Some(active_preset) => {
+            let base_color = base.unwrap_or(DEFAULT_PER_KEY_BASE);
+            let accent_color = accent.unwrap_or(DEFAULT_PER_KEY_ACCENT);
+            let built = match PerKeyLightingFrame::from_preset(
+                active_preset,
+                accent_color,
+                base_color,
+                resolved_brightness,
+            ) {
+                Ok(f) => f,
+                Err(err) => return CliOutput::error(EXIT_USAGE, options.json, &err.to_string()),
+            };
+            if overrides.is_empty() {
+                built
+            } else {
+                let mut entries = built.entries;
+                entries.extend_from_slice(overrides);
+                match PerKeyLightingFrame::new(entries, resolved_brightness) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        return CliOutput::error(EXIT_USAGE, options.json, &err.to_string())
+                    }
+                }
+            }
+        }
+        None => {
+            let mut entries = Vec::new();
+            if let Some(base_color) = base {
+                for &key_code in tkl_matrix_keys() {
+                    entries.push(KeyLedColor {
+                        key_code,
+                        color: base_color,
+                    });
+                }
+            }
+            entries.extend_from_slice(overrides);
+            match PerKeyLightingFrame::new(entries, resolved_brightness) {
+                Ok(f) => f,
+                Err(err) => return CliOutput::error(EXIT_USAGE, options.json, &err.to_string()),
+            }
+        }
+    };
+
+    if let Err(err) = backend.set_per_key_lighting(idx, &frame) {
+        return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string());
+    }
+
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("set-keys".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            (
+                "preset".into(),
+                preset.map_or(JsonValue::Null, |p| JsonValue::String(p.slug().to_string())),
+            ),
+            ("key_count".into(), JsonValue::Int(frame.len() as i64)),
+            (
+                "brightness".into(),
+                JsonValue::Int(i64::from(frame.brightness)),
+            ),
+            ("applied".into(), JsonValue::Bool(true)),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+
+    let preset_part = preset.map_or_else(String::new, |p| format!("preset={}, ", p.slug()));
+    CliOutput::ok_stdout(format!(
+        "{} ({}): per-key RGB applied ({preset_part}keys={}, brightness={}%)\n",
+        dev.name,
+        dev.id,
+        frame.len(),
+        frame.brightness
     ))
 }
 

@@ -1,7 +1,7 @@
 //! Pure-Rust Workbench window, import modal, and System Tray popover renderer.
 
 use core_designsystem::{ColorPalette, DesignTheme};
-use domain::{DeviceKind, DpiStage, LightingEffect, PollingRate};
+use domain::{DeviceKind, DpiStage, LightingEffect, PerKeyPreset, PollingRate};
 use ui::{BannerSeverity, CommitBarState, ImportModalPhase, ImportModalState, SafetyBanner};
 use win32_shell::{HostMetrics, RenderedFrame, ShellColor, ShellRect, TextAlign};
 
@@ -792,6 +792,11 @@ fn draw_device_workspace(
             );
         }
         DeviceKind::Keyboard => {
+            let preset = if device.panel.supports_per_key_rgb {
+                device.panel.per_key_preset
+            } else {
+                PerKeyPreset::Off
+            };
             draw_keyboard_schematic(
                 canvas,
                 schematic_box,
@@ -800,6 +805,7 @@ fn draw_device_workspace(
                 &device.panel.lighting,
                 &device.panel.button_mappings,
                 controller.selected_key_index,
+                preset,
                 controller.animation_phase,
                 reduced_motion,
                 hits,
@@ -1528,7 +1534,12 @@ fn draw_lightsync_card(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    let card_h = 156.0 * scale;
+    let show_per_key = device.panel.supports_per_key_rgb;
+    let card_h = if show_per_key {
+        196.0 * scale
+    } else {
+        156.0 * scale
+    };
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
@@ -1694,6 +1705,75 @@ fn draw_lightsync_card(
         theme,
         enabled,
     );
+
+    if show_per_key {
+        let py = y + 152.0 * scale;
+        let ph = 28.0 * scale;
+        let label_w = 112.0 * scale;
+        canvas.draw_text(
+            ShellRect::new(x + 14.0 * scale, py, label_w, ph),
+            "PER-KEY (0x8081)",
+            9.5 * scale,
+            600,
+            true,
+            to_shell_color(theme.colors.text_tertiary),
+            TextAlign::Left,
+            false,
+        );
+        let presets = [
+            ("OFF", PerKeyPreset::Off),
+            ("FPS", PerKeyPreset::FpsWasdZqsd),
+            ("MOBA", PerKeyPreset::MobaQwer),
+            ("ARROWS", PerKeyPreset::ArrowsModifiers),
+        ];
+        let pgap = 5.0 * scale;
+        let px_start = x + 14.0 * scale + label_w + 6.0 * scale;
+        let pw = ((w - 28.0 * scale - label_w - 6.0 * scale - pgap * 3.0) / presets.len() as f32)
+            .max(38.0);
+        for (i, (label, preset)) in presets.iter().copied().enumerate() {
+            let pr = ShellRect::new(px_start + i as f32 * (pw + pgap), py, pw, ph);
+            let active = device.panel.per_key_preset == preset;
+            canvas.fill_rounded_rect(
+                pr,
+                7.0 * scale,
+                if active {
+                    to_shell_color(theme.colors.accent_bg).mul_alpha_u8(alpha_mult)
+                } else {
+                    to_shell_color(theme.colors.surface_muted).mul_alpha_u8(alpha_mult)
+                },
+            );
+            canvas.stroke_rounded_rect(
+                pr,
+                7.0 * scale,
+                1.0,
+                if active {
+                    to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
+                } else {
+                    to_shell_color(theme.colors.border_strong).mul_alpha_u8(alpha_mult)
+                },
+            );
+            canvas.draw_text(
+                pr,
+                label,
+                9.5 * scale,
+                600,
+                false,
+                if active {
+                    to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
+                } else {
+                    to_shell_color(theme.colors.text_secondary).mul_alpha_u8(alpha_mult)
+                },
+                TextAlign::Center,
+                false,
+            );
+            hits.push(HitRegion::new(
+                pr,
+                HitTarget::SelectPerKeyPreset(preset),
+                enabled,
+            ));
+        }
+    }
+
     card.bottom()
 }
 

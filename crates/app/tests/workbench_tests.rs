@@ -1313,3 +1313,118 @@ fn tray_badge_state_uses_danger_at_exact_fifteen_percent() {
         app::workbench::canvas::to_shell_color(controller.theme.colors.danger)
     );
 }
+
+#[test]
+fn keyboard_per_key_preset_pills_apply_ram_only_and_respect_read_only_and_clipping() {
+    use domain::PerKeyPreset;
+
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+    controller
+        .add_hydrated_mock_session(DeviceSession::new(MockTransport::g915_x_lightspeed_tkl()));
+    controller.select_device("g915-x-lightspeed-tkl");
+    assert!(
+        controller
+            .active_device()
+            .expect("kb")
+            .panel
+            .supports_per_key_rgb
+    );
+
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    let _ = controller.render_main(1040, 680, metrics);
+    assert!(frame.texts.iter().any(|t| t.text.contains("PER-KEY")));
+
+    let fps_hit = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SelectPerKeyPreset(PerKeyPreset::FpsWasdZqsd) => {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("FPS preset pill hit region");
+
+    controller.clear_mock_recorded_requests("g915-x-lightspeed-tkl");
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: fps_hit.x + fps_hit.w * 0.5,
+        y: fps_hit.y + fps_hit.h * 0.5,
+    });
+
+    let active = controller.active_device().expect("kb");
+    assert_eq!(active.panel.per_key_preset, PerKeyPreset::FpsWasdZqsd);
+    assert!(!active.panel.is_dirty);
+
+    let reqs = controller
+        .mock_recorded_requests("g915-x-lightspeed-tkl")
+        .expect("kb mock requests");
+    assert!(!reqs.is_empty());
+    let kb_sample = MockTransport::g915_x_lightspeed_tkl();
+    let onboard_idx = kb_sample
+        .state()
+        .features
+        .iter()
+        .position(|&f| f == FeatureId::ONBOARD_PROFILES)
+        .expect("onboard feature") as u8
+        + 1;
+    let per_key_idx = kb_sample
+        .state()
+        .features
+        .iter()
+        .position(|&f| f == FeatureId::PER_KEY_LIGHTING)
+        .expect("per-key feature") as u8
+        + 1;
+    assert_eq!(
+        reqs.iter()
+            .filter(|p| p.feature_index() == onboard_idx && matches!(p.function_id(), 0x06..=0x08))
+            .count(),
+        0
+    );
+    assert!(reqs
+        .iter()
+        .any(|p| p.feature_index() == per_key_idx && p.function_id() == 0x07));
+
+    let (fps_frame, _) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    assert!(fps_frame
+        .texts
+        .iter()
+        .any(|t| t.text.contains("FPS (WASD / ZQSD)")));
+
+    controller.controls_scroll_y = 220.0;
+    let (_scrolled_frame, scrolled_hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    let header_bottom = 40.0 + 52.0;
+    let commit_top = 680.0 - 48.0;
+    for region in scrolled_hits {
+        if matches!(
+            region.target,
+            app::workbench::HitTarget::SelectPerKeyPreset(_)
+        ) {
+            assert!(region.rect.y >= header_bottom - 0.5);
+            assert!(region.rect.bottom() <= commit_top + 0.5);
+        }
+    }
+
+    controller.controls_scroll_y = 0.0;
+    controller.lock_active_read_only("test read-only");
+    controller.clear_mock_recorded_requests("g915-x-lightspeed-tkl");
+    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: fps_hit.x + fps_hit.w * 0.5,
+        y: fps_hit.y + fps_hit.h * 0.5,
+    });
+    assert!(controller
+        .mock_recorded_requests("g915-x-lightspeed-tkl")
+        .expect("kb mock requests")
+        .is_empty());
+}

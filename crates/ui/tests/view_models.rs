@@ -5,7 +5,7 @@ use domain::{
     AppProfileRule, AutoSwitchConfig, BatteryStatus, ButtonAction, ButtonMapping, ChargingState,
     ConnectionMode, DeviceCapability, DeviceInfo, DeviceKind, DomainError, DpiConfig, DpiStage,
     ImportReport, ImportWarning, ImportedProfile, LightingConfig, LightingEffect, OnboardProfile,
-    PollingRate, RgbColor, SidetoneLevel, UsbId,
+    PerKeyPreset, PollingRate, RgbColor, SidetoneLevel, UsbId,
 };
 use ui::{
     AppViewState, AutoSwitchViewState, BannerSeverity, CommitBarState, ControlPanelState,
@@ -1327,4 +1327,33 @@ fn auto_switch_view_state_formats_status_colors_and_rule_summaries() {
         .rules
         .iter()
         .all(|r| r.badge_color == theme.colors.text_tertiary));
+}
+
+#[test]
+fn control_panel_gates_per_key_preset_by_capability_and_read_only() {
+    let theme = DesignTheme::dark_default();
+    let mut mouse =
+        ControlPanelState::from_device(&sample_mouse(true), mouse_slots(), 0, None, None, &theme);
+    assert!(!mouse.supports_per_key_rgb);
+    assert_eq!(mouse.per_key_preset, PerKeyPreset::Off);
+    assert!(matches!(
+        mouse.set_per_key_preset(PerKeyPreset::FpsWasdZqsd),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+
+    let mut kb_info = sample_keyboard();
+    kb_info.capabilities.push(DeviceCapability::PerKeyRgb);
+    let mut kb = ControlPanelState::from_device(&kb_info, keyboard_slots(), 0, None, None, &theme);
+    assert!(kb.supports_per_key_rgb);
+    assert_eq!(kb.per_key_preset, PerKeyPreset::Off);
+    kb.set_per_key_preset(PerKeyPreset::FpsWasdZqsd).unwrap();
+    assert_eq!(kb.per_key_preset, PerKeyPreset::FpsWasdZqsd);
+    assert!(!kb.is_dirty);
+
+    kb.set_read_only("locked", &theme);
+    assert!(matches!(
+        kb.set_per_key_preset(PerKeyPreset::MobaQwer),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert_eq!(kb.per_key_preset, PerKeyPreset::FpsWasdZqsd);
 }
