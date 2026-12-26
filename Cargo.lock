@@ -9,6 +9,7 @@ dependencies = [
  "core-designsystem",
  "data",
  "domain",
+ "hid-windows",
  "hidpp",
  "ui",
 ]
@@ -27,6 +28,14 @@ dependencies = [
 [[package]]
 name = "domain"
 version = "0.1.0"
+
+[[package]]
+name = "hid-windows"
+version = "0.1.0"
+dependencies = [
+ "domain",
+ "hidpp",
+]
 
 [[package]]
 name = "hidpp"

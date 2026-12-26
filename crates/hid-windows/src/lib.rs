@@ -1,0 +1,25 @@
+//! Isolated native Windows USB HID transport adapter for Logitech HID++ 2.0 devices.
+//!
+//! All Win32 FFI `unsafe` code is confined strictly to `win32_ffi.rs` (`#[cfg(windows)]`).
+
+pub mod collection_filter;
+pub mod device_probe;
+pub mod frame_codec;
+pub mod sanitize;
+#[cfg(windows)]
+mod win32_ffi;
+pub mod windows_transport;
+
+pub use collection_filter::{
+    classify_usb_device, collection_matches_hidpp, filter_hidpp_collections, is_hidpp_report_len,
+    is_hidpp_usage_page, preferred_report_id_for_caps, HidCollectionInfo, HidReportCaps,
+    DIRECT_DEVICE_INDEX, LOGITECH_VID, MAX_RECEIVER_SLOTS, USAGE_PAGE_GENERIC_DESKTOP,
+    USAGE_PAGE_HIDPP_SHORT_LONG, USAGE_PAGE_HIDPP_VENDOR,
+};
+pub use device_probe::{
+    candidate_device_indices, is_receiver_usb_id, probe_responsive_indices,
+    CANDIDATE_DEVICE_INDICES,
+};
+pub use frame_codec::{decode_input_report, encode_padded_output_report, is_matching_response};
+pub use sanitize::{redact_sensitive_text, sanitize_device_label, sanitize_interface_label};
+pub use windows_transport::{WindowsHidTransport, DEFAULT_IO_TIMEOUT_MS};

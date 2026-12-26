@@ -1,0 +1,92 @@
+//! Pure-Rust Windows HID report-length padding, slicing, and response matching.
+
+use domain::DomainError;
+use hidpp::packet::{HIDPP10_ERROR_INDEX, HIDPP_ERROR_INDEX};
+use hidpp::{HidppPacket, ReportId};
+
+use crate::collection_filter::is_hidpp_report_len;
+
+/// Encodes a validated HID++ packet and zero-pads it to the exact Windows
+/// `caps.OutputReportByteLength` required by `WriteFile`.
+pub fn encode_padded_output_report(
+    packet: &HidppPacket,
+    output_report_len: usize,
+) -> Result<Vec<u8>, DomainError> {
+    if !is_hidpp_report_len(output_report_len) {
+        return Err(DomainError::InvalidPacket(format!(
+            "unsupported Windows HID output report length: {output_report_len}"
+        )));
+    }
+    let wire = packet.to_bytes();
+    if wire.len() > output_report_len {
+        return Err(DomainError::InvalidPacketLength {
+            expected: output_report_len,
+            actual: wire.len(),
+        });
+    }
+    let mut padded = vec![0u8; output_report_len];
+    padded[..wire.len()].copy_from_slice(&wire);
+    Ok(padded)
+}
+
+/// Validates a raw Windows `ReadFile` buffer and slices out the exact 7/20/64-byte HID++ frame.
+pub fn decode_input_report(
+    raw: &[u8],
+    expected_input_len: usize,
+) -> Result<HidppPacket, DomainError> {
+    if !is_hidpp_report_len(expected_input_len) {
+        return Err(DomainError::InvalidPacket(format!(
+            "unsupported Windows HID input report length: {expected_input_len}"
+        )));
+    }
+    if raw.len() != expected_input_len {
+        return Err(DomainError::InvalidPacketLength {
+            expected: expected_input_len,
+            actual: raw.len(),
+        });
+    }
+    let report_byte = *raw
+        .first()
+        .ok_or_else(|| DomainError::InvalidPacket("empty HID input report".into()))?;
+    let report_id = ReportId::from_byte(report_byte)?;
+    let frame_len = report_id.frame_len();
+    if raw.len() < frame_len {
+        return Err(DomainError::InvalidPacketLength {
+            expected: frame_len,
+            actual: raw.len(),
+        });
+    }
+    HidppPacket::from_bytes(&raw[..frame_len])
+}
+
+/// Returns `true` when `candidate` is the direct reply or protocol error (`0xFF`/`0x8F`)
+/// corresponding to `request`.
+///
+/// Unsolicited notifications (different device index, feature index, function ID, or
+/// software ID) return `false` so callers discard them and keep reading until timeout.
+#[must_use]
+pub fn is_matching_response(request: &HidppPacket, candidate: &HidppPacket) -> bool {
+    if candidate.device_index() != request.device_index() {
+        return false;
+    }
+
+    let req_fn_sw = ((request.function_id() & 0x0F) << 4) | (request.software_id() & 0x0F);
+    let cand_echo_index =
+        ((candidate.function_id() & 0x0F) << 4) | (candidate.software_id() & 0x0F);
+
+    if candidate.feature_index() == HIDPP_ERROR_INDEX {
+        // HID++ 2.0 error: [report_id, dev_idx, 0xFF, offending_feature_idx, req_fn_sw, err_code, 0]
+        return cand_echo_index == request.feature_index()
+            && candidate.payload().first().copied() == Some(req_fn_sw);
+    }
+
+    if candidate.feature_index() == HIDPP10_ERROR_INDEX {
+        // HID++ 1.0 error: [0x10, dev_idx, 0x8F, sub_id, address, err_code, 0]
+        return cand_echo_index == request.feature_index()
+            && candidate.payload().first().copied() == Some(req_fn_sw);
+    }
+
+    candidate.feature_index() == request.feature_index()
+        && candidate.function_id() == request.function_id()
+        && candidate.software_id() == request.software_id()
+}

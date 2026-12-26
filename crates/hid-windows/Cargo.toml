@@ -1,0 +1,20 @@
+[package]
+name = "hid-windows"
+description = "Isolated native Windows USB HID transport adapter for Logitech HID++ 2.0 devices."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+domain = { path = "../domain" }
+hidpp = { path = "../hidpp" }
+
+[lints.rust]
+# Only win32_ffi.rs opts in with #![allow(unsafe_code)]; every other file stays denied.
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
