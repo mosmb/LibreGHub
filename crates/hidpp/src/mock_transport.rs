@@ -1122,7 +1122,7 @@ impl MockTransport {
         let p = req.payload();
         match req.function_id() {
             0x01 => {
-                let mut staged = 0usize;
+                let mut updates = Vec::with_capacity(4);
                 for slot in 0..4 {
                     let base = slot * 4;
                     let key_code = p[base];
@@ -1132,20 +1132,22 @@ impl MockTransport {
                     if key_code == 0x00 {
                         return self.error_packet(req, 0x02);
                     }
-                    self.state.per_key_staging.insert(
+                    updates.push((
                         key_code,
                         RgbColor::new(p[base + 1], p[base + 2], p[base + 3]),
-                    );
-                    staged += 1;
+                    ));
                 }
-                if staged == 0 {
+                if updates.is_empty() {
                     return self.error_packet(req, 0x02);
+                }
+                for (key_code, color) in updates {
+                    self.state.per_key_staging.insert(key_code, color);
                 }
                 Ok(req.clone())
             }
             0x06 => {
                 let color = RgbColor::new(p[0], p[1], p[2]);
-                let mut staged = 0usize;
+                let mut keys = Vec::with_capacity(13);
                 for &key_code in &p[3..16] {
                     if key_code == 0xFF {
                         break;
@@ -1153,11 +1155,13 @@ impl MockTransport {
                     if key_code == 0x00 {
                         return self.error_packet(req, 0x02);
                     }
-                    self.state.per_key_staging.insert(key_code, color);
-                    staged += 1;
+                    keys.push(key_code);
                 }
-                if staged == 0 {
+                if keys.is_empty() {
                     return self.error_packet(req, 0x02);
+                }
+                for key_code in keys {
+                    self.state.per_key_staging.insert(key_code, color);
                 }
                 Ok(req.clone())
             }

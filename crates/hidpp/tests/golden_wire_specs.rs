@@ -810,7 +810,6 @@ fn per_key_domain_validation_keycodes_aliases_and_presets() {
     assert_eq!(parse_key_selector("MODIFIERS").unwrap().len(), 8);
     assert_eq!(parse_key_selector("ESC").unwrap(), &[0x29]);
 
-    // Deduplication keeps last color wins in deterministic order.
     let frame = PerKeyLightingFrame::new(
         vec![
             KeyLedColor::new(0x1A, RgbColor::new(255, 0, 0)).unwrap(),
@@ -864,7 +863,6 @@ fn per_key_8081_exact_20_byte_frames_and_optimal_packer() {
     let feat = 0x08;
     let sw = 0x0A;
 
-    // fn 0x01 with 1 key: terminator 0xFF at payload[4], zero-padded.
     let s1 = encode_small_frame_8081(
         dev,
         feat,
@@ -897,7 +895,6 @@ fn per_key_8081_exact_20_byte_frames_and_optimal_packer() {
         ]
     );
 
-    // fn 0x01 with 3 keys: terminator 0xFF at payload[12], zero-padded.
     let s3 = encode_small_frame_8081(
         dev,
         feat,
@@ -934,7 +931,6 @@ fn per_key_8081_exact_20_byte_frames_and_optimal_packer() {
         ]
     );
 
-    // fn 0x01 with 4 keys: NO terminator byte.
     let s4 = encode_small_frame_8081(
         dev,
         feat,
@@ -979,7 +975,6 @@ fn per_key_8081_exact_20_byte_frames_and_optimal_packer() {
     )
     .is_err());
 
-    // fn 0x06 with 2 keys: terminator 0xFF at payload[5].
     let b2 = encode_big_frame_8081(dev, feat, RgbColor::new(255, 128, 0), &[0x1A, 0x04]).unwrap();
     assert_eq!(
         b2.to_bytes(),
@@ -1007,7 +1002,6 @@ fn per_key_8081_exact_20_byte_frames_and_optimal_packer() {
         ]
     );
 
-    // fn 0x06 with 12 keys: terminator 0xFF at payload[15].
     let keys12: Vec<u8> = (0x04..=0x0F).collect();
     let b12 = encode_big_frame_8081(dev, feat, RgbColor::new(1, 2, 3), &keys12).unwrap();
     let mut exp12 = vec![0x11, dev, feat, 0x60 | sw, 1, 2, 3];
@@ -1015,19 +1009,16 @@ fn per_key_8081_exact_20_byte_frames_and_optimal_packer() {
     exp12.push(0xFF);
     assert_eq!(b12.to_bytes(), exp12);
 
-    // fn 0x06 with 13 keys: full, NO terminator byte.
     let keys13: Vec<u8> = (0x04..=0x10).collect();
     let b13 = encode_big_frame_8081(dev, feat, RgbColor::new(4, 5, 6), &keys13).unwrap();
     let mut exp13 = vec![0x11, dev, feat, 0x60 | sw, 4, 5, 6];
     exp13.extend_from_slice(&keys13);
     assert_eq!(b13.to_bytes(), exp13);
 
-    // fn 0x06 rejects 0 or > 13 keys.
     assert!(encode_big_frame_8081(dev, feat, RgbColor::new(1, 2, 3), &[]).is_err());
     let keys14: Vec<u8> = (0x04..=0x11).collect();
     assert!(encode_big_frame_8081(dev, feat, RgbColor::new(1, 2, 3), &keys14).is_err());
 
-    // fn 0x07 commit: exact 20 bytes, zero payload.
     let commit = encode_commit_8081(dev, feat).unwrap();
     assert_eq!(
         commit.to_bytes(),
@@ -1055,7 +1046,6 @@ fn per_key_8081_exact_20_byte_frames_and_optimal_packer() {
         ]
     );
 
-    // Packer with 14 same-color keys emits 2 big frames (13 + 1 terminated) + 1 commit.
     let frame14 = PerKeyLightingFrame::new(
         keys14
             .iter()
@@ -1067,6 +1057,8 @@ fn per_key_8081_exact_20_byte_frames_and_optimal_packer() {
     assert_eq!(scale_channel(201, 50), 101);
     assert_eq!(scale_channel(255, 0), 0);
     assert_eq!(scale_channel(255, 100), 255);
+    assert_eq!(scale_channel(255, 101), 255);
+    assert_eq!(scale_channel(255, 255), 255);
     let pkts14 = encode_per_key_frame_8081(dev, feat, &frame14).unwrap();
     assert_eq!(pkts14.len(), 3);
     assert_eq!(pkts14[0].function_id(), 0x06);
@@ -1076,7 +1068,6 @@ fn per_key_8081_exact_20_byte_frames_and_optimal_packer() {
     assert_eq!(&pkts14[1].payload()[..6], &[100, 50, 25, 0x11, 0xFF, 0]);
     assert_eq!(pkts14[2].function_id(), 0x07);
 
-    // Optimal grouping: 2 keys sharing red -> big frame; 2 singleton colors -> 1 small frame; 1 commit.
     let mixed = PerKeyLightingFrame::new(
         vec![
             KeyLedColor::new(0x1A, RgbColor::new(255, 0, 0)).unwrap(),
@@ -1101,7 +1092,6 @@ fn per_key_8081_exact_20_byte_frames_and_optimal_packer() {
     );
     assert_eq!(mixed_pkts[2].function_id(), 0x07);
 
-    // Empty frame rejected.
     let empty = PerKeyLightingFrame {
         entries: Vec::new(),
         brightness: 100,
@@ -1110,4 +1100,36 @@ fn per_key_8081_exact_20_byte_frames_and_optimal_packer() {
         encode_per_key_frame_8081(dev, feat, &empty),
         Err(DomainError::Validation(_))
     ));
+
+    let over_brightness = PerKeyLightingFrame {
+        entries: vec![KeyLedColor::new(0x1A, RgbColor::new(10, 20, 30)).unwrap()],
+        brightness: 101,
+    };
+    assert!(matches!(
+        encode_per_key_frame_8081(dev, feat, &over_brightness),
+        Err(DomainError::Validation(_))
+    ));
+
+    for invalid_key in [0x00, 0xFF] {
+        let invalid_entry = KeyLedColor {
+            key_code: invalid_key,
+            color: RgbColor::new(10, 20, 30),
+        };
+        let invalid_frame = PerKeyLightingFrame {
+            entries: vec![invalid_entry],
+            brightness: 100,
+        };
+        assert!(matches!(
+            encode_per_key_frame_8081(dev, feat, &invalid_frame),
+            Err(DomainError::Validation(_))
+        ));
+        assert!(matches!(
+            encode_small_frame_8081(dev, feat, &[invalid_entry]),
+            Err(DomainError::Validation(_))
+        ));
+        assert!(matches!(
+            encode_big_frame_8081(dev, feat, RgbColor::new(10, 20, 30), &[invalid_key]),
+            Err(DomainError::Validation(_))
+        ));
+    }
 }
