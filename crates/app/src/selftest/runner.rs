@@ -1276,8 +1276,10 @@ fn scenario_lot_a_auto_switch_and_tray_badge(ctx: &mut ScenarioCtx) -> Result<St
     )
     .map_err(|e| e.to_string())?;
 
+    static SELFTEST_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = SELFTEST_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_path = std::env::temp_dir().join(format!(
-        "libreghub-selftest-autoswitch-{}.json",
+        "libreghub-selftest-autoswitch-{}-{nonce}.json",
         std::process::id()
     ));
     let _ = fs::remove_file(&tmp_path);
