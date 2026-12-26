@@ -297,7 +297,7 @@ impl MockTransport {
             battery_flags: 0,
             device_type_byte: HidppDeviceType::Keyboard.as_byte(),
             hw_transport_flags: TRANSPORT_USB | TRANSPORT_EQUAD | TRANSPORT_BLE,
-            hw_model_id: [0xB3, 0x78, 0x00, 0x00, 0x00, 0x00],
+            hw_model_id: [0x40, 0xB6, 0x00, 0x00, 0x00, 0x00],
             hw_extended_model_id: 0,
             hw_unit_id: [0xCA, 0xFE, 0xBA, 0xBE],
             dpi_stage: None,

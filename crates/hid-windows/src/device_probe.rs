@@ -9,7 +9,9 @@ use crate::collection_filter::is_shared_receiver_usb_id;
 pub const CANDIDATE_DEVICE_INDICES: [u8; 7] = [0xFF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
 
 /// Dedicated Logitech wireless headset dongle PIDs that answer primarily on direct index `0xFF`.
-const HEADSET_WIRELESS_DONGLE_PIDS: [u16; 3] = [0x0ABA, 0x0AB5, 0x0AFB];
+const HEADSET_WIRELESS_DONGLE_PIDS: [u16; 8] = [
+    0x0ABA, 0x0AB5, 0x0AFE, 0x0B1F, 0x0AC4, 0x0A87, 0x0AF7, 0x0AFB,
+];
 
 fn is_headset_wireless_dongle(usb_id: UsbId) -> bool {
     usb_id.is_logitech() && HEADSET_WIRELESS_DONGLE_PIDS.contains(&usb_id.pid)
@@ -24,7 +26,7 @@ pub fn is_receiver_usb_id(usb_id: UsbId) -> bool {
     if is_shared_receiver_usb_id(usb_id) || is_headset_wireless_dongle(usb_id) {
         return true;
     }
-    DeviceCatalog::priority_v1_devices()
+    DeviceCatalog::all_supported_devices()
         .iter()
         .any(|dev| dev.receiver_ids.contains(&usb_id))
 }

@@ -714,12 +714,15 @@ fn probes_direct_receiver_and_headset_dongle_indices_without_aborting() {
     let recv_order = candidate_device_indices(lightspeed_receiver);
     assert_eq!(recv_order, vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xFF]);
 
-    for pid in [0x0ABA, 0x0AB5, 0x0AFB] {
+    for pid in [
+        0x0ABA, 0x0AB5, 0x0AFE, 0x0B1F, 0x0AC4, 0x0A87, 0x0AF7, 0x0AFB,
+    ] {
         let dongle = UsbId::logitech(pid);
         assert!(is_receiver_usb_id(dongle));
         assert!(!is_shared_receiver_usb_id(dongle));
         assert_eq!(candidate_device_indices(dongle), vec![0xFF, 0x01, 0x02]);
     }
+    assert!(!is_receiver_usb_id(UsbId::logitech(0x0AFC)));
 
     let direct_order = candidate_device_indices(direct_headset);
     assert_eq!(direct_order[0], DIRECT_DEVICE_INDEX);
@@ -747,7 +750,9 @@ fn probes_direct_receiver_and_headset_dongle_indices_without_aborting() {
 
 #[test]
 fn classifies_verified_and_uncataloged_receivers_and_direct_devices_safely() {
-    for pid in [0xC539, 0xC545, 0xC547, 0xC54B, 0xC54D] {
+    for pid in [
+        0xC539, 0xC53A, 0xC53D, 0xC53F, 0xC541, 0xC545, 0xC547, 0xC54B, 0xC54D,
+    ] {
         let id = UsbId::logitech(pid);
         assert!(is_verified_shared_receiver_usb_id(id));
         let rx = classify_usb_device(id);
@@ -757,7 +762,7 @@ fn classifies_verified_and_uncataloged_receivers_and_direct_devices_safely() {
         assert!(rx.read_only_reason.is_none());
     }
 
-    for pid in [0xC52B, 0xC548, 0xC54F] {
+    for pid in [0xC52B, 0xC532, 0xC548, 0xC54F] {
         let id = UsbId::logitech(pid);
         assert!(is_shared_receiver_usb_id(id));
         assert!(!is_verified_shared_receiver_usb_id(id));
@@ -773,9 +778,21 @@ fn classifies_verified_and_uncataloged_receivers_and_direct_devices_safely() {
     assert_eq!(direct_mouse.kind, DeviceKind::Mouse);
     assert!(direct_mouse.read_only_reason.is_none());
 
+    let superlight_2 = classify_usb_device(UsbId::logitech(0xC09B));
+    assert_eq!(superlight_2.id, "g-pro-x-superlight-2");
+    assert_eq!(superlight_2.kind, DeviceKind::Mouse);
+
+    let g502_hero = classify_usb_device(UsbId::logitech(0xC08B));
+    assert_eq!(g502_hero.id, "g502-hero");
+    assert_eq!(g502_hero.kind, DeviceKind::Mouse);
+
     let direct_kb = classify_usb_device(UsbId::logitech(0xC357));
     assert_eq!(direct_kb.id, "g915-x-lightspeed-tkl");
     assert_eq!(direct_kb.kind, DeviceKind::Keyboard);
+
+    let g915_x = classify_usb_device(UsbId::logitech(0xC356));
+    assert_eq!(g915_x.id, "g915-x-lightspeed");
+    assert_eq!(g915_x.kind, DeviceKind::Keyboard);
 
     let direct_headset = classify_usb_device(UsbId::logitech(0x0AAA));
     assert_eq!(direct_headset.id, "g-pro-x-headset");
@@ -784,6 +801,18 @@ fn classifies_verified_and_uncataloged_receivers_and_direct_devices_safely() {
     let headset_dongle = classify_usb_device(UsbId::logitech(0x0ABA));
     assert_eq!(headset_dongle.id, "g-pro-x-headset");
     assert_eq!(headset_dongle.kind, DeviceKind::Headset);
+
+    let g733_alias = classify_usb_device(UsbId::logitech(0x0B1F));
+    assert_eq!(g733_alias.id, "g733-lightspeed");
+    assert_eq!(g733_alias.kind, DeviceKind::Headset);
+
+    let pro_x_2 = classify_usb_device(UsbId::logitech(0x0AF7));
+    assert_eq!(pro_x_2.id, "g-pro-x-2-lightspeed");
+    assert!(pro_x_2.read_only_reason.is_some());
+
+    let uncataloged_headset = classify_usb_device(UsbId::logitech(0x0AFB));
+    assert_eq!(uncataloged_headset.kind, DeviceKind::Headset);
+    assert!(uncataloged_headset.read_only_reason.is_some());
 
     let unknown = classify_usb_device(UsbId::logitech(0xC0FF));
     assert!(unknown.read_only_reason.is_some());

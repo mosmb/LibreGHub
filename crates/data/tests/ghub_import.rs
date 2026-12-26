@@ -6,6 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use data::ghub_import::device_matcher::match_ghub_device;
 use data::ghub_import::sqlite_reader::read_data_rows;
 use data::ghub_import::sqlite_schema::parse_column_index;
 use data::{import_settings_db, import_settings_json, parse_json, JsonValue};
@@ -460,7 +461,7 @@ fn parses_json_floats_and_handles_edge_cases_in_mapper() {
                 {
                     "id": "p-unk",
                     "name": "Custom",
-                    "deviceModel": "G502 HERO Wireless",
+                    "deviceModel": "G999 Prototype Mouse",
                     "pointerSettings": {
                         "levels": [400, 800, 1200, 1600, 3200, 6400],
                         "reportRate": 333
@@ -471,7 +472,7 @@ fn parses_json_floats_and_handles_edge_cases_in_mapper() {
     )
     .expect("import json");
     assert_eq!(report.profiles.len(), 1);
-    assert_eq!(report.profiles[0].device_id, "g502-hero-wireless");
+    assert_eq!(report.profiles[0].device_id, "g999-prototype-mouse");
     assert_eq!(
         report.profiles[0]
             .profile
@@ -790,4 +791,116 @@ fn mapper_deduplicates_idless_cards_and_reports_invalid_zone_and_assignments() {
         .count();
     // 1 out-of-range zoneId + 4 malformed list assignments + 1 malformed single-card assignment = 6.
     assert_eq!(invalid_field_count, 6);
+}
+
+#[test]
+fn device_matcher_resolves_all_26_catalog_models_without_overlap() {
+    let cases = [
+        (
+            "g_pro_x_lightspeed",
+            "g-pro-x-lightspeed",
+            DeviceKind::Mouse,
+        ),
+        (
+            "pro_x_superlight_2",
+            "g-pro-x-superlight-2",
+            DeviceKind::Mouse,
+        ),
+        ("g_pro_wireless", "g-pro-wireless", DeviceKind::Mouse),
+        ("G502 X PLUS", "g502-x-plus", DeviceKind::Mouse),
+        ("G502 X LIGHTSPEED", "g502-x-lightspeed", DeviceKind::Mouse),
+        ("G502 X", "g502-x", DeviceKind::Mouse),
+        ("G502 LIGHTSPEED", "g502-lightspeed", DeviceKind::Mouse),
+        ("G502 HERO", "g502-hero", DeviceKind::Mouse),
+        ("G305 LIGHTSPEED", "g305-lightspeed", DeviceKind::Mouse),
+        (
+            "G303 Shroud Edition",
+            "g303-shroud-edition",
+            DeviceKind::Mouse,
+        ),
+        ("G703 HERO LIGHTSPEED", "g703-hero", DeviceKind::Mouse),
+        ("G903 HERO LIGHTSPEED", "g903-hero", DeviceKind::Mouse),
+        ("G203 LIGHTSYNC", "g203-lightsync", DeviceKind::Mouse),
+        ("G403 HERO", "g403-hero", DeviceKind::Mouse),
+        (
+            "g915x_lightspeed_tkl",
+            "g915-x-lightspeed-tkl",
+            DeviceKind::Keyboard,
+        ),
+        (
+            "g915_x_lightspeed",
+            "g915-x-lightspeed",
+            DeviceKind::Keyboard,
+        ),
+        ("g915_tkl", "g915-tkl", DeviceKind::Keyboard),
+        ("g915_lightspeed", "g915-lightspeed", DeviceKind::Keyboard),
+        (
+            "G515 LIGHTSPEED TKL",
+            "g515-lightspeed-tkl",
+            DeviceKind::Keyboard,
+        ),
+        ("G815 RGB Mechanical", "g815-rgb", DeviceKind::Keyboard),
+        ("G PRO Keyboard", "g-pro-keyboard", DeviceKind::Keyboard),
+        ("pro_x_headset", "g-pro-x-headset", DeviceKind::Headset),
+        ("G733 LIGHTSPEED", "g733-lightspeed", DeviceKind::Headset),
+        ("G535 LIGHTSPEED", "g535-lightspeed", DeviceKind::Headset),
+        ("G935 Wireless", "g935-wireless", DeviceKind::Headset),
+        (
+            "G PRO X 2 LIGHTSPEED",
+            "g-pro-x-2-lightspeed",
+            DeviceKind::Headset,
+        ),
+    ];
+
+    for (raw, expected_id, expected_kind) in cases {
+        let matched = match_ghub_device(Some(raw), None);
+        assert!(!matched.is_unknown, "expected known match for {raw}");
+        assert_eq!(matched.device_id, expected_id, "raw='{raw}'");
+        assert_eq!(matched.device_kind, Some(expected_kind), "raw='{raw}'");
+    }
+
+    assert_eq!(
+        match_ghub_device(Some("c09b"), None).device_id,
+        "g-pro-x-superlight-2"
+    );
+    assert_eq!(
+        match_ghub_device(Some("c53f"), None).device_id,
+        "g305-lightspeed"
+    );
+    assert_eq!(
+        match_ghub_device(Some("0af7"), None).device_id,
+        "g-pro-x-2-lightspeed"
+    );
+    assert_eq!(
+        match_ghub_device(Some("0b1f"), None).device_id,
+        "g733-lightspeed"
+    );
+    assert_eq!(
+        match_ghub_device(Some("PRO X"), Some("MOUSE")).device_id,
+        "g-pro-x-lightspeed"
+    );
+    assert_eq!(
+        match_ghub_device(Some("PRO X Wireless Gaming Headset"), Some("HEADSET")).device_id,
+        "g-pro-x-headset"
+    );
+    assert_eq!(
+        match_ghub_device(Some("PRO X 2"), Some("MOUSE")).device_id,
+        "g-pro-x-superlight-2"
+    );
+    assert_eq!(
+        match_ghub_device(Some("G502 X Wireless"), None).device_id,
+        "g502-x-lightspeed"
+    );
+    assert_eq!(
+        match_ghub_device(Some("G915 X LS TKL"), None).device_id,
+        "g915-x-lightspeed-tkl"
+    );
+    assert_eq!(
+        match_ghub_device(Some("g915_x_lightspeed_tkl_c547"), None).device_id,
+        "g915-x-lightspeed-tkl"
+    );
+    let mismatched_rx = match_ghub_device(Some("c547"), Some("KEYBOARD"));
+    assert!(mismatched_rx.is_unknown);
+    assert_eq!(mismatched_rx.device_kind, Some(DeviceKind::Keyboard));
+    assert!(match_ghub_device(Some("G999 Experimental"), None).is_unknown);
 }

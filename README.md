@@ -49,6 +49,53 @@ LibreGHub ships in milestones. Features outside the V1 scope wait until the core
 | Never | Proprietary DTS Headphone:X 2.0 codecs | Out of scope | Non-redistributable license |
 | Never | Racing wheels (G29, G923 force feedback) | Out of scope | Separate protocol and hardware focus |
 
+## Hardware catalog (26 verified Logitech G models)
+
+USB PIDs, receiver PIDs, and WPIDs below are verified against `libratbag`, `Solaar`, `OpenRGB`, and `HeadsetControl`. Protocol support is verified against official HID++ 2.0 specifications and wire-level simulation; physical Windows hardware confirmation is in progress.
+
+### Mice (14)
+
+| Model | Wired / Primary PID | Aliases | WPID | Receivers | Connections |
+| --- | --- | --- | --- | --- | --- |
+| G PRO X LIGHTSPEED | `0xC094` | — | `4093` | `0xC547`, `0xC54D` | Wired USB, LIGHTSPEED |
+| G PRO X SUPERLIGHT 2 | `0xC09B` | — | `40A9` | `0xC54D`, `0xC547` | Wired USB, LIGHTSPEED |
+| G PRO Wireless | `0xC088` | — | `4079` | `0xC539`, `0xC53A` | Wired USB, LIGHTSPEED |
+| G502 X PLUS | `0xC095` | — | `4099` | `0xC547`, `0xC53A` | Wired USB, LIGHTSPEED |
+| G502 X LIGHTSPEED | `0xC098` | — | `409F` | `0xC547`, `0xC53A` | Wired USB, LIGHTSPEED |
+| G502 X | `0xC099` | — | — | — | Wired USB |
+| G502 LIGHTSPEED | `0xC08D` | — | `407F` | `0xC539`, `0xC53A` | Wired USB, LIGHTSPEED |
+| G502 HERO | `0xC08B` | — | — | — | Wired USB |
+| G305 LIGHTSPEED | `0xC53F` | — | `4074` | `0xC53F` | LIGHTSPEED |
+| G303 Shroud Edition | `0xC097` | — | — | `0xC547` | Wired USB, LIGHTSPEED |
+| G703 HERO LIGHTSPEED | `0xC090` | `0xC087` | `4086`, `4070` | `0xC539`, `0xC53A` | Wired USB, LIGHTSPEED |
+| G903 HERO LIGHTSPEED | `0xC091` | `0xC086` | `4087`, `4067` | `0xC539`, `0xC53A` | Wired USB, LIGHTSPEED |
+| G203 LIGHTSYNC | `0xC092` | `0xC09D`, `0xC084` | — | — | Wired USB |
+| G403 HERO | `0xC08F` | — | — | — | Wired USB |
+
+### Keyboards (7)
+
+| Model | Wired / Primary PID | WPID | Receivers | Connections |
+| --- | --- | --- | --- | --- |
+| G915 X LIGHTSPEED TKL | `0xC357` | `40B6` | `0xC547`, `0xC54B` | Wired USB, LIGHTSPEED, Bluetooth |
+| G915 X LIGHTSPEED | `0xC356` | `40B5` | `0xC547`, `0xC54B` | Wired USB, LIGHTSPEED, Bluetooth |
+| G915 TKL LIGHTSPEED | `0xC343` | `408E` | `0xC545`, `0xC547` | Wired USB, LIGHTSPEED, Bluetooth |
+| G915 LIGHTSPEED | `0xC33E` | — | `0xC541`, `0xC547` | Wired USB, LIGHTSPEED, Bluetooth |
+| G515 LIGHTSPEED TKL | `0xC355` | `40B4` | `0xC547` | Wired USB, LIGHTSPEED, Bluetooth |
+| G815 RGB Mechanical | `0xC33F` | — | — | Wired USB |
+| G PRO Keyboard | `0xC339` | — | — | Wired USB |
+
+### Headsets (5)
+
+| Model | Wired / Primary PID | Aliases | Dongles | Mode |
+| --- | --- | --- | --- | --- |
+| G PRO X | `0x0AAA` | `0x0AA7` | `0x0ABA` | Read/write (sidetone & status) |
+| G733 LIGHTSPEED | `0x0AB5` | `0x0AFE`, `0x0B1F` | `0x0AB5`, `0x0AFE`, `0x0B1F` | Read/write (sidetone, RGB & status) |
+| G535 LIGHTSPEED | `0x0AC4` | — | `0x0AC4` | Read/write (sidetone & status) |
+| G935 Wireless | `0x0A87` | — | `0x0A87` | Read/write (sidetone, RGB & status) |
+| G PRO X 2 LIGHTSPEED | `0x0AF7` | — | `0x0AF7` | Read-only (Centurion pending) |
+
+Verified shared LIGHTSPEED receivers: `0xC539`, `0xC53A`, `0xC53D`, `0xC53F`, `0xC541`, `0xC545`, `0xC547`, `0xC54B`, `0xC54D`. Uncataloged receiver PIDs (such as `0xC52B` Unifying and `0xC548` Bolt) remain fail-closed read-only.
+
 ## Hardware safety pledge
 
 Bad USB writes can brick peripherals. LibreGHub enforces four permanent invariants across every layer:
