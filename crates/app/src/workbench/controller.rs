@@ -92,6 +92,13 @@ impl DeviceBackend {
         }
     }
 
+    fn get_current_profile_sector(&mut self) -> Result<u16, DomainError> {
+        match self {
+            Self::Mock(s) => s.get_current_profile_sector(),
+            Self::Live(s) => s.get_current_profile_sector(),
+        }
+    }
+
     fn set_current_profile_sector(&mut self, sector: u16) -> Result<(), DomainError> {
         match self {
             Self::Mock(s) => s.set_current_profile_sector(sector),
@@ -686,21 +693,36 @@ impl WorkbenchController {
         let Some(profile) = dev.panel.active_profile().cloned() else {
             return;
         };
-        let prev_profile = dev
-            .panel
-            .committed_active_profile()
-            .cloned()
-            .unwrap_or_else(|| profile.clone());
+        let prev_profile = dev.panel.committed_active_profile().cloned();
         if dev.panel.begin_write().is_err() {
             return;
         }
 
-        let writable_onboard = dev.backend.has_feature(FeatureId::ONBOARD_PROFILES)
-            && dev
-                .backend
-                .read_onboard_description()
-                .ok()
-                .is_some_and(|d| d.is_writable_format());
+        let dpi_changed = match prev_profile.as_ref() {
+            Some(p) => p.dpi != profile.dpi,
+            None => true,
+        };
+        let rate_changed = match prev_profile.as_ref() {
+            Some(p) => p.polling_rate != profile.polling_rate,
+            None => true,
+        };
+        let lighting_changed = match prev_profile.as_ref() {
+            Some(p) => p.lighting != profile.lighting,
+            None => true,
+        };
+
+        let onboard_desc = if dev.backend.has_feature(FeatureId::ONBOARD_PROFILES) {
+            dev.backend.read_onboard_description().ok()
+        } else {
+            None
+        };
+        let writable_onboard = onboard_desc
+            .as_ref()
+            .is_some_and(OnboardProfilesDescription::is_writable_format);
+        let has_dpi = dev.backend.has_feature(FeatureId::EXTENDED_ADJUSTABLE_DPI)
+            || dev.backend.has_feature(FeatureId::ADJUSTABLE_DPI);
+        let has_rate = dev.backend.has_feature(FeatureId::EXTENDED_REPORT_RATE)
+            || dev.backend.has_feature(FeatureId::REPORT_RATE);
         let has_lighting = dev.backend.has_feature(FeatureId::RGB_EFFECTS)
             || dev.backend.has_feature(FeatureId::COLOR_LEDS);
 
@@ -710,7 +732,63 @@ impl WorkbenchController {
                 .write_onboard_profile(&profile, self.backup_store.as_mut(), ts)
             {
                 Ok(backup) => {
-                    if !profile.lighting.is_empty() && has_lighting {
+                    let label = format!(
+                        "slot-{}-ts-{}.json",
+                        backup.slot, backup.captured_at_epoch_secs
+                    );
+                    dev.panel.last_backup_label = Some(label.clone());
+
+                    match dev.backend.get_onboard_mode() {
+                        Ok(OnboardMode::Host) => {
+                            if has_dpi && dpi_changed {
+                                if let Some(stage) =
+                                    profile.dpi.as_ref().and_then(DpiConfig::current)
+                                {
+                                    if let Err(err) = dev.backend.set_dpi(stage) {
+                                        dev.panel.fail_write(&err, &theme);
+                                        return;
+                                    }
+                                }
+                            }
+                            if has_rate && rate_changed {
+                                if let Some(rate) = profile.polling_rate {
+                                    if !rate.is_high_speed() {
+                                        if let Err(err) = dev.backend.set_polling_rate(rate) {
+                                            dev.panel.fail_write(&err, &theme);
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(OnboardMode::Onboard) => {
+                            let target_sector = onboard_desc
+                                .as_ref()
+                                .and_then(|d| d.validate_profile_sector(profile.slot).ok());
+                            let active_sector = dev.backend.get_current_profile_sector().ok();
+                            if let Some(sector) = target_sector {
+                                if active_sector == Some(sector) {
+                                    if let Err(err) = dev.backend.set_current_profile_sector(sector)
+                                    {
+                                        dev.panel.fail_write(&err, &theme);
+                                        return;
+                                    }
+                                    if let Some(dpi) = &profile.dpi {
+                                        match dev.backend.set_current_dpi_index(dpi.active_stage) {
+                                            Ok(()) | Err(DomainError::UnsupportedFeature(_)) => {}
+                                            Err(err) => {
+                                                dev.panel.fail_write(&err, &theme);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
+
+                    if has_lighting && lighting_changed && !profile.lighting.is_empty() {
                         for cfg in &profile.lighting {
                             if let Err(err) = dev.backend.set_lighting(cfg) {
                                 dev.panel.fail_write(&err, &theme);
@@ -718,10 +796,7 @@ impl WorkbenchController {
                             }
                         }
                     }
-                    let label = format!(
-                        "slot-{}-ts-{}.json",
-                        backup.slot, backup.captured_at_epoch_secs
-                    );
+
                     dev.panel.complete_write(label);
                 }
                 Err(err) => {
@@ -744,17 +819,17 @@ impl WorkbenchController {
             device_id: dev.summary.id.clone(),
             slot: profile.slot,
             captured_at_epoch_secs: ts,
-            profile: prev_profile.clone(),
+            profile: prev_profile.clone().unwrap_or_else(|| profile.clone()),
             raw_payload_hex,
         };
         if let Err(err) = self.backup_store.save_backup(&backup) {
             dev.panel.fail_write(&err, &theme);
             return;
         }
+        let label = format!("slot-{}-ts-{ts}.json", backup.slot);
+        dev.panel.last_backup_label = Some(label.clone());
 
-        let has_dpi = dev.backend.has_feature(FeatureId::EXTENDED_ADJUSTABLE_DPI)
-            || dev.backend.has_feature(FeatureId::ADJUSTABLE_DPI);
-        if has_dpi {
+        if has_dpi && dpi_changed {
             if let Some(stage) = profile.dpi.as_ref().and_then(DpiConfig::current) {
                 if let Err(err) = dev.backend.set_dpi(stage) {
                     dev.panel.fail_write(&err, &theme);
@@ -763,9 +838,7 @@ impl WorkbenchController {
             }
         }
 
-        let has_rate = dev.backend.has_feature(FeatureId::EXTENDED_REPORT_RATE)
-            || dev.backend.has_feature(FeatureId::REPORT_RATE);
-        if has_rate {
+        if has_rate && rate_changed {
             if let Some(rate) = profile.polling_rate {
                 if let Err(err) = dev.backend.set_polling_rate(rate) {
                     dev.panel.fail_write(&err, &theme);
@@ -774,7 +847,7 @@ impl WorkbenchController {
             }
         }
 
-        if has_lighting && !profile.lighting.is_empty() {
+        if has_lighting && lighting_changed && !profile.lighting.is_empty() {
             for cfg in &profile.lighting {
                 if let Err(err) = dev.backend.set_lighting(cfg) {
                     dev.panel.fail_write(&err, &theme);
@@ -785,8 +858,11 @@ impl WorkbenchController {
 
         if dev.backend.has_feature(FeatureId::REPROG_CONTROLS_V4) {
             for mapping in &profile.button_mappings {
-                let unchanged = prev_profile.button_mappings.contains(mapping);
-                if !unchanged {
+                let changed = match prev_profile.as_ref() {
+                    Some(p) => !p.button_mappings.contains(mapping),
+                    None => true,
+                };
+                if changed {
                     if let Err(err) = dev.backend.set_button_mapping(mapping) {
                         dev.panel.fail_write(&err, &theme);
                         return;
@@ -795,7 +871,6 @@ impl WorkbenchController {
             }
         }
 
-        let label = format!("slot-{}-ts-{ts}.json", backup.slot);
         dev.panel.complete_write(label);
     }
 
@@ -815,7 +890,7 @@ impl WorkbenchController {
                 let theme = self.theme;
                 if let Some(dev) = self.active_device_mut() {
                     if dev.panel.select_slot(slot).is_ok() {
-                        sync_selected_slot(dev, slot, &theme);
+                        let _ = sync_selected_slot(dev, slot, &theme);
                     }
                 }
                 ShellAction::Redraw
@@ -863,6 +938,7 @@ impl WorkbenchController {
             }
             HitTarget::SelectLightingMode(mode) => {
                 if let Some(dev) = self.active_device_mut() {
+                    let zone_id = dev.panel.lighting.first().map_or(0, |z| z.zone_id);
                     let base_color = current_lighting_color(&dev.panel.lighting);
                     let brightness = dev
                         .panel
@@ -884,7 +960,7 @@ impl WorkbenchController {
                     } else {
                         brightness
                     };
-                    if let Ok(cfg) = LightingConfig::new(0, effect, b) {
+                    if let Ok(cfg) = LightingConfig::new(zone_id, effect, b) {
                         let _ = dev.panel.set_lighting(vec![cfg]);
                     }
                 }
@@ -896,6 +972,7 @@ impl WorkbenchController {
                     let color = RgbColor::new(token.r, token.g, token.b);
                     if let Some(dev) = self.active_device_mut() {
                         let prev = dev.panel.lighting.first().copied();
+                        let zone_id = prev.map_or(0, |z| z.zone_id);
                         let brightness =
                             prev.map(|z| z.brightness).filter(|&b| b > 0).unwrap_or(65);
                         let effect = match prev.map(|z| z.effect) {
@@ -904,7 +981,7 @@ impl WorkbenchController {
                             }
                             _ => LightingEffect::Static { color },
                         };
-                        if let Ok(cfg) = LightingConfig::new(0, effect, brightness) {
+                        if let Ok(cfg) = LightingConfig::new(zone_id, effect, brightness) {
                             let _ = dev.panel.set_lighting(vec![cfg]);
                         }
                     }
@@ -1004,7 +1081,12 @@ impl WorkbenchController {
                             Ok(())
                         };
                         match res {
-                            Ok(()) | Err(DomainError::UnsupportedFeature(_)) => {}
+                            Ok(()) | Err(DomainError::UnsupportedFeature(_)) => {
+                                if !dev.panel.is_read_only {
+                                    dev.panel.safety_banner = None;
+                                }
+                                dev.panel.sync_committed_snapshot();
+                            }
                             Err(err) => {
                                 dev.panel.safety_banner = Some(SafetyBanner {
                                     severity: BannerSeverity::Error,
@@ -1021,8 +1103,9 @@ impl WorkbenchController {
             HitTarget::TraySelectSlot { device_id, slot } => {
                 let theme = self.theme;
                 if let Some(dev) = self.devices.iter_mut().find(|d| d.summary.id == device_id) {
-                    if dev.panel.select_slot(slot).is_ok() {
-                        sync_selected_slot(dev, slot, &theme);
+                    if dev.panel.select_slot(slot).is_ok() && sync_selected_slot(dev, slot, &theme)
+                    {
+                        dev.panel.sync_committed_snapshot();
                     }
                 }
                 ShellAction::Redraw
@@ -1035,21 +1118,28 @@ impl WorkbenchController {
                         .toggle_rgb(RgbColor::new(56, 189, 248), 65)
                         .is_ok()
                     {
-                        if let Some(cfg) = dev.panel.lighting.first().copied() {
-                            match dev.backend.set_lighting(&cfg) {
-                                Ok(()) => {
-                                    if !dev.panel.is_read_only {
-                                        dev.panel.safety_banner = None;
-                                    }
+                        let configs: Vec<LightingConfig> = dev.panel.lighting.clone();
+                        let mut failed = None;
+                        for cfg in &configs {
+                            if let Err(err) = dev.backend.set_lighting(cfg) {
+                                failed = Some(err);
+                                break;
+                            }
+                        }
+                        match failed {
+                            None => {
+                                if !dev.panel.is_read_only {
+                                    dev.panel.safety_banner = None;
                                 }
-                                Err(err) => {
-                                    dev.panel.safety_banner = Some(SafetyBanner {
-                                        severity: BannerSeverity::Error,
-                                        title: "Lighting update failed".to_string(),
-                                        detail: err.to_string(),
-                                        accent_color: theme.colors.danger,
-                                    });
-                                }
+                                dev.panel.sync_committed_snapshot();
+                            }
+                            Some(err) => {
+                                dev.panel.safety_banner = Some(SafetyBanner {
+                                    severity: BannerSeverity::Error,
+                                    title: "Lighting update failed".to_string(),
+                                    detail: err.to_string(),
+                                    accent_color: theme.colors.danger,
+                                });
                             }
                         }
                     }
@@ -1097,13 +1187,14 @@ impl WorkbenchController {
                 let pct = ((ratio * 20.0).round() as u8 * 5).min(100);
                 if let Some(dev) = self.active_device_mut() {
                     let prev = dev.panel.lighting.first().copied();
+                    let zone_id = prev.map_or(0, |z| z.zone_id);
                     let effect = prev
                         .map(|z| z.effect)
                         .filter(|e| !matches!(e, LightingEffect::Off))
                         .unwrap_or(LightingEffect::Static {
                             color: RgbColor::new(56, 189, 248),
                         });
-                    if let Ok(cfg) = LightingConfig::new(0, effect, pct) {
+                    if let Ok(cfg) = LightingConfig::new(zone_id, effect, pct) {
                         let _ = dev.panel.set_lighting(vec![cfg]);
                     }
                 }
@@ -1113,6 +1204,9 @@ impl WorkbenchController {
                 let pct = ((ratio * 20.0).round() as u8 * 5).min(100);
                 if let Ok(level) = SidetoneLevel::new(pct) {
                     if let Some(dev) = self.active_device_mut() {
+                        if dev.panel.sidetone == Some(level) {
+                            return false;
+                        }
                         if dev.panel.set_sidetone(level).is_ok() {
                             match dev.backend.set_sidetone(level) {
                                 Ok(()) => {
@@ -1421,15 +1515,32 @@ fn build_mock_import_report(source_path: &str) -> ImportReport {
     report
 }
 
-fn sync_selected_slot(dev: &mut ManagedDevice, slot: u8, theme: &DesignTheme) {
-    if dev.panel.is_read_only || !dev.backend.has_feature(FeatureId::ONBOARD_PROFILES) {
-        return;
+fn sync_selected_slot(dev: &mut ManagedDevice, slot: u8, theme: &DesignTheme) -> bool {
+    if dev.panel.is_read_only {
+        return false;
     }
-    match dev
+    if !dev.backend.has_feature(FeatureId::ONBOARD_PROFILES) {
+        return true;
+    }
+    if !matches!(dev.backend.get_onboard_mode(), Ok(OnboardMode::Onboard)) {
+        return true;
+    }
+    let Some(sector) = dev
         .backend
-        .set_current_profile_sector(0x0001 + u16::from(slot))
-    {
-        Ok(()) | Err(DomainError::UnsupportedFeature(_)) => {}
+        .read_onboard_description()
+        .ok()
+        .and_then(|d| d.validate_profile_sector(slot).ok())
+    else {
+        return true;
+    };
+    match dev.backend.set_current_profile_sector(sector) {
+        Ok(()) => {
+            if !dev.panel.is_read_only {
+                dev.panel.safety_banner = None;
+            }
+            true
+        }
+        Err(DomainError::UnsupportedFeature(_)) => true,
         Err(err) => {
             dev.panel.safety_banner = Some(SafetyBanner {
                 severity: BannerSeverity::Error,
@@ -1437,6 +1548,7 @@ fn sync_selected_slot(dev: &mut ManagedDevice, slot: u8, theme: &DesignTheme) {
                 detail: err.to_string(),
                 accent_color: theme.colors.danger,
             });
+            false
         }
     }
 }
@@ -1544,12 +1656,10 @@ fn build_managed_device_from_session<T: HidTransport>(
             }
             if !slots.is_empty() {
                 if let Ok(sector) = session.get_current_profile_sector() {
-                    let desired = sector.saturating_sub(1) as u8;
-                    active_slot = if slots.iter().any(|s| s.slot == desired) {
-                        desired
-                    } else {
-                        slots[0].slot
-                    };
+                    active_slot = ((sector & 0x00FF) as u8)
+                        .checked_sub(1)
+                        .filter(|desired| slots.iter().any(|s| s.slot == *desired))
+                        .unwrap_or(slots[0].slot);
                 } else {
                     active_slot = slots[0].slot;
                 }

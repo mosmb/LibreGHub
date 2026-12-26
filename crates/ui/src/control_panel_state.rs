@@ -445,6 +445,23 @@ impl ControlPanelState {
         };
     }
 
+    /// Updates the committed snapshot and clears `Dirty` after a direct hardware tray action.
+    pub fn sync_committed_snapshot(&mut self) {
+        if self.is_read_only || !matches!(self.commit_bar, CommitBarState::Dirty) {
+            return;
+        }
+        self.committed_slots.clone_from(&self.slots);
+        self.committed_active_slot = self.active_slot;
+        self.committed_dpi.clone_from(&self.dpi);
+        self.committed_polling_rate = self.polling_rate;
+        self.committed_lighting.clone_from(&self.lighting);
+        self.committed_button_mappings
+            .clone_from(&self.button_mappings);
+        self.committed_sidetone = self.sidetone;
+        self.is_dirty = false;
+        self.commit_bar = self.resting_commit_bar();
+    }
+
     /// Records a failed backup or write while preserving dirty edits for retry or revert.
     pub fn fail_write(&mut self, error: &DomainError, theme: &DesignTheme) {
         self.is_dirty = self.supports_onboard_profiles && !self.is_read_only;

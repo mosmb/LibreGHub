@@ -4,8 +4,19 @@ use std::fs;
 use std::path::PathBuf;
 
 use app::{render_all_previews, WorkbenchController, PREVIEW_FILES};
-use domain::{DeviceKind, LightingConfig, LightingEffect, PollingRate, RgbColor, UsbId};
-use hidpp::{codec::onboard_profiles, DeviceSession, MockTransport};
+use domain::{
+    DeviceKind, DpiConfig, DpiStage, LightingConfig, LightingEffect, PollingRate, RgbColor, UsbId,
+};
+use hidpp::{
+    codec::{
+        lighting::{
+            LightingEffectInfo, LightingZoneInfo, EFFECT_ID_BREATHING, EFFECT_ID_CYCLE,
+            EFFECT_ID_FIXED, EFFECT_ID_OFF,
+        },
+        onboard_profiles::{self, OnboardMode, PROFILE_FORMAT_G915},
+    },
+    DeviceSession, FeatureId, MockTransport,
+};
 use win32_shell::{HostMetrics, ShellCallbacks, ShellEvent, WindowKind};
 
 #[test]
@@ -494,6 +505,25 @@ fn tray_quick_actions_send_verified_commands_and_respect_read_only() {
         .iter()
         .any(|r| r.feature_index() == 6 && r.function_id() == 0x01));
 
+    assert!(
+        !controller
+            .devices
+            .iter()
+            .find(|d| d.summary.id == "g-pro-x-lightspeed")
+            .expect("mouse")
+            .panel
+            .is_dirty
+    );
+    assert!(
+        !controller
+            .devices
+            .iter()
+            .find(|d| d.summary.id == "g915-x-lightspeed-tkl")
+            .expect("kb")
+            .panel
+            .is_dirty
+    );
+
     controller.select_device("g-pro-x-lightspeed");
     controller.lock_active_read_only("locked for test");
     controller.select_device("g915-x-lightspeed-tkl");
@@ -517,4 +547,249 @@ fn tray_quick_actions_send_verified_commands_and_respect_read_only() {
         .mock_recorded_requests("g915-x-lightspeed-tkl")
         .expect("kb requests")
         .is_empty());
+}
+
+fn sample_rgb_zones() -> Vec<LightingZoneInfo> {
+    let effects = vec![
+        LightingEffectInfo {
+            index: 0,
+            effect_id: EFFECT_ID_OFF,
+        },
+        LightingEffectInfo {
+            index: 1,
+            effect_id: EFFECT_ID_FIXED,
+        },
+        LightingEffectInfo {
+            index: 2,
+            effect_id: EFFECT_ID_CYCLE,
+        },
+        LightingEffectInfo {
+            index: 3,
+            effect_id: EFFECT_ID_BREATHING,
+        },
+    ];
+    vec![
+        LightingZoneInfo {
+            zone_id: 0,
+            location: 0x0001,
+            effects: effects.clone(),
+        },
+        LightingZoneInfo {
+            zone_id: 1,
+            location: 0x0002,
+            effects,
+        },
+    ]
+}
+
+#[test]
+fn path_a_host_mode_mouse_syncs_live_dpi_without_clobbering_rgb() {
+    let mut transport = MockTransport::g_pro_x_lightspeed();
+    transport.state_mut().onboard_mode = OnboardMode::Host;
+    transport.state_mut().features.push(FeatureId::RGB_EFFECTS);
+    transport.state_mut().lighting_zones = sample_rgb_zones();
+
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+    controller.add_hydrated_mock_session(DeviceSession::new(transport));
+    controller.select_device("g-pro-x-lightspeed");
+
+    let new_dpi = DpiConfig::new(
+        1,
+        vec![
+            DpiStage::symmetric(0, 800).expect("800"),
+            DpiStage::symmetric(1, 1600).expect("1600"),
+        ],
+    )
+    .expect("dpi config");
+    controller
+        .active_device_mut()
+        .expect("mouse active")
+        .panel
+        .set_dpi(new_dpi)
+        .expect("stage dpi");
+    controller.clear_mock_recorded_requests("g-pro-x-lightspeed");
+
+    controller.commit_active_onboard();
+
+    let mouse = controller.active_device().expect("mouse active");
+    assert!(!mouse.panel.is_dirty);
+    assert!(mouse
+        .panel
+        .last_backup_label
+        .as_deref()
+        .is_some_and(|l| l.starts_with("slot-0-ts-")));
+
+    let reqs = controller
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .expect("recorded requests");
+    assert!(reqs
+        .iter()
+        .any(|r| r.feature_index() == 10 && r.function_id() == 0x06));
+    assert!(reqs
+        .iter()
+        .any(|r| r.feature_index() == 6 && r.function_id() == 0x06));
+    assert!(reqs.iter().all(|r| r.feature_index() != 11));
+}
+
+#[test]
+fn path_b_rgb_only_edit_emits_zero_dpi_or_polling_writes() {
+    let mut transport = MockTransport::g_pro_x_lightspeed();
+    if let Some(desc) = transport.state_mut().onboard_desc.as_mut() {
+        desc.profile_format_id = PROFILE_FORMAT_G915;
+    }
+    transport.state_mut().features.push(FeatureId::RGB_EFFECTS);
+    transport.state_mut().lighting_zones = sample_rgb_zones();
+
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+    controller.add_hydrated_mock_session(DeviceSession::new(transport));
+    controller.select_device("g-pro-x-lightspeed");
+
+    let cfg = LightingConfig::new(
+        1,
+        LightingEffect::Breathing {
+            color: RgbColor::new(52, 211, 153),
+            period_ms: 2600,
+        },
+        75,
+    )
+    .expect("valid cfg");
+    controller
+        .active_device_mut()
+        .expect("mouse active")
+        .panel
+        .set_lighting(vec![cfg])
+        .expect("stage rgb");
+    controller.clear_mock_recorded_requests("g-pro-x-lightspeed");
+
+    controller.commit_active_onboard();
+
+    let mouse = controller.active_device().expect("mouse active");
+    assert!(!mouse.panel.is_dirty);
+    assert!(mouse.panel.last_backup_label.is_some());
+
+    let reqs = controller
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .expect("recorded requests");
+    assert!(reqs
+        .iter()
+        .any(|r| r.feature_index() == 11 && r.function_id() == 0x01 && r.payload()[0] == 1));
+    assert!(reqs
+        .iter()
+        .all(|r| !(r.feature_index() == 6 && r.function_id() == 0x06)));
+    assert!(reqs
+        .iter()
+        .all(|r| !(r.feature_index() == 5 && r.function_id() == 0x03)));
+    assert!(reqs
+        .iter()
+        .all(|r| !(r.feature_index() == 8 && r.function_id() == 0x03)));
+    assert!(reqs
+        .iter()
+        .all(|r| !(r.feature_index() == 7 && r.function_id() == 0x02)));
+    assert!(reqs.iter().all(|r| {
+        !(r.feature_index() == 10 && matches!(r.function_id(), 0x01 | 0x06 | 0x07 | 0x08))
+    }));
+}
+
+#[test]
+fn select_slot_in_host_mode_skips_set_current_profile_and_banner() {
+    let mut transport = MockTransport::g_pro_x_lightspeed();
+    transport.state_mut().onboard_mode = OnboardMode::Host;
+
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+    controller.add_hydrated_mock_session(DeviceSession::new(transport));
+    controller.select_device("g-pro-x-lightspeed");
+
+    let metrics = HostMetrics {
+        memory_mb: Some(12.0),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (_frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    let _ = controller.render_main(1040, 680, metrics);
+    let slot_rect = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SelectSlot(1) => Some(r.rect),
+            _ => None,
+        })
+        .expect("slot 1 button");
+
+    controller.clear_mock_recorded_requests("g-pro-x-lightspeed");
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: slot_rect.x + slot_rect.w * 0.5,
+        y: slot_rect.y + slot_rect.h * 0.5,
+    });
+
+    let reqs = controller
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .expect("recorded requests");
+    assert!(reqs
+        .iter()
+        .all(|r| !(r.feature_index() == 10 && r.function_id() == 0x03)));
+    assert!(controller
+        .active_device()
+        .expect("mouse active")
+        .panel
+        .safety_banner
+        .is_none());
+}
+
+#[test]
+fn repeated_sidetone_drag_at_same_percent_emits_single_write() {
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+    controller.add_hydrated_mock_session(DeviceSession::new(MockTransport::g_pro_x_headset()));
+    controller.select_device("g-pro-x-headset");
+
+    let metrics = HostMetrics {
+        memory_mb: Some(12.0),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (_frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    let _ = controller.render_main(1040, 680, metrics);
+    let track = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SidetoneSlider { track } => Some(track),
+            _ => None,
+        })
+        .expect("sidetone slider track");
+
+    let target_x = track.x + track.w * 0.6;
+    controller.clear_mock_recorded_requests("g-pro-x-headset");
+
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: target_x,
+        y: track.y,
+    });
+    let _ = controller.handle_event(ShellEvent::PointerMove {
+        window: WindowKind::Main,
+        x: target_x,
+        y: track.y,
+    });
+    let _ = controller.handle_event(ShellEvent::PointerMove {
+        window: WindowKind::Main,
+        x: target_x,
+        y: track.y,
+    });
+
+    let write_count = controller
+        .mock_recorded_requests("g-pro-x-headset")
+        .expect("headset requests")
+        .iter()
+        .filter(|r| r.feature_index() == 5 && r.function_id() == 0x01)
+        .count();
+    assert_eq!(write_count, 1);
 }
