@@ -29,7 +29,7 @@ Do not push directly to `main`. Write all repository files, code, docs, and comm
 
 ## Submitting Logitech G device information safely
 
-To help prioritize peripheral support, fill out the [device support form](.github/ISSUE_TEMPLATE/device_support.yml). Include:
+To help prioritize peripheral support, fill out the [device support form](https://github.com/mosmb/LibreGHub/issues/new?template=device_support.yml). Include:
 
 - Exact Logitech G model name (for example, `G PRO X SUPERLIGHT 2`).
 - USB vendor ID and product ID in hex (for example, `046D:C547`).
@@ -42,7 +42,7 @@ Follow these safety rules when gathering device details:
 2. Remove serial numbers, account names, and host identifiers before pasting any output into an issue.
 3. Read-only descriptors (VID, PID, interface list, and HID++ feature IDs) are safe to share.
 
-If you find a bug or want to suggest a feature, use the [bug report form](.github/ISSUE_TEMPLATE/bug_report.yml) or the [feature request form](.github/ISSUE_TEMPLATE/feature_request.yml).
+If you find a bug or want to suggest a feature, use the [bug report form](https://github.com/mosmb/LibreGHub/issues/new?template=bug_report.yml) or the [feature request form](https://github.com/mosmb/LibreGHub/issues/new?template=feature_request.yml).
 
 ## Related documents
 

@@ -63,8 +63,40 @@ except ImportError:
     has_pyyaml = False
 
 
+block_indicators = {"|", "|-", "|+", ">", ">-", ">+"}
+
+
+def strip_inline_comment(text: str) -> str:
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (i == 0 or text[i - 1].isspace()):
+                return text[:i].rstrip()
+        i += 1
+    return text.rstrip()
+
+
 def parse_scalar(raw: str):
-    val = raw.strip()
+    val = strip_inline_comment(raw.strip())
     if not val:
         return ""
     if val in {"true", "True", "TRUE"}:
@@ -116,33 +148,38 @@ def fallback_parse_yaml(path: pathlib.Path):
         if not line.strip() or line.lstrip().startswith("#"):
             i += 1
             continue
-        leading = len(line) - len(line.lstrip(" "))
+        leading = len(line) - len(line.lstrip(" \t"))
         if "\t" in line[:leading]:
             raise ValueError(f"{path}:{line_no}: tab character used for indentation")
-        content = line[leading:].rstrip()
-        if content.endswith("|") or content.endswith(">"):
+        content = strip_inline_comment(line[leading:])
+        candidate = content[2:].strip() if content.startswith("- ") else content
+        is_block_header = False
+        try:
+            _, candidate_val = split_key_value(candidate, line_no, path)
+            is_block_header = candidate_val in block_indicators
+        except ValueError:
+            pass
+        if is_block_header:
             # Consume block scalar lines indented deeper than current line.
-            key_part = content[:-1].rstrip()
-            if key_part.endswith(":"):
-                tokens.append((leading, line_no, content))
-                block_lines = []
-                j = i + 1
-                while j < len(raw_lines):
-                    nxt = raw_lines[j]
-                    if not nxt.strip():
-                        block_lines.append("")
-                        j += 1
-                        continue
-                    nxt_indent = len(nxt) - len(nxt.lstrip(" "))
-                    if nxt_indent <= leading:
-                        break
-                    if "\t" in nxt[:nxt_indent]:
-                        raise ValueError(f"{path}:{j + 1}: tab character used for indentation")
-                    block_lines.append(nxt[nxt_indent:])
+            tokens.append((leading, line_no, content))
+            block_lines = []
+            j = i + 1
+            while j < len(raw_lines):
+                nxt = raw_lines[j]
+                if not nxt.strip():
+                    block_lines.append("")
                     j += 1
-                tokens.append((leading + 2, line_no + 1, "__BLOCK__:" + "\n".join(block_lines)))
-                i = j
-                continue
+                    continue
+                nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
+                if "\t" in nxt[:nxt_indent]:
+                    raise ValueError(f"{path}:{j + 1}: tab character used for indentation")
+                if nxt_indent <= leading:
+                    break
+                block_lines.append(nxt[nxt_indent:])
+                j += 1
+            tokens.append((leading + 2, line_no + 1, "__BLOCK__:" + "\n".join(block_lines)))
+            i = j
+            continue
         tokens.append((leading, line_no, content))
         i += 1
 
@@ -181,7 +218,7 @@ def fallback_parse_yaml(path: pathlib.Path):
             try:
                 key, val_raw = split_key_value(rest, line_no, path)
                 item_map = {}
-                if val_raw in {"|", ">"}:
+                if val_raw in block_indicators:
                     if idx < len(tokens) and tokens[idx][2].startswith("__BLOCK__:"):
                         item_map[key] = tokens[idx][2][len("__BLOCK__:"):]
                         idx += 1
@@ -227,7 +264,7 @@ def fallback_parse_yaml(path: pathlib.Path):
             if key in mapping:
                 raise ValueError(f"{path}:{line_no}: duplicate key '{key}'")
             idx += 1
-            if val_raw in {"|", ">"}:
+            if val_raw in block_indicators:
                 if idx < len(tokens) and tokens[idx][2].startswith("__BLOCK__:"):
                     mapping[key] = tokens[idx][2][len("__BLOCK__:"):]
                     idx += 1
@@ -236,6 +273,12 @@ def fallback_parse_yaml(path: pathlib.Path):
             elif val_raw == "":
                 if idx < len(tokens) and tokens[idx][0] > map_indent:
                     mapping[key] = parse_node(tokens[idx][0])
+                elif (
+                    idx < len(tokens)
+                    and tokens[idx][0] == map_indent
+                    and (tokens[idx][2] == "-" or tokens[idx][2].startswith("- "))
+                ):
+                    mapping[key] = parse_seq(map_indent)
                 else:
                     mapping[key] = None
             else:
@@ -302,26 +345,61 @@ import pathlib
 import re
 import sys
 
+repo_root = pathlib.Path(".").resolve()
 docs = [
     pathlib.Path("README.md"),
     pathlib.Path("CONTRIBUTING.md"),
     pathlib.Path("SECURITY.md"),
     pathlib.Path("CODE_OF_CONDUCT.md"),
     pathlib.Path("AGENTS.md"),
+    pathlib.Path("CHANGELOG.md"),
+    pathlib.Path(".github/PULL_REQUEST_TEMPLATE.md"),
 ]
 
-link_re = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 inline_code_re = re.compile(r"`[^`]*`")
 heading_re = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
 
 
+def iter_markdown_links(line: str):
+    pos = 0
+    n = len(line)
+    while pos < n:
+        open_br = line.find("[", pos)
+        if open_br == -1:
+            break
+        close_br = line.find("]", open_br + 1)
+        if close_br == -1:
+            break
+        if close_br + 1 >= n or line[close_br + 1] != "(":
+            pos = close_br + 1
+            continue
+        start = close_br + 2
+        idx = start
+        depth = 1
+        while idx < n and depth > 0:
+            ch = line[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            idx += 1
+        if depth != 0:
+            pos = start
+            continue
+        inner = line[start:idx - 1].strip()
+        if inner:
+            title_match = re.match(r'^(\S+)\s+"[^"]*"$', inner)
+            yield title_match.group(1) if title_match else inner.split()[0]
+        pos = idx
+
+
 def slugify(heading: str) -> str:
     text = heading.strip().lower()
-    text = re.sub(r"[`*_~]", "", text)
-    text = re.sub(r"[^a-z0-9\s-]", "", text)
-    text = re.sub(r"\s+", "-", text)
-    text = re.sub(r"-+", "-", text)
-    return text.strip("-")
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"[`*~]", "", text)
+    text = re.sub(r"[^a-z0-9\s_-]", "", text)
+    text = re.sub(r"\s", "-", text)
+    return text
 
 
 def collect_headings(md_path: pathlib.Path) -> set:
@@ -364,8 +442,8 @@ for doc in docs:
         if in_fence:
             continue
         cleaned = inline_code_re.sub("", line)
-        for match in link_re.finditer(cleaned):
-            raw_target = match.group(1).strip()
+        for raw_target in iter_markdown_links(cleaned):
+            raw_target = raw_target.strip()
             if raw_target.startswith(("http://", "https://", "mailto:")):
                 continue
             checked += 1
@@ -377,11 +455,13 @@ for doc in docs:
 
             if not path_part:
                 target = doc
+            elif path_part.startswith("/"):
+                target = (repo_root / path_part.lstrip("/")).resolve()
             else:
                 target = (doc.parent / path_part).resolve()
-                if not target.exists():
-                    errors.append(f"{doc}:{line_no}: broken relative link '{raw_target}'")
-                    continue
+            if not target.exists():
+                errors.append(f"{doc}:{line_no}: broken relative link '{raw_target}'")
+                continue
 
             if anchor and target.is_file() and target.suffix.lower() == ".md":
                 headings = collect_headings(target)
