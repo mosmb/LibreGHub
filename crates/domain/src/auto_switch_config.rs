@@ -1,5 +1,7 @@
 //! Configuration aggregate for per-application automatic profile switching.
 
+use std::collections::HashSet;
+
 use crate::{normalize_process_name, AppProfileRule, DomainError};
 
 /// Persisted auto-switch settings and ordered list of application rules.
@@ -24,6 +26,21 @@ impl Default for AutoSwitchConfig {
 }
 
 impl AutoSwitchConfig {
+    /// Validates every rule and rejects duplicate rule identifiers.
+    pub fn validate(&self) -> Result<(), DomainError> {
+        let mut seen_ids = HashSet::with_capacity(self.rules.len());
+        for rule in &self.rules {
+            rule.validate()?;
+            if !seen_ids.insert(rule.id.as_str()) {
+                return Err(DomainError::Validation(format!(
+                    "duplicate auto-switch rule id '{}'",
+                    rule.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns all enabled rules matching `process_name` in declaration order.
     #[must_use]
     pub fn matching_rules_for_process(&self, process_name: &str) -> Vec<&AppProfileRule> {

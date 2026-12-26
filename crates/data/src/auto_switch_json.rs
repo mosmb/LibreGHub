@@ -1,9 +1,26 @@
 //! JSON serialization and strict deserialization for [`AutoSwitchConfig`].
 
+use std::collections::HashSet;
+
 use domain::{AppProfileRule, AutoSwitchConfig, DomainError, DpiStage, PollingRate};
 
 use crate::profile_json::{lighting_from_json, lighting_to_json, req_str, req_u16, req_u8};
 use crate::{parse_json, serialize_json, JsonValue};
+
+const ROOT_KEYS: &[&str] = &["enabled", "restore_default_on_exit", "rules"];
+const RULE_KEYS: &[&str] = &[
+    "id",
+    "process_name",
+    "display_name",
+    "device_id",
+    "target_slot",
+    "target_dpi",
+    "target_polling_rate_hz",
+    "target_lighting",
+    "enabled",
+];
+const DPI_KEYS: &[&str] = &["index", "x", "y"];
+const LIGHTING_KEYS: &[&str] = &["zone_id", "brightness", "effect"];
 
 /// Serializes an [`AutoSwitchConfig`] into deterministic, indented UTF-8 JSON.
 #[must_use]
@@ -23,6 +40,7 @@ pub fn serialize_auto_switch_config(config: &AutoSwitchConfig) -> String {
 /// Parses and validates an [`AutoSwitchConfig`] from UTF-8 JSON.
 pub fn deserialize_auto_switch_config(raw: &str) -> Result<AutoSwitchConfig, DomainError> {
     let root = parse_json(raw)?;
+    check_keys(&root, ROOT_KEYS, "auto-switch config")?;
     let enabled = req_bool(&root, "enabled")?;
     let restore_default_on_exit = req_bool(&root, "restore_default_on_exit")?;
     let raw_rules = root
@@ -35,11 +53,13 @@ pub fn deserialize_auto_switch_config(raw: &str) -> Result<AutoSwitchConfig, Dom
         rules.push(rule_from_json(item)?);
     }
 
-    Ok(AutoSwitchConfig {
+    let config = AutoSwitchConfig {
         enabled,
         restore_default_on_exit,
         rules,
-    })
+    };
+    config.validate()?;
+    Ok(config)
 }
 
 fn rule_to_json(rule: &AppProfileRule) -> JsonValue {
@@ -87,6 +107,7 @@ fn rule_to_json(rule: &AppProfileRule) -> JsonValue {
 }
 
 fn rule_from_json(val: &JsonValue) -> Result<AppProfileRule, DomainError> {
+    check_keys(val, RULE_KEYS, "auto-switch rule")?;
     let id = req_str(val, "id")?.to_string();
     let process_name = req_str(val, "process_name")?.to_string();
     let display_name = req_str(val, "display_name")?.to_string();
@@ -107,6 +128,7 @@ fn rule_from_json(val: &JsonValue) -> Result<AppProfileRule, DomainError> {
     let target_dpi = match val.get("target_dpi") {
         Some(JsonValue::Null) | None => None,
         Some(obj) => {
+            check_keys(obj, DPI_KEYS, "target_dpi")?;
             let index = req_u8(obj, "index")?;
             let x = req_u16(obj, "x")?;
             let y = req_u16(obj, "y")?;
@@ -127,10 +149,16 @@ fn rule_from_json(val: &JsonValue) -> Result<AppProfileRule, DomainError> {
 
     let target_lighting = match val.get("target_lighting") {
         Some(JsonValue::Null) | None => None,
-        Some(obj) => Some(lighting_from_json(obj)?),
+        Some(obj) => {
+            check_keys(obj, LIGHTING_KEYS, "target_lighting")?;
+            if let Some(effect) = obj.get("effect") {
+                check_lighting_effect_keys(effect)?;
+            }
+            Some(lighting_from_json(obj)?)
+        }
     };
 
-    let rule = AppProfileRule {
+    Ok(AppProfileRule {
         id,
         process_name,
         display_name,
@@ -140,9 +168,48 @@ fn rule_from_json(val: &JsonValue) -> Result<AppProfileRule, DomainError> {
         target_polling_rate,
         target_lighting,
         enabled,
+    })
+}
+
+fn check_lighting_effect_keys(effect: &JsonValue) -> Result<(), DomainError> {
+    let mode = req_str(effect, "mode")?;
+    let allowed: &[&str] = match mode {
+        "off" => &["mode"],
+        "static" => &["mode", "color"],
+        "breathing" => &["mode", "color", "period_ms"],
+        "color_cycle" => &["mode", "period_ms"],
+        other => {
+            return Err(DomainError::Storage(format!(
+                "unknown lighting mode '{other}'"
+            )));
+        }
     };
-    rule.validate()?;
-    Ok(rule)
+    check_keys(effect, allowed, "target_lighting.effect")
+}
+
+fn check_keys(obj: &JsonValue, allowed: &[&str], context: &str) -> Result<(), DomainError> {
+    let entries = match obj {
+        JsonValue::Object(entries) => entries,
+        _ => {
+            return Err(DomainError::Validation(format!(
+                "{context} must be a JSON object"
+            )));
+        }
+    };
+    let mut seen = HashSet::with_capacity(entries.len());
+    for (key, _) in entries {
+        if !allowed.contains(&key.as_str()) {
+            return Err(DomainError::Validation(format!(
+                "unknown key '{key}' in {context}"
+            )));
+        }
+        if !seen.insert(key.as_str()) {
+            return Err(DomainError::Validation(format!(
+                "duplicate key '{key}' in {context}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn req_bool(obj: &JsonValue, key: &str) -> Result<bool, DomainError> {

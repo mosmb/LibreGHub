@@ -62,6 +62,19 @@ fn normalize_process_name_handles_paths_case_and_rejects_unsafe_inputs() {
         normalize_process_name(r"C:/Mixed\Path/Sub/Game.Exe").unwrap(),
         "game.exe"
     );
+    assert_eq!(
+        normalize_process_name(r"\Device\HarddiskVolume3\Games\CS2.EXE").unwrap(),
+        "cs2.exe"
+    );
+    assert_eq!(
+        normalize_process_name(r"C:\Games\Papers...\game.exe").unwrap(),
+        "game.exe"
+    );
+    assert_eq!(
+        normalize_process_name("foo..bar.exe").unwrap(),
+        "foo..bar.exe"
+    );
+    assert_eq!(normalize_process_name("ÜBER.EXE").unwrap(), "über.exe");
 
     let max_len_name = format!(
         "{}.exe",
@@ -82,8 +95,14 @@ fn normalize_process_name_handles_paths_case_and_rejects_unsafe_inputs() {
         "..",
         "../cs2.exe",
         r"..\cs2.exe",
+        "foo/bar/..",
         r"C:\Games\..\evil.exe",
-        "foo..bar.exe",
+        "C:",
+        "C:cs2.exe",
+        "cs2.exe:stream",
+        "\ncs2.exe",
+        "cs2.exe\r",
+        "\tcs2.exe",
         "cs2.exe\0.txt",
         "cs2\n.exe",
         "cs2\t.exe",
@@ -115,6 +134,34 @@ fn app_profile_rule_validates_fields_and_requires_target_action() {
 
     assert!(matches!(
         AppProfileRule::new("", "code.exe", "Code", "*", Some(0), None, None, None, true),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        AppProfileRule::new(
+            ".",
+            "code.exe",
+            "Code",
+            "*",
+            Some(0),
+            None,
+            None,
+            None,
+            true
+        ),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        AppProfileRule::new(
+            "bad-display",
+            "code.exe",
+            "Bad\nName",
+            "*",
+            Some(0),
+            None,
+            None,
+            None,
+            true
+        ),
         Err(DomainError::Validation(_))
     ));
     assert!(matches!(
@@ -277,6 +324,16 @@ fn auto_switch_config_matching_upsert_remove_and_toggle() {
     assert!(cfg.remove_rule("cs2-kb"));
     assert!(!cfg.remove_rule("cs2-kb"));
     assert_eq!(cfg.rules.len(), 2);
+
+    let dup_cfg = AutoSwitchConfig {
+        enabled: true,
+        restore_default_on_exit: true,
+        rules: vec![cs2_rule(), cs2_rule()],
+    };
+    assert!(matches!(
+        dup_cfg.validate(),
+        Err(DomainError::Validation(_))
+    ));
 }
 
 #[test]
@@ -440,6 +497,59 @@ fn auto_switch_json_roundtrip_and_strict_validation() {
         deserialize_auto_switch_config(bad_rate),
         Err(DomainError::Validation(_))
     ));
+
+    let duplicate_ids = r#"{
+      "enabled": true,
+      "restore_default_on_exit": true,
+      "rules": [
+        {
+          "id": "dup",
+          "process_name": "cs2.exe",
+          "display_name": "CS2",
+          "device_id": "*",
+          "target_slot": 0,
+          "target_dpi": null,
+          "target_polling_rate_hz": null,
+          "target_lighting": null,
+          "enabled": true
+        },
+        {
+          "id": "dup",
+          "process_name": "code.exe",
+          "display_name": "Code",
+          "device_id": "*",
+          "target_slot": 1,
+          "target_dpi": null,
+          "target_polling_rate_hz": null,
+          "target_lighting": null,
+          "enabled": true
+        }
+      ]
+    }"#;
+    assert!(matches!(
+        deserialize_auto_switch_config(duplicate_ids),
+        Err(DomainError::Validation(_))
+    ));
+
+    let strict_rejections = [
+        r#"{"enabled": true, "restore_default_on_exit": true, "rules": [], "extra": 1}"#,
+        r#"{"enabled": true, "enabled": false, "restore_default_on_exit": true, "rules": []}"#,
+        r#"{"enabled": true, "restore_default_on_exit": true, "rules": [{"id": "r", "process_name": "cs2.exe", "display_name": "CS2", "device_id": "*", "target_slot": 0, "target_dpi": null, "target_polling_rate_hz": null, "target_lighting": null, "enabled": true, "typo": true}]}"#,
+        r#"{"enabled": true, "restore_default_on_exit": true, "rules": [{"id": "r", "id": "r2", "process_name": "cs2.exe", "display_name": "CS2", "device_id": "*", "target_slot": 0, "target_dpi": null, "target_polling_rate_hz": null, "target_lighting": null, "enabled": true}]}"#,
+        r#"{"enabled": true, "restore_default_on_exit": true, "rules": [{"id": "r", "process_name": "cs2.exe", "display_name": "CS2", "device_id": "*", "target_slot": -1, "target_dpi": null, "target_polling_rate_hz": null, "target_lighting": null, "enabled": true}]}"#,
+        r#"{"enabled": true, "restore_default_on_exit": true, "rules": [{"id": "r", "process_name": "cs2.exe", "display_name": "CS2", "device_id": "*", "target_slot": null, "target_dpi": "bad", "target_polling_rate_hz": null, "target_lighting": null, "enabled": true}]}"#,
+        r#"{"enabled": true, "restore_default_on_exit": true, "rules": [{"id": "r", "process_name": "cs2.exe", "display_name": "CS2", "device_id": "*", "target_slot": null, "target_dpi": {"index": 0, "x": 800, "y": 800, "extra": 1}, "target_polling_rate_hz": null, "target_lighting": null, "enabled": true}]}"#,
+        r#"{"enabled": true, "restore_default_on_exit": true, "rules": [{"id": "r", "process_name": "cs2.exe", "display_name": "CS2", "device_id": "*", "target_slot": null, "target_dpi": {"index": 0, "x": 800, "x": 800, "y": 800}, "target_polling_rate_hz": null, "target_lighting": null, "enabled": true}]}"#,
+        r#"{"enabled": true, "restore_default_on_exit": true, "rules": [{"id": "r", "process_name": "cs2.exe", "display_name": "CS2", "device_id": "*", "target_slot": null, "target_dpi": null, "target_polling_rate_hz": null, "target_lighting": 123, "enabled": true}]}"#,
+        r#"{"enabled": true, "restore_default_on_exit": true, "rules": [{"id": "r", "process_name": "cs2.exe", "display_name": "CS2", "device_id": "*", "target_slot": null, "target_dpi": null, "target_polling_rate_hz": null, "target_lighting": {"zone_id": 0, "brightness": 50, "effect": {"mode": "off"}, "extra": 1}, "enabled": true}]}"#,
+        r##"{"enabled": true, "restore_default_on_exit": true, "rules": [{"id": "r", "process_name": "cs2.exe", "display_name": "CS2", "device_id": "*", "target_slot": null, "target_dpi": null, "target_polling_rate_hz": null, "target_lighting": {"zone_id": 0, "brightness": 50, "effect": {"mode": "off", "color": "#FFFFFF"}}, "enabled": true}]}"##,
+    ];
+    for payload in strict_rejections {
+        assert!(
+            deserialize_auto_switch_config(payload).is_err(),
+            "expected strict JSON rejection for: {payload}"
+        );
+    }
 }
 
 #[test]
@@ -467,6 +577,17 @@ fn file_auto_switch_store_defaults_persists_atomically_and_rejects_corrupt_json(
     invalid.rules[0].process_name = "CS2.EXE".into();
     assert!(matches!(
         store.save_config(&invalid),
+        Err(DomainError::Validation(_))
+    ));
+    assert_eq!(
+        store.load_config().expect("previous valid file intact"),
+        cfg
+    );
+
+    let mut duplicate = cfg.clone();
+    duplicate.rules.push(cs2_rule());
+    assert!(matches!(
+        store.save_config(&duplicate),
         Err(DomainError::Validation(_))
     ));
     assert_eq!(
@@ -502,6 +623,14 @@ fn in_memory_auto_switch_store_injects_failures_and_validates() {
 
     let seeded = InMemoryAutoSwitchStore::with_config(cfg.clone());
     assert_eq!(seeded.current_config(), &cfg);
+
+    let mut duplicate = cfg.clone();
+    duplicate.rules.push(cs2_rule());
+    assert!(matches!(
+        store.save_config(&duplicate),
+        Err(DomainError::Validation(_))
+    ));
+    assert_eq!(store.current_config(), &cfg);
 
     let mut bad = cfg.clone();
     bad.rules[0].target_slot = Some(9);

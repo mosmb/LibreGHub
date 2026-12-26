@@ -46,9 +46,7 @@ impl AutoSwitchStore for InMemoryAutoSwitchStore {
         if let Some(reason) = self.fail_next_save.take() {
             return Err(DomainError::Storage(reason));
         }
-        for rule in &config.rules {
-            rule.validate()?;
-        }
+        config.validate()?;
         self.config = config.clone();
         Ok(())
     }
