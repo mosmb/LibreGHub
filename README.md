@@ -41,7 +41,7 @@ LibreGHub ships in milestones. Features outside the V1 scope wait until the core
 | V1 | LIGHTSYNC RGB lighting | In repo | Hardware verification on Windows pending |
 | V1 | Battery status readout | In repo | Wireless LIGHTSPEED and Bluetooth devices |
 | V1 | G HUB `settings.db` importer | In repo | Read-only local SQLite parser |
-| V1 | Native Windows desktop app and system tray | In repo | Workbench UI, tray popover, `--mock`, and `--render-preview` |
+| V1 | Native Windows desktop app and system tray | In repo | Workbench UI, tray popover, `--mock`, `--minimized`, Start with Windows toggle, USB hot-plug rescan, per-app auto-switch rules, dynamic battery tray badge, and `--render-preview` |
 | V2+ | Headset and microphone EQ / Blue VO!CE | Deferred | Requires a signed Windows APO driver or Equalizer APO bridge |
 | V2+ | Additional peripheral classes | Deferred | Evaluated after V1 ships |
 | Never | Firmware updates and DFU flashing | Out of scope | Excluded permanently for hardware safety |
@@ -153,7 +153,7 @@ LibreGHub uses no GitHub Actions or paid CI minutes. Run all checks locally with
 ./scripts/pr-check.sh
 ```
 
-`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `libreghub-probe --self-test` (all 12 raw-wire virtual HID bus validation scenarios).
+`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `libreghub-probe --self-test` (all 13 raw-wire virtual HID bus validation scenarios).
 
 To run the raw-wire self-test directly (with optional machine-readable JSON):
 

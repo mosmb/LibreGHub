@@ -5,27 +5,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_designsystem::{ColorPalette, DesignTheme};
 use data::{
-    default_ghub_settings_db_path, import_settings_db, import_settings_json, FileBackupStore,
-    InMemoryBackupStore,
+    default_ghub_settings_db_path, import_settings_db, import_settings_json, FileAutoSwitchStore,
+    FileBackupStore, InMemoryAutoSwitchStore, InMemoryBackupStore,
 };
 use domain::{
-    ButtonAction, ButtonMapping, DeviceCapability, DeviceKind, DomainError, DpiConfig, DpiStage,
-    ImportReport, ImportWarning, LightingConfig, LightingEffect, OnboardBackupStore,
-    OnboardProfile, PollingRate, ProfileBackup, RgbColor, SidetoneLevel,
+    normalize_process_name, AppProfileRule, AutoSwitchConfig, AutoSwitchStore, BatteryStatus,
+    ButtonAction, ButtonMapping, ChargingState, DeviceCapability, DeviceKind, DomainError,
+    DpiConfig, DpiStage, ImportReport, ImportWarning, LightingConfig, LightingEffect,
+    OnboardBackupStore, OnboardProfile, PollingRate, ProfileBackup, RgbColor, SidetoneLevel,
 };
-use hid_windows::WindowsHidTransport;
+use hid_windows::{VirtualHidTransport, WindowsHidTransport};
 use hidpp::{
     codec::onboard_profiles::{self, OnboardMode, OnboardProfilesDescription},
     DeviceSession, FeatureId, HidTransport, MockTransport,
 };
 use ui::{
-    AppViewState, BannerSeverity, ControlPanelState, DeviceSummaryView, ImportModalPhase,
-    ImportModalState, SafetyBanner, TrayPopoverView,
+    AppViewState, AutoSwitchViewState, BannerSeverity, ControlPanelState, DeviceSummaryView,
+    ImportModalPhase, ImportModalState, SafetyBanner, TrayPopoverView,
 };
 use win32_shell::{
-    HostMetrics, RenderedFrame, ShellAction, ShellCallbacks, ShellEvent, WindowKind,
+    query_start_with_windows, set_start_with_windows, tray_badge::format_tray_tooltip, HostMetrics,
+    RenderedFrame, ShellAction, ShellCallbacks, ShellEvent, TrayBadgeState, WindowKind,
 };
 
+use crate::selftest::VirtualReceiverFirmware;
+use crate::workbench::canvas::to_shell_color;
 use crate::workbench::layout::{
     default_tkl_key_index, hit_test, HitRegion, HitTarget, MouseZone, DPI_SLIDER_MAX, TKL_KEYS,
 };
@@ -35,13 +39,23 @@ use crate::workbench::renderer;
 enum DeviceBackend {
     Mock(Box<DeviceSession<MockTransport>>),
     Live(Box<DeviceSession<WindowsHidTransport>>),
+    Virtual(Box<DeviceSession<VirtualHidTransport<VirtualReceiverFirmware>>>),
 }
 
 impl DeviceBackend {
+    fn read_battery(&mut self) -> Result<BatteryStatus, DomainError> {
+        match self {
+            Self::Mock(s) => s.read_battery(),
+            Self::Live(s) => s.read_battery(),
+            Self::Virtual(s) => s.read_battery(),
+        }
+    }
+
     fn read_onboard_profile(&mut self, slot: u8) -> Result<(Vec<u8>, OnboardProfile), DomainError> {
         match self {
             Self::Mock(s) => s.read_onboard_profile(slot),
             Self::Live(s) => s.read_onboard_profile(slot),
+            Self::Virtual(s) => s.read_onboard_profile(slot),
         }
     }
 
@@ -54,6 +68,9 @@ impl DeviceBackend {
         match self {
             Self::Mock(s) => s.write_onboard_profile(profile, backup_store, captured_at_epoch_secs),
             Self::Live(s) => s.write_onboard_profile(profile, backup_store, captured_at_epoch_secs),
+            Self::Virtual(s) => {
+                s.write_onboard_profile(profile, backup_store, captured_at_epoch_secs)
+            }
         }
     }
 
@@ -61,6 +78,7 @@ impl DeviceBackend {
         match self {
             Self::Mock(s) => s.set_dpi(stage),
             Self::Live(s) => s.set_dpi(stage),
+            Self::Virtual(s) => s.set_dpi(stage),
         }
     }
 
@@ -68,6 +86,7 @@ impl DeviceBackend {
         match self {
             Self::Mock(s) => s.set_polling_rate(rate),
             Self::Live(s) => s.set_polling_rate(rate),
+            Self::Virtual(s) => s.set_polling_rate(rate),
         }
     }
 
@@ -75,6 +94,7 @@ impl DeviceBackend {
         match self {
             Self::Mock(s) => s.set_sidetone(level),
             Self::Live(s) => s.set_sidetone(level),
+            Self::Virtual(s) => s.set_sidetone(level),
         }
     }
 
@@ -82,6 +102,7 @@ impl DeviceBackend {
         match self {
             Self::Mock(s) => s.set_lighting(config),
             Self::Live(s) => s.set_lighting(config),
+            Self::Virtual(s) => s.set_lighting(config),
         }
     }
 
@@ -89,6 +110,7 @@ impl DeviceBackend {
         match self {
             Self::Mock(s) => s.set_button_mapping(mapping),
             Self::Live(s) => s.set_button_mapping(mapping),
+            Self::Virtual(s) => s.set_button_mapping(mapping),
         }
     }
 
@@ -96,6 +118,7 @@ impl DeviceBackend {
         match self {
             Self::Mock(s) => s.get_current_profile_sector(),
             Self::Live(s) => s.get_current_profile_sector(),
+            Self::Virtual(s) => s.get_current_profile_sector(),
         }
     }
 
@@ -103,6 +126,7 @@ impl DeviceBackend {
         match self {
             Self::Mock(s) => s.set_current_profile_sector(sector),
             Self::Live(s) => s.set_current_profile_sector(sector),
+            Self::Virtual(s) => s.set_current_profile_sector(sector),
         }
     }
 
@@ -110,6 +134,7 @@ impl DeviceBackend {
         match self {
             Self::Mock(s) => s.set_current_dpi_index(index),
             Self::Live(s) => s.set_current_dpi_index(index),
+            Self::Virtual(s) => s.set_current_dpi_index(index),
         }
     }
 
@@ -117,6 +142,7 @@ impl DeviceBackend {
         match self {
             Self::Mock(s) => s.read_onboard_description(),
             Self::Live(s) => s.read_onboard_description(),
+            Self::Virtual(s) => s.read_onboard_description(),
         }
     }
 
@@ -124,6 +150,7 @@ impl DeviceBackend {
         match self {
             Self::Mock(s) => s.get_onboard_mode(),
             Self::Live(s) => s.get_onboard_mode(),
+            Self::Virtual(s) => s.get_onboard_mode(),
         }
     }
 
@@ -131,19 +158,43 @@ impl DeviceBackend {
         match self {
             Self::Mock(s) => s.features().index_of(id).is_some(),
             Self::Live(s) => s.features().index_of(id).is_some(),
+            Self::Virtual(s) => s.features().index_of(id).is_some(),
         }
+    }
+
+    fn has_battery_feature(&self) -> bool {
+        self.has_feature(FeatureId::UNIFIED_BATTERY)
+            || self.has_feature(FeatureId::BATTERY_VOLTAGE)
+            || self.has_feature(FeatureId::BATTERY_STATUS)
+            || self.has_feature(FeatureId::ADC_MEASUREMENT)
     }
 
     fn recorded_mock_requests(&self) -> Option<&[hidpp::HidppPacket]> {
         match self {
             Self::Mock(s) => Some(s.transport().recorded_requests()),
-            Self::Live(_) => None,
+            Self::Live(_) | Self::Virtual(_) => None,
         }
     }
 
     fn clear_mock_requests(&mut self) {
         if let Self::Mock(s) = self {
             s.transport_mut().clear_recorded_requests();
+        }
+    }
+
+    fn virtual_transport(&self) -> Option<&VirtualHidTransport<VirtualReceiverFirmware>> {
+        match self {
+            Self::Virtual(s) => Some(s.transport()),
+            Self::Mock(_) | Self::Live(_) => None,
+        }
+    }
+
+    fn virtual_transport_mut(
+        &mut self,
+    ) -> Option<&mut VirtualHidTransport<VirtualReceiverFirmware>> {
+        match self {
+            Self::Virtual(s) => Some(s.transport_mut()),
+            Self::Mock(_) | Self::Live(_) => None,
         }
     }
 }
@@ -154,11 +205,22 @@ pub struct ManagedDevice {
     pub summary: DeviceSummaryView,
     /// Full editable control panel state for this device.
     pub panel: ControlPanelState,
+    /// Last polled battery telemetry for exact percentage and charging badge reporting.
+    pub battery: Option<BatteryStatus>,
     /// Protocol guard label rendered under the schematic.
     pub protocol_guard_label: String,
     /// Hardware identity pill displayed in the workspace header.
     pub identity_pill: String,
     backend: DeviceBackend,
+}
+
+#[derive(Debug, Clone)]
+struct AutoSwitchBaseline {
+    device_id: String,
+    slot: Option<u8>,
+    dpi: Option<DpiConfig>,
+    polling_rate: Option<PollingRate>,
+    lighting: Vec<LightingConfig>,
 }
 
 /// Drag state for continuous horizontal sliders.
@@ -195,6 +257,20 @@ pub struct WorkbenchController {
     pub is_mock: bool,
     /// Whether to draw simulated window caption glyphs (for headless PNG previews).
     pub draw_caption_buttons: bool,
+    /// Persisted per-application auto-switch configuration and rule list.
+    pub auto_switch_config: AutoSwitchConfig,
+    /// Most recently observed foreground executable basename.
+    pub foreground_process: Option<String>,
+    /// Identifier of the currently active matched auto-switch rule.
+    pub active_auto_rule_id: Option<String>,
+    /// Whether LibreGHub is configured to start minimized with Windows.
+    pub start_with_windows: bool,
+    /// Auto-switch configuration persistence store.
+    auto_switch_store: Box<dyn AutoSwitchStore>,
+    /// Full set of currently applied auto-switch rules for exact dedup.
+    active_matched_rules: Vec<AppProfileRule>,
+    /// Pre-switch hardware state captured lazily per targeted device.
+    pre_switch_baselines: Vec<AutoSwitchBaseline>,
     /// Backup storage enforcing pre-write snapshots.
     backup_store: Box<dyn OnboardBackupStore>,
     /// Last rendered hit regions for the main window.
@@ -210,6 +286,8 @@ impl WorkbenchController {
     #[must_use]
     pub fn new_mock() -> Self {
         let theme = DesignTheme::dark_default();
+        let auto_switch_config = seed_mock_auto_switch_config();
+        let auto_switch_store = InMemoryAutoSwitchStore::with_config(auto_switch_config.clone());
         let mut controller = Self {
             theme,
             devices: Vec::new(),
@@ -223,6 +301,13 @@ impl WorkbenchController {
             animation_phase: 0.25,
             is_mock: true,
             draw_caption_buttons: false,
+            auto_switch_config,
+            foreground_process: None,
+            active_auto_rule_id: None,
+            start_with_windows: false,
+            auto_switch_store: Box::new(auto_switch_store),
+            active_matched_rules: Vec::new(),
+            pre_switch_baselines: Vec::new(),
             backup_store: Box::new(InMemoryBackupStore::new()),
             main_hits: Vec::new(),
             popover_hits: Vec::new(),
@@ -236,7 +321,11 @@ impl WorkbenchController {
     #[must_use]
     pub fn new_live() -> Self {
         let theme = DesignTheme::dark_default();
-        let backup_dir = resolve_backup_dir();
+        let app_data_dir = resolve_app_data_dir();
+        let backup_dir = app_data_dir.join("backups");
+        let auto_switch_store =
+            FileAutoSwitchStore::new(app_data_dir.join("auto_switch_rules.json"));
+        let auto_switch_config = auto_switch_store.load_config().unwrap_or_default();
         let default_import = default_ghub_settings_db_path().map_or_else(
             || r"%LOCALAPPDATA%\LGHUB\settings.db".to_string(),
             |p| p.display().to_string(),
@@ -255,6 +344,13 @@ impl WorkbenchController {
             animation_phase: 0.0,
             is_mock: false,
             draw_caption_buttons: false,
+            auto_switch_config,
+            foreground_process: None,
+            active_auto_rule_id: None,
+            start_with_windows: query_start_with_windows(),
+            auto_switch_store: Box::new(auto_switch_store),
+            active_matched_rules: Vec::new(),
+            pre_switch_baselines: Vec::new(),
             backup_store: Box::new(FileBackupStore::new(backup_dir)),
             main_hits: Vec::new(),
             popover_hits: Vec::new(),
@@ -295,6 +391,7 @@ impl WorkbenchController {
         self.devices.push(ManagedDevice {
             summary: mouse_summary,
             panel: mouse_panel,
+            battery: mouse_battery,
             protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
             identity_pill: format!("USB VID:PID {}", mouse_info.usb_id),
             backend: DeviceBackend::Mock(Box::new(mouse_session)),
@@ -346,6 +443,7 @@ impl WorkbenchController {
         self.devices.push(ManagedDevice {
             summary: kb_summary,
             panel: kb_panel,
+            battery: kb_battery,
             protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
             identity_pill: format!("USB VID:PID {}", kb_info.usb_id),
             backend: DeviceBackend::Mock(Box::new(kb_session)),
@@ -353,6 +451,7 @@ impl WorkbenchController {
 
         let mut hs_session = DeviceSession::new(MockTransport::g_pro_x_headset());
         let _ = hs_session.discover();
+        let hs_battery = hs_session.read_battery().ok();
         let hs_sidetone = hs_session
             .read_sidetone()
             .ok()
@@ -366,12 +465,17 @@ impl WorkbenchController {
             hs_session.read_only_reason().map(str::to_string),
             &self.theme,
         );
-        let hs_summary =
-            DeviceSummaryView::from_device(&hs_info, None, hs_session.is_read_only(), &self.theme)
-                .with_sidetone(hs_sidetone);
+        let hs_summary = DeviceSummaryView::from_device(
+            &hs_info,
+            hs_battery,
+            hs_session.is_read_only(),
+            &self.theme,
+        )
+        .with_sidetone(hs_sidetone);
         self.devices.push(ManagedDevice {
             summary: hs_summary,
             panel: hs_panel,
+            battery: hs_battery,
             protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
             identity_pill: format!("USB VID:PID {}", hs_info.usb_id),
             backend: DeviceBackend::Mock(Box::new(hs_session)),
@@ -388,6 +492,305 @@ impl WorkbenchController {
         self.devices.push(managed);
         if self.selected_device_id.is_none() {
             self.selected_device_id = self.devices.first().map(|d| d.summary.id.clone());
+        }
+    }
+
+    pub(crate) fn add_hydrated_virtual_session(
+        &mut self,
+        session: DeviceSession<VirtualHidTransport<VirtualReceiverFirmware>>,
+    ) {
+        let managed = build_managed_device_from_session(session, &self.devices, &self.theme, |s| {
+            DeviceBackend::Virtual(Box::new(s))
+        });
+        self.devices.push(managed);
+        if self.selected_device_id.is_none() {
+            self.selected_device_id = self.devices.first().map(|d| d.summary.id.clone());
+        }
+    }
+
+    pub(crate) fn virtual_transport(
+        &self,
+        device_id: &str,
+    ) -> Option<&VirtualHidTransport<VirtualReceiverFirmware>> {
+        self.devices
+            .iter()
+            .find(|d| d.summary.id == device_id)
+            .and_then(|d| d.backend.virtual_transport())
+    }
+
+    pub(crate) fn virtual_transport_mut(
+        &mut self,
+        device_id: &str,
+    ) -> Option<&mut VirtualHidTransport<VirtualReceiverFirmware>> {
+        self.devices
+            .iter_mut()
+            .find(|d| d.summary.id == device_id)
+            .and_then(|d| d.backend.virtual_transport_mut())
+    }
+
+    /// Replaces the backing auto-switch persistence store.
+    pub fn set_auto_switch_store(&mut self, store: Box<dyn AutoSwitchStore>) {
+        self.auto_switch_store = store;
+    }
+
+    /// Replaces the mock battery reading on a device for deterministic refresh tests.
+    pub fn set_mock_battery_status(&mut self, device_id: &str, status: Option<BatteryStatus>) {
+        if let Some(dev) = self.devices.iter_mut().find(|d| d.summary.id == device_id) {
+            if let DeviceBackend::Mock(session) = &mut dev.backend {
+                session.transport_mut().state_mut().battery = status;
+                session.transport_mut().state_mut().battery_voltage_mv = None;
+            }
+        }
+    }
+
+    /// Returns the view model for the Automation & Startup card.
+    #[must_use]
+    pub fn auto_switch_view_state(&self) -> AutoSwitchViewState {
+        AutoSwitchViewState::from_config(
+            &self.auto_switch_config,
+            self.foreground_process.as_deref(),
+            self.active_auto_rule_id.as_deref(),
+            self.start_with_windows,
+            &self.theme,
+        )
+    }
+
+    /// Enables or disables automatic per-app profile switching and persists the change.
+    pub fn set_auto_switch_enabled(&mut self, enabled: bool) {
+        self.auto_switch_config.enabled = enabled;
+        self.persist_auto_switch_config();
+        if !enabled {
+            let had_active = self.active_auto_rule_id.take().is_some()
+                || !self.active_matched_rules.is_empty()
+                || !self.pre_switch_baselines.is_empty();
+            self.active_matched_rules.clear();
+            if had_active {
+                if self.auto_switch_config.restore_default_on_exit {
+                    self.restore_all_baselines();
+                } else {
+                    self.pre_switch_baselines.clear();
+                }
+            }
+        } else if self.foreground_process.is_some() {
+            let _ = self.evaluate_auto_switch();
+        }
+    }
+
+    /// Validates, inserts or updates an auto-switch rule, persists it, and re-evaluates.
+    pub fn upsert_auto_switch_rule(&mut self, rule: AppProfileRule) -> Result<(), DomainError> {
+        self.auto_switch_config.upsert_rule(rule)?;
+        self.persist_auto_switch_config();
+        let _ = self.evaluate_auto_switch();
+        Ok(())
+    }
+
+    /// Toggles an auto-switch rule's `enabled` state, persists it, and re-evaluates.
+    pub fn toggle_auto_switch_rule(&mut self, id: &str) -> bool {
+        if !self.auto_switch_config.toggle_rule(id) {
+            return false;
+        }
+        self.persist_auto_switch_config();
+        let _ = self.evaluate_auto_switch();
+        true
+    }
+
+    /// Removes an auto-switch rule by ID, persists it, and re-evaluates.
+    pub fn remove_auto_switch_rule(&mut self, id: &str) -> bool {
+        if !self.auto_switch_config.remove_rule(id) {
+            return false;
+        }
+        self.persist_auto_switch_config();
+        let _ = self.evaluate_auto_switch();
+        true
+    }
+
+    /// Toggles `Start with Windows` via the Win32 Run key on live sessions or directly in mock mode.
+    pub fn toggle_start_with_windows(&mut self) {
+        let next = !self.start_with_windows;
+        if self.is_mock {
+            self.start_with_windows = next;
+            return;
+        }
+        match set_start_with_windows(next) {
+            Ok(()) => self.start_with_windows = next,
+            Err(msg) => {
+                let danger = self.theme.colors.danger;
+                if let Some(dev) = self.active_device_mut() {
+                    if !dev.panel.is_read_only {
+                        dev.panel.safety_banner = Some(SafetyBanner {
+                            severity: BannerSeverity::Error,
+                            title: "Startup setting failed".to_string(),
+                            detail: msg,
+                            accent_color: danger,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Polls live battery status across all battery-capable devices, returning `true` if any changed.
+    pub fn refresh_live_batteries(&mut self) -> bool {
+        let theme = self.theme;
+        let mut changed = false;
+        for dev in &mut self.devices {
+            if !dev.backend.has_battery_feature() {
+                continue;
+            }
+            if let Ok(status) = dev.backend.read_battery() {
+                if dev.battery != Some(status) {
+                    dev.battery = Some(status);
+                    apply_battery_to_summary(&mut dev.summary, status, &theme);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Evaluates auto-switch rules against `foreground_process`, with dedup, restore, and read-only guards.
+    pub fn evaluate_auto_switch(&mut self) -> bool {
+        if !self.auto_switch_config.enabled {
+            return false;
+        }
+        let matched: Vec<AppProfileRule> = self
+            .foreground_process
+            .as_deref()
+            .map(|proc_name| {
+                self.auto_switch_config
+                    .matching_rules_for_process(proc_name)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !matched.is_empty() {
+            if self.active_matched_rules == matched {
+                return false;
+            }
+            let targeted_ids: Vec<String> = self
+                .devices
+                .iter()
+                .filter(|dev| {
+                    !dev.panel.is_read_only
+                        && !dev.summary.is_read_only
+                        && matched
+                            .iter()
+                            .any(|rule| rule.device_id == "*" || rule.device_id == dev.summary.id)
+                })
+                .map(|dev| dev.summary.id.clone())
+                .collect();
+
+            if !self.pre_switch_baselines.is_empty() {
+                let theme = self.theme;
+                if self.auto_switch_config.restore_default_on_exit {
+                    for baseline in &self.pre_switch_baselines {
+                        if let Some(dev) = self
+                            .devices
+                            .iter_mut()
+                            .find(|d| d.summary.id == baseline.device_id)
+                        {
+                            if !dev.panel.is_read_only && !dev.summary.is_read_only {
+                                restore_device_baseline(dev, baseline, &theme);
+                            }
+                        }
+                    }
+                }
+                self.pre_switch_baselines
+                    .retain(|baseline| targeted_ids.contains(&baseline.device_id));
+            }
+
+            self.capture_missing_baselines(&targeted_ids);
+
+            let theme = self.theme;
+            for rule in &matched {
+                for dev in &mut self.devices {
+                    if rule.device_id != "*" && dev.summary.id != rule.device_id {
+                        continue;
+                    }
+                    if dev.panel.is_read_only || dev.summary.is_read_only {
+                        continue;
+                    }
+                    apply_rule_to_device(dev, rule, &theme);
+                }
+            }
+            self.active_auto_rule_id = matched.first().map(|rule| rule.id.clone());
+            self.active_matched_rules = matched;
+            return true;
+        }
+
+        let had_active = self.active_auto_rule_id.take().is_some()
+            || !self.active_matched_rules.is_empty()
+            || !self.pre_switch_baselines.is_empty();
+        self.active_matched_rules.clear();
+        if had_active {
+            if self.auto_switch_config.restore_default_on_exit {
+                self.restore_all_baselines();
+            } else {
+                self.pre_switch_baselines.clear();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn persist_auto_switch_config(&mut self) {
+        let danger = self.theme.colors.danger;
+        if let Err(err) = self.auto_switch_store.save_config(&self.auto_switch_config) {
+            if let Some(dev) = self.active_device_mut() {
+                if !dev.panel.is_read_only {
+                    dev.panel.safety_banner = Some(SafetyBanner {
+                        severity: BannerSeverity::Error,
+                        title: "Auto-switch save failed".to_string(),
+                        detail: err.to_string(),
+                        accent_color: danger,
+                    });
+                }
+            }
+        }
+    }
+
+    fn capture_missing_baselines(&mut self, targeted_ids: &[String]) {
+        for dev in &self.devices {
+            if !targeted_ids.iter().any(|id| id == &dev.summary.id) {
+                continue;
+            }
+            if dev.panel.is_read_only || dev.summary.is_read_only {
+                continue;
+            }
+            if self
+                .pre_switch_baselines
+                .iter()
+                .any(|b| b.device_id == dev.summary.id)
+            {
+                continue;
+            }
+            self.pre_switch_baselines.push(AutoSwitchBaseline {
+                device_id: dev.summary.id.clone(),
+                slot: Some(dev.panel.active_slot),
+                dpi: dev.panel.dpi.clone(),
+                polling_rate: dev.panel.polling_rate,
+                lighting: dev.panel.lighting.clone(),
+            });
+        }
+    }
+
+    fn restore_all_baselines(&mut self) {
+        let baselines = std::mem::take(&mut self.pre_switch_baselines);
+        let theme = self.theme;
+        for baseline in baselines {
+            let Some(dev) = self
+                .devices
+                .iter_mut()
+                .find(|d| d.summary.id == baseline.device_id)
+            else {
+                continue;
+            };
+            if dev.panel.is_read_only || dev.summary.is_read_only {
+                continue;
+            }
+            restore_device_baseline(dev, &baseline, &theme);
         }
     }
 
@@ -1152,6 +1555,18 @@ impl WorkbenchController {
                 ShellAction::ShowMain
             }
             HitTarget::TrayQuit => ShellAction::Quit,
+            HitTarget::ToggleAutoSwitch => {
+                self.set_auto_switch_enabled(!self.auto_switch_config.enabled);
+                ShellAction::Redraw
+            }
+            HitTarget::ToggleAutoSwitchRule(id) => {
+                let _ = self.toggle_auto_switch_rule(&id);
+                ShellAction::Redraw
+            }
+            HitTarget::ToggleStartWithWindows => {
+                self.toggle_start_with_windows();
+                ShellAction::Redraw
+            }
         }
     }
 
@@ -1319,8 +1734,117 @@ impl ShellCallbacks for WorkbenchController {
                 }
             }
             ShellEvent::FocusLostPopover => ShellAction::HidePopover,
-            _ => ShellAction::None,
+            ShellEvent::ForegroundAppChanged { process_name } => {
+                self.foreground_process =
+                    process_name.and_then(|raw| normalize_process_name(&raw).ok());
+                let _ = self.evaluate_auto_switch();
+                ShellAction::Redraw
+            }
+            ShellEvent::UsbTopologyChanged => {
+                if !self.is_mock {
+                    let prev_selected = self.selected_device_id.clone();
+                    self.rescan_live_devices();
+                    if let Some(prev_id) = prev_selected {
+                        if self.devices.iter().any(|d| d.summary.id == prev_id) {
+                            self.selected_device_id = Some(prev_id);
+                        }
+                    }
+                    self.pre_switch_baselines.retain(|baseline| {
+                        self.devices
+                            .iter()
+                            .any(|d| d.summary.id == baseline.device_id)
+                    });
+                    self.active_matched_rules.clear();
+                    self.active_auto_rule_id = None;
+                    let _ = self.evaluate_auto_switch();
+                }
+                ShellAction::Redraw
+            }
+            ShellEvent::BatteryRefreshTick => {
+                if self.refresh_live_batteries() {
+                    ShellAction::Redraw
+                } else {
+                    ShellAction::None
+                }
+            }
+            ShellEvent::TrayMenuToggleStartup => {
+                self.toggle_start_with_windows();
+                ShellAction::Redraw
+            }
+            ShellEvent::Wheel {
+                window: WindowKind::TrayPopover,
+                ..
+            }
+            | ShellEvent::KeyDown { .. } => ShellAction::None,
         }
+    }
+
+    fn tray_badge_state(&self) -> TrayBadgeState {
+        let primary = self
+            .devices
+            .iter()
+            .filter_map(|d| d.battery)
+            .min_by_key(|b| b.percentage);
+        let battery_percent = primary.map(|b| b.percentage);
+        let is_charging = primary.is_some_and(|b| {
+            matches!(
+                b.charging_state,
+                ChargingState::Charging | ChargingState::AlmostFull | ChargingState::SlowRecharge
+            )
+        });
+        let accent_token = if is_charging {
+            self.theme.colors.accent
+        } else if let Some(pct) = battery_percent {
+            if pct <= 15 {
+                self.theme.colors.danger
+            } else if pct <= 30 {
+                self.theme.colors.warning
+            } else {
+                self.theme.colors.success
+            }
+        } else {
+            self.theme.colors.accent
+        };
+        let raw_tooltip = if self.devices.is_empty() {
+            "LibreGHub · No devices connected".to_string()
+        } else {
+            let mut segments = Vec::new();
+            for dev in &self.devices {
+                if let Some(bat) = dev.battery {
+                    let short = dev
+                        .summary
+                        .name
+                        .strip_prefix("Logitech ")
+                        .unwrap_or(&dev.summary.name);
+                    if matches!(
+                        bat.charging_state,
+                        ChargingState::Charging
+                            | ChargingState::AlmostFull
+                            | ChargingState::SlowRecharge
+                    ) {
+                        segments.push(format!(" · {short} {}% (charging)", bat.percentage));
+                    } else {
+                        segments.push(format!(" · {short} {}%", bat.percentage));
+                    }
+                }
+            }
+            if segments.is_empty() {
+                format!("LibreGHub · {} device(s)", self.devices.len())
+            } else {
+                format!("LibreGHub{}", segments.join(""))
+            }
+        };
+        TrayBadgeState {
+            battery_percent,
+            is_charging,
+            is_read_only: self.has_any_read_only(),
+            accent_color: to_shell_color(accent_token),
+            tooltip: format_tray_tooltip(&raw_tooltip),
+        }
+    }
+
+    fn startup_enabled(&self) -> bool {
+        self.start_with_windows
     }
 
     fn file_selected(&mut self, path: Option<String>) -> ShellAction {
@@ -1722,6 +2246,7 @@ fn build_managed_device_from_session<T: HidTransport>(
     ManagedDevice {
         summary,
         panel,
+        battery,
         protocol_guard_label,
         identity_pill,
         backend: wrap_backend(session),
@@ -1755,13 +2280,216 @@ fn extract_feature_hex(reason: &str) -> Option<&str> {
     None
 }
 
-fn resolve_backup_dir() -> PathBuf {
+fn resolve_app_data_dir() -> PathBuf {
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local_app_data)
-            .join("LibreGHub")
-            .join("backups");
+        return PathBuf::from(local_app_data).join("LibreGHub");
     }
-    PathBuf::from("libreghub-backups")
+    PathBuf::from("libreghub-data")
+}
+
+fn seed_mock_auto_switch_config() -> AutoSwitchConfig {
+    let mut config = AutoSwitchConfig::default();
+    if let Ok(cs2) = AppProfileRule::new(
+        "cs2",
+        "cs2.exe",
+        "Counter-Strike 2",
+        "g-pro-x-lightspeed",
+        Some(1),
+        DpiStage::symmetric(1, 400).ok(),
+        Some(PollingRate::Hz2000),
+        None,
+        true,
+    ) {
+        let _ = config.upsert_rule(cs2);
+    }
+    if let Ok(vscode) = AppProfileRule::new(
+        "vscode",
+        "code.exe",
+        "VS Code",
+        "g-pro-x-lightspeed",
+        Some(0),
+        DpiStage::symmetric(1, 800).ok(),
+        Some(PollingRate::Hz1000),
+        None,
+        true,
+    ) {
+        let _ = config.upsert_rule(vscode);
+    }
+    config
+}
+
+fn apply_battery_to_summary(
+    summary: &mut DeviceSummaryView,
+    status: BatteryStatus,
+    theme: &DesignTheme,
+) {
+    let label = match status.charging_state {
+        ChargingState::Discharging => format!("{}%", status.percentage),
+        ChargingState::Charging | ChargingState::SlowRecharge => {
+            format!("{}% · Charging", status.percentage)
+        }
+        ChargingState::AlmostFull => format!("{}% · Almost full", status.percentage),
+        ChargingState::Full => format!("{}% · Full", status.percentage),
+        ChargingState::Error => format!("{}% · Fault", status.percentage),
+    };
+    let color = if status.percentage <= 15 {
+        theme.colors.danger
+    } else if status.percentage <= 30 {
+        theme.colors.warning
+    } else {
+        theme.colors.success
+    };
+    summary.battery_percentage = Some(status.percentage);
+    summary.battery_label = Some(label.clone());
+    summary.battery_color = Some(color);
+    if !summary.is_read_only {
+        summary.metric_label = label;
+        summary.status_color = color;
+    }
+}
+
+fn apply_stage_to_panel(dev: &mut ManagedDevice, stage: DpiStage) -> bool {
+    let next_cfg = if let Some(mut cfg) = dev.panel.dpi.clone() {
+        if let Some(existing) = cfg.stages.iter_mut().find(|s| s.index == stage.index) {
+            *existing = stage;
+        } else {
+            cfg.stages.push(stage);
+        }
+        cfg.active_stage = stage.index;
+        DpiConfig::new(cfg.active_stage, cfg.stages)
+    } else {
+        DpiConfig::new(stage.index, vec![stage])
+    };
+    match next_cfg {
+        Ok(cfg) => dev.panel.set_dpi(cfg).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn set_auto_switch_error_banner(
+    dev: &mut ManagedDevice,
+    title: &str,
+    err: &DomainError,
+    theme: &DesignTheme,
+) {
+    if !dev.panel.is_read_only {
+        dev.panel.safety_banner = Some(SafetyBanner {
+            severity: BannerSeverity::Error,
+            title: title.to_string(),
+            detail: err.to_string(),
+            accent_color: theme.colors.danger,
+        });
+    }
+}
+
+fn apply_rule_to_device(dev: &mut ManagedDevice, rule: &AppProfileRule, theme: &DesignTheme) {
+    if dev.panel.is_read_only || dev.summary.is_read_only {
+        return;
+    }
+    let was_dirty = dev.panel.is_dirty;
+    let has_dpi = dev.backend.has_feature(FeatureId::EXTENDED_ADJUSTABLE_DPI)
+        || dev.backend.has_feature(FeatureId::ADJUSTABLE_DPI);
+    let has_rate = dev.backend.has_feature(FeatureId::EXTENDED_REPORT_RATE)
+        || dev.backend.has_feature(FeatureId::REPORT_RATE);
+    let has_lighting = dev.backend.has_feature(FeatureId::RGB_EFFECTS)
+        || dev.backend.has_feature(FeatureId::COLOR_LEDS);
+
+    if let Some(slot) = rule.target_slot {
+        if dev.panel.select_slot(slot).is_ok() {
+            let _ = sync_selected_slot(dev, slot, theme);
+        }
+    }
+    if let Some(stage) = rule.target_dpi {
+        if apply_stage_to_panel(dev, stage) && has_dpi {
+            if let Err(err) = dev.backend.set_dpi(stage) {
+                set_auto_switch_error_banner(dev, "Auto-switch DPI failed", &err, theme);
+            }
+        }
+    }
+    if let Some(rate) = rule.target_polling_rate {
+        if dev.panel.set_polling_rate(rate).is_ok() && has_rate {
+            if let Err(err) = dev.backend.set_polling_rate(rate) {
+                set_auto_switch_error_banner(dev, "Auto-switch polling failed", &err, theme);
+            }
+        }
+    }
+    if let Some(cfg) = rule.target_lighting {
+        if dev.panel.set_lighting(vec![cfg]).is_ok() && has_lighting {
+            if let Err(err) = dev.backend.set_lighting(&cfg) {
+                set_auto_switch_error_banner(dev, "Auto-switch lighting failed", &err, theme);
+            }
+        }
+    }
+    if !was_dirty {
+        dev.panel.sync_committed_snapshot();
+    }
+}
+
+fn restore_device_baseline(
+    dev: &mut ManagedDevice,
+    baseline: &AutoSwitchBaseline,
+    theme: &DesignTheme,
+) {
+    if dev.panel.is_read_only || dev.summary.is_read_only {
+        return;
+    }
+    let was_dirty = dev.panel.is_dirty;
+    let has_dpi = dev.backend.has_feature(FeatureId::EXTENDED_ADJUSTABLE_DPI)
+        || dev.backend.has_feature(FeatureId::ADJUSTABLE_DPI);
+    let has_rate = dev.backend.has_feature(FeatureId::EXTENDED_REPORT_RATE)
+        || dev.backend.has_feature(FeatureId::REPORT_RATE);
+    let has_lighting = dev.backend.has_feature(FeatureId::RGB_EFFECTS)
+        || dev.backend.has_feature(FeatureId::COLOR_LEDS);
+
+    if let Some(slot) = baseline.slot {
+        if dev.panel.select_slot(slot).is_ok() {
+            let _ = sync_selected_slot(dev, slot, theme);
+        }
+    }
+    if let Some(dpi_cfg) = &baseline.dpi {
+        if dev.panel.set_dpi(dpi_cfg.clone()).is_ok() && has_dpi {
+            if let Some(stage) = dpi_cfg.current() {
+                if let Err(err) = dev.backend.set_dpi(stage) {
+                    set_auto_switch_error_banner(
+                        dev,
+                        "Auto-switch DPI restore failed",
+                        &err,
+                        theme,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(rate) = baseline.polling_rate {
+        if dev.panel.set_polling_rate(rate).is_ok() && has_rate {
+            if let Err(err) = dev.backend.set_polling_rate(rate) {
+                set_auto_switch_error_banner(
+                    dev,
+                    "Auto-switch polling restore failed",
+                    &err,
+                    theme,
+                );
+            }
+        }
+    }
+    if !baseline.lighting.is_empty()
+        && dev.panel.set_lighting(baseline.lighting.clone()).is_ok()
+        && has_lighting
+    {
+        for cfg in &baseline.lighting {
+            if let Err(err) = dev.backend.set_lighting(cfg) {
+                set_auto_switch_error_banner(
+                    dev,
+                    "Auto-switch lighting restore failed",
+                    &err,
+                    theme,
+                );
+            }
+        }
+    }
+    if !was_dirty {
+        dev.panel.sync_committed_snapshot();
+    }
 }
 
 fn now_epoch_secs() -> u64 {

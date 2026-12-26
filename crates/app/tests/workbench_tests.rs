@@ -793,3 +793,523 @@ fn repeated_sidetone_drag_at_same_percent_emits_single_write() {
         .count();
     assert_eq!(write_count, 1);
 }
+
+#[test]
+fn foreground_auto_switch_deduplicates_restores_and_blocks_read_only() {
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+    controller.add_hydrated_mock_session(DeviceSession::new(MockTransport::g_pro_x_lightspeed()));
+    controller
+        .add_hydrated_mock_session(DeviceSession::new(MockTransport::g915_x_lightspeed_tkl()));
+    controller.select_device("g-pro-x-lightspeed");
+
+    let baseline_rate = controller
+        .active_device()
+        .expect("mouse active")
+        .panel
+        .polling_rate;
+    let baseline_slot = controller
+        .active_device()
+        .expect("mouse active")
+        .panel
+        .active_slot;
+
+    controller.clear_mock_recorded_requests("g-pro-x-lightspeed");
+    let _ = controller.handle_event(ShellEvent::ForegroundAppChanged {
+        process_name: Some(r"C:\Steam\cs2.exe".to_string()),
+    });
+    assert_eq!(controller.active_auto_rule_id.as_deref(), Some("cs2"));
+    assert_eq!(controller.foreground_process.as_deref(), Some("cs2.exe"));
+    let tx_after_match = controller
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .expect("mouse requests")
+        .len();
+    assert!(tx_after_match > 0);
+    assert!(
+        !controller
+            .active_device()
+            .expect("mouse active")
+            .panel
+            .is_dirty
+    );
+
+    let _ = controller.handle_event(ShellEvent::ForegroundAppChanged {
+        process_name: Some("CS2.EXE".to_string()),
+    });
+    let tx_after_dup = controller
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .expect("mouse requests")
+        .len();
+    assert_eq!(tx_after_dup, tx_after_match);
+
+    let _ = controller.handle_event(ShellEvent::ForegroundAppChanged {
+        process_name: Some("explorer.exe".to_string()),
+    });
+    assert!(controller.active_auto_rule_id.is_none());
+    assert_eq!(
+        controller
+            .active_device()
+            .expect("mouse active")
+            .panel
+            .polling_rate,
+        baseline_rate
+    );
+    assert_eq!(
+        controller
+            .active_device()
+            .expect("mouse active")
+            .panel
+            .active_slot,
+        baseline_slot
+    );
+
+    controller.lock_active_read_only("locked for safety test");
+    controller.clear_mock_recorded_requests("g-pro-x-lightspeed");
+    let _ = controller.handle_event(ShellEvent::ForegroundAppChanged {
+        process_name: Some("cs2.exe".to_string()),
+    });
+    assert!(controller
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .expect("mouse requests")
+        .is_empty());
+}
+
+#[test]
+fn battery_refresh_tick_updates_summary_and_tray_badge_picks_lowest_battery() {
+    use domain::{BatteryStatus, ChargingState};
+    use win32_shell::ShellAction;
+
+    let mut controller = WorkbenchController::new_mock();
+    assert_eq!(
+        controller.handle_event(ShellEvent::BatteryRefreshTick),
+        ShellAction::None
+    );
+
+    let low = BatteryStatus {
+        percentage: 12,
+        next_percentage: None,
+        charging_state: ChargingState::Discharging,
+    };
+    controller.set_mock_battery_status("g915-x-lightspeed-tkl", Some(low));
+
+    assert_eq!(
+        controller.handle_event(ShellEvent::BatteryRefreshTick),
+        ShellAction::Redraw
+    );
+    let kb = controller
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g915-x-lightspeed-tkl")
+        .expect("keyboard present");
+    assert_eq!(kb.summary.battery_percentage, Some(12));
+    assert_eq!(kb.summary.metric_label, "12%");
+
+    let badge = controller.tray_badge_state();
+    assert_eq!(badge.battery_percent, Some(12));
+    assert!(!badge.is_charging);
+    assert_eq!(
+        badge.accent_color,
+        app::workbench::canvas::to_shell_color(controller.theme.colors.danger)
+    );
+    assert!(badge.tooltip.contains("12%"));
+
+    let charging = BatteryStatus {
+        percentage: 10,
+        next_percentage: None,
+        charging_state: ChargingState::Charging,
+    };
+    controller.set_mock_battery_status("g915-x-lightspeed-tkl", Some(charging));
+    assert_eq!(
+        controller.handle_event(ShellEvent::BatteryRefreshTick),
+        ShellAction::Redraw
+    );
+    let charging_badge = controller.tray_badge_state();
+    assert_eq!(charging_badge.battery_percent, Some(10));
+    assert!(charging_badge.is_charging);
+    assert!(charging_badge.tooltip.contains("(charging)"));
+}
+
+#[test]
+fn automation_card_hits_and_startup_menu_toggle_state() {
+    let mut controller = WorkbenchController::new_mock();
+    assert!(!controller.startup_enabled());
+    assert!(controller.auto_switch_config.enabled);
+
+    let _ = controller.handle_event(ShellEvent::TrayMenuToggleStartup);
+    assert!(controller.startup_enabled());
+
+    controller.controls_scroll_y = 320.0;
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (_frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    let _ = controller.render_main(1040, 680, metrics);
+
+    let master_rect = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::ToggleAutoSwitch => Some(r.rect),
+            _ => None,
+        })
+        .expect("ToggleAutoSwitch hit region");
+    let rule_rect = hits
+        .iter()
+        .find_map(|r| match &r.target {
+            app::workbench::HitTarget::ToggleAutoSwitchRule(id) if id == "cs2" => Some(r.rect),
+            _ => None,
+        })
+        .expect("ToggleAutoSwitchRule(cs2) hit region");
+    let startup_rect = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::ToggleStartWithWindows => Some(r.rect),
+            _ => None,
+        })
+        .expect("ToggleStartWithWindows hit region");
+
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: master_rect.x + master_rect.w * 0.5,
+        y: master_rect.y + master_rect.h * 0.5,
+    });
+    assert!(!controller.auto_switch_config.enabled);
+
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: rule_rect.x + rule_rect.w * 0.5,
+        y: rule_rect.y + rule_rect.h * 0.5,
+    });
+    assert!(
+        !controller
+            .auto_switch_config
+            .rules
+            .iter()
+            .find(|r| r.id == "cs2")
+            .expect("cs2 rule")
+            .enabled
+    );
+
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: startup_rect.x + startup_rect.w * 0.5,
+        y: startup_rect.y + startup_rect.h * 0.5,
+    });
+    assert!(!controller.startup_enabled());
+}
+
+#[test]
+fn game_a_to_game_b_transition_restores_dropped_device_and_tracks_second_rule_edits() {
+    use domain::AppProfileRule;
+
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+    controller.add_hydrated_mock_session(DeviceSession::new(MockTransport::g_pro_x_lightspeed()));
+    controller
+        .add_hydrated_mock_session(DeviceSession::new(MockTransport::g915_x_lightspeed_tkl()));
+    controller.auto_switch_config.rules.clear();
+
+    let kb_baseline_lighting = controller
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g915-x-lightspeed-tkl")
+        .expect("keyboard")
+        .panel
+        .lighting
+        .clone();
+    let mouse_baseline_rate = controller
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g-pro-x-lightspeed")
+        .expect("mouse")
+        .panel
+        .polling_rate;
+
+    let game_a_lighting = LightingConfig::new(
+        0,
+        LightingEffect::Static {
+            color: RgbColor::new(255, 0, 80),
+        },
+        90,
+    )
+    .expect("valid game a lighting");
+    let game_a_alt_lighting = LightingConfig::new(
+        0,
+        LightingEffect::Static {
+            color: RgbColor::new(0, 255, 128),
+        },
+        45,
+    )
+    .expect("valid game a alt lighting");
+
+    controller
+        .upsert_auto_switch_rule(
+            AppProfileRule::new(
+                "game-a-mouse",
+                "gamea.exe",
+                "Game A Mouse",
+                "g-pro-x-lightspeed",
+                None,
+                None,
+                Some(PollingRate::Hz4000),
+                None,
+                true,
+            )
+            .expect("rule"),
+        )
+        .expect("upsert");
+    controller
+        .upsert_auto_switch_rule(
+            AppProfileRule::new(
+                "game-a-kb",
+                "gamea.exe",
+                "Game A KB",
+                "g915-x-lightspeed-tkl",
+                None,
+                None,
+                None,
+                Some(game_a_lighting),
+                true,
+            )
+            .expect("rule"),
+        )
+        .expect("upsert");
+    controller
+        .upsert_auto_switch_rule(
+            AppProfileRule::new(
+                "game-b-mouse",
+                "gameb.exe",
+                "Game B Mouse",
+                "g-pro-x-lightspeed",
+                None,
+                None,
+                Some(PollingRate::Hz2000),
+                None,
+                true,
+            )
+            .expect("rule"),
+        )
+        .expect("upsert");
+
+    let _ = controller.handle_event(ShellEvent::ForegroundAppChanged {
+        process_name: Some("gamea.exe".to_string()),
+    });
+    assert_eq!(
+        controller.active_auto_rule_id.as_deref(),
+        Some("game-a-mouse")
+    );
+    assert_eq!(
+        controller
+            .devices
+            .iter()
+            .find(|d| d.summary.id == "g-pro-x-lightspeed")
+            .expect("mouse")
+            .panel
+            .polling_rate,
+        Some(PollingRate::Hz4000)
+    );
+    assert_eq!(
+        controller
+            .devices
+            .iter()
+            .find(|d| d.summary.id == "g915-x-lightspeed-tkl")
+            .expect("kb")
+            .panel
+            .lighting,
+        vec![game_a_lighting]
+    );
+
+    controller
+        .upsert_auto_switch_rule(
+            AppProfileRule::new(
+                "game-a-kb",
+                "gamea.exe",
+                "Game A KB Edited",
+                "g915-x-lightspeed-tkl",
+                None,
+                None,
+                None,
+                Some(game_a_alt_lighting),
+                true,
+            )
+            .expect("rule"),
+        )
+        .expect("upsert");
+    assert_eq!(
+        controller
+            .devices
+            .iter()
+            .find(|d| d.summary.id == "g915-x-lightspeed-tkl")
+            .expect("kb")
+            .panel
+            .lighting,
+        vec![game_a_alt_lighting]
+    );
+
+    assert!(controller.toggle_auto_switch_rule("game-a-kb"));
+    assert_eq!(
+        controller
+            .devices
+            .iter()
+            .find(|d| d.summary.id == "g915-x-lightspeed-tkl")
+            .expect("kb")
+            .panel
+            .lighting,
+        kb_baseline_lighting
+    );
+
+    assert!(controller.toggle_auto_switch_rule("game-a-kb"));
+    assert_eq!(
+        controller
+            .devices
+            .iter()
+            .find(|d| d.summary.id == "g915-x-lightspeed-tkl")
+            .expect("kb")
+            .panel
+            .lighting,
+        vec![game_a_alt_lighting]
+    );
+
+    let _ = controller.handle_event(ShellEvent::ForegroundAppChanged {
+        process_name: Some("gameb.exe".to_string()),
+    });
+    assert_eq!(
+        controller
+            .devices
+            .iter()
+            .find(|d| d.summary.id == "g915-x-lightspeed-tkl")
+            .expect("kb")
+            .panel
+            .lighting,
+        kb_baseline_lighting
+    );
+    assert_eq!(
+        controller
+            .devices
+            .iter()
+            .find(|d| d.summary.id == "g-pro-x-lightspeed")
+            .expect("mouse")
+            .panel
+            .polling_rate,
+        Some(PollingRate::Hz2000)
+    );
+
+    controller.clear_mock_recorded_requests("g915-x-lightspeed-tkl");
+    let _ = controller.handle_event(ShellEvent::ForegroundAppChanged {
+        process_name: Some("explorer.exe".to_string()),
+    });
+    assert_eq!(
+        controller
+            .devices
+            .iter()
+            .find(|d| d.summary.id == "g-pro-x-lightspeed")
+            .expect("mouse")
+            .panel
+            .polling_rate,
+        mouse_baseline_rate
+    );
+    assert!(controller
+        .mock_recorded_requests("g915-x-lightspeed-tkl")
+        .expect("kb requests")
+        .is_empty());
+}
+
+#[test]
+fn auto_switch_skips_untouched_devices_restores_exact_dpi_config_and_preserves_dirty_edits() {
+    use domain::AppProfileRule;
+
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+    controller.add_hydrated_mock_session(DeviceSession::new(MockTransport::g_pro_x_lightspeed()));
+    controller
+        .add_hydrated_mock_session(DeviceSession::new(MockTransport::g915_x_lightspeed_tkl()));
+    controller.select_device("g-pro-x-lightspeed");
+
+    let original_dpi_cfg = controller
+        .active_device()
+        .expect("mouse")
+        .panel
+        .dpi
+        .clone()
+        .expect("dpi config");
+
+    controller
+        .active_device_mut()
+        .expect("mouse")
+        .panel
+        .set_button_mapping(domain::ButtonMapping {
+            control_id: 0x0056,
+            action: domain::ButtonAction::Disabled,
+            diverted: false,
+        })
+        .expect("dirty edit");
+    assert!(controller.active_device().expect("mouse").panel.is_dirty);
+
+    controller.auto_switch_config.rules.clear();
+    controller
+        .upsert_auto_switch_rule(
+            AppProfileRule::new(
+                "phantom-stage",
+                "phantom.exe",
+                "Phantom Stage",
+                "g-pro-x-lightspeed",
+                None,
+                Some(DpiStage::symmetric(4, 1200).expect("stage 4")),
+                None,
+                None,
+                true,
+            )
+            .expect("rule"),
+        )
+        .expect("upsert");
+
+    controller.clear_mock_recorded_requests("g915-x-lightspeed-tkl");
+    let _ = controller.handle_event(ShellEvent::ForegroundAppChanged {
+        process_name: Some("phantom.exe".to_string()),
+    });
+    assert!(controller.active_device().expect("mouse").panel.is_dirty);
+    assert!(controller
+        .mock_recorded_requests("g915-x-lightspeed-tkl")
+        .expect("kb requests")
+        .is_empty());
+
+    let _ = controller.handle_event(ShellEvent::ForegroundAppChanged {
+        process_name: Some("explorer.exe".to_string()),
+    });
+    assert_eq!(
+        controller.active_device().expect("mouse").panel.dpi,
+        Some(original_dpi_cfg)
+    );
+    assert!(controller.active_device().expect("mouse").panel.is_dirty);
+    assert!(controller
+        .mock_recorded_requests("g915-x-lightspeed-tkl")
+        .expect("kb requests")
+        .is_empty());
+}
+
+#[test]
+fn tray_badge_state_uses_danger_at_exact_fifteen_percent() {
+    use domain::{BatteryStatus, ChargingState};
+
+    let mut controller = WorkbenchController::new_mock();
+    controller.set_mock_battery_status(
+        "g915-x-lightspeed-tkl",
+        Some(BatteryStatus {
+            percentage: 15,
+            next_percentage: None,
+            charging_state: ChargingState::Discharging,
+        }),
+    );
+    let _ = controller.handle_event(ShellEvent::BatteryRefreshTick);
+    let badge = controller.tray_badge_state();
+    assert_eq!(badge.battery_percent, Some(15));
+    assert_eq!(
+        badge.accent_color,
+        app::workbench::canvas::to_shell_color(controller.theme.colors.danger)
+    );
+}
