@@ -1,0 +1,700 @@
+//! CLI command execution, device resolution, and text/JSON formatting.
+
+use data::{serialize_json, JsonValue};
+use domain::{DeviceCapability, DeviceKind, DpiStage, LightingConfig, LightingEffect};
+use hid_windows::redact_sensitive_text;
+
+use crate::cli::args::{
+    help_text, version_text, CliCommand, CliOptions, LodLevel, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE,
+};
+use crate::cli::backend::{CliBackend, CliDeviceSnapshot, LiveCliBackend, MockCliBackend};
+
+/// Rendered result of a `libreghub-cli` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliOutput {
+    /// Process exit code (`0` ok, `1` runtime/device/read-only, `2` usage/validation).
+    pub exit_code: u8,
+    /// Text to write to stdout.
+    pub stdout: String,
+    /// Text to write to stderr.
+    pub stderr: String,
+}
+
+impl CliOutput {
+    /// Formats a successful response for stdout.
+    #[must_use]
+    pub fn ok_stdout(text: String) -> Self {
+        Self {
+            exit_code: EXIT_OK,
+            stdout: text,
+            stderr: String::new(),
+        }
+    }
+
+    /// Formats an error response (JSON on stdout when `json` is true, else stderr).
+    #[must_use]
+    pub fn error(exit_code: u8, json: bool, message: &str) -> Self {
+        let safe = redact_sensitive_text(message);
+        if json {
+            let root = JsonValue::Object(vec![
+                ("ok".into(), JsonValue::Bool(false)),
+                ("error".into(), JsonValue::String(safe)),
+            ]);
+            Self {
+                exit_code,
+                stdout: serialize_json(&root),
+                stderr: String::new(),
+            }
+        } else {
+            Self {
+                exit_code,
+                stdout: String::new(),
+                stderr: format!("Error: {safe}\n"),
+            }
+        }
+    }
+}
+
+/// Parses raw arguments and runs against either [`MockCliBackend`] or [`LiveCliBackend`].
+#[must_use]
+pub fn run_cli_args<S: AsRef<str>>(args: &[S]) -> CliOutput {
+    let options = match crate::cli::args::parse_args(args) {
+        Ok(opts) => opts,
+        Err(err) => return CliOutput::error(EXIT_USAGE, err.json, &err.message),
+    };
+
+    match options.command {
+        CliCommand::Help => return CliOutput::ok_stdout(help_text()),
+        CliCommand::Version => return CliOutput::ok_stdout(version_text()),
+        _ => {}
+    }
+
+    if options.mock {
+        let mut backend = MockCliBackend::new_mock();
+        execute_cli(&options, &mut backend)
+    } else {
+        match LiveCliBackend::new_live() {
+            Ok(mut backend) => execute_cli(&options, &mut backend),
+            Err(err) => CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+        }
+    }
+}
+
+/// Executes a parsed [`CliOptions`] against any [`CliBackend`].
+pub fn execute_cli<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliOutput {
+    match &options.command {
+        CliCommand::Help => CliOutput::ok_stdout(help_text()),
+        CliCommand::Version => CliOutput::ok_stdout(version_text()),
+        CliCommand::List => run_list(options, backend),
+        CliCommand::Battery => run_battery(options, backend),
+        CliCommand::SetDpi { dpi_x, dpi_y, lod } => {
+            run_set_dpi(options, backend, *dpi_x, *dpi_y, *lod)
+        }
+        CliCommand::SetPolling { rate } => run_set_polling(options, backend, *rate),
+        CliCommand::SetProfile { slot } => run_set_profile(options, backend, *slot),
+        CliCommand::SetRgb {
+            effect,
+            brightness,
+            zone,
+        } => run_set_rgb(options, backend, *effect, *brightness, *zone),
+        CliCommand::SetSidetone { level } => run_set_sidetone(options, backend, *level),
+    }
+}
+
+/// Resolves an explicit `--device` selector against discovered devices.
+///
+/// Precedence:
+/// 1. Exact `id` match (case-insensitive).
+/// 2. 1-based numeric index (`1..=devices.len()`).
+/// 3. Exact `kind` match (`mouse`, `keyboard`, `headset`, case-insensitive).
+/// 4. Case-insensitive `name` substring match.
+pub fn resolve_device_selector(
+    devices: &[CliDeviceSnapshot],
+    selector: &str,
+) -> Result<usize, String> {
+    if devices.is_empty() {
+        return Err("no Logitech HID++ 2.0 devices found".to_string());
+    }
+    let needle = selector.trim();
+    if needle.is_empty() {
+        return Err("device selector must not be empty".to_string());
+    }
+    let lower = needle.to_ascii_lowercase();
+
+    let id_matches: Vec<usize> = devices
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.id.eq_ignore_ascii_case(needle))
+        .map(|(i, _)| i)
+        .collect();
+    if id_matches.len() == 1 {
+        return Ok(id_matches[0]);
+    }
+
+    if let Ok(one_based) = needle.parse::<usize>() {
+        if one_based >= 1 && one_based <= devices.len() {
+            return Ok(one_based - 1);
+        }
+        return Err(format!(
+            "device index {one_based} out of range (1..={}); candidates: {}",
+            devices.len(),
+            format_candidates(devices, &(0..devices.len()).collect::<Vec<_>>())
+        ));
+    }
+
+    if let Some(target_kind) = match lower.as_str() {
+        "mouse" => Some(DeviceKind::Mouse),
+        "keyboard" => Some(DeviceKind::Keyboard),
+        "headset" => Some(DeviceKind::Headset),
+        _ => None,
+    } {
+        let kind_matches: Vec<usize> = devices
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.kind == target_kind)
+            .map(|(i, _)| i)
+            .collect();
+        return pick_single(
+            devices,
+            &kind_matches,
+            &format!("no {target_kind} device found"),
+            &format!("multiple {target_kind} devices match '{needle}'"),
+        );
+    }
+
+    let name_matches: Vec<usize> = devices
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.name.to_ascii_lowercase().contains(&lower))
+        .map(|(i, _)| i)
+        .collect();
+    pick_single(
+        devices,
+        &name_matches,
+        &format!("no device matches '{needle}'"),
+        &format!("ambiguous device selector '{needle}'"),
+    )
+}
+
+fn resolve_target_device(
+    devices: &[CliDeviceSnapshot],
+    selector: Option<&str>,
+    required_capability: DeviceCapability,
+    command_name: &str,
+) -> Result<usize, String> {
+    if let Some(sel) = selector {
+        let idx = resolve_device_selector(devices, sel)?;
+        let dev = &devices[idx];
+        if !dev.supports(required_capability) {
+            return Err(format!(
+                "device '{}' ({}) does not support `{command_name}`",
+                dev.name, dev.id
+            ));
+        }
+        return Ok(idx);
+    }
+
+    let compatible: Vec<usize> = devices
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.supports(required_capability))
+        .map(|(i, _)| i)
+        .collect();
+
+    pick_single(
+        devices,
+        &compatible,
+        &format!("no device supporting `{command_name}` was found"),
+        &format!("multiple devices support `{command_name}`; pass --device <selector>"),
+    )
+}
+
+fn pick_single(
+    devices: &[CliDeviceSnapshot],
+    matches: &[usize],
+    empty_msg: &str,
+    multi_msg: &str,
+) -> Result<usize, String> {
+    match matches.len() {
+        1 => Ok(matches[0]),
+        0 => {
+            if devices.is_empty() {
+                Err(format!("{empty_msg} (no devices connected)"))
+            } else {
+                Err(format!(
+                    "{empty_msg}; available devices: {}",
+                    format_candidates(devices, &(0..devices.len()).collect::<Vec<_>>())
+                ))
+            }
+        }
+        _ => Err(format!(
+            "{multi_msg}; candidates: {}",
+            format_candidates(devices, matches)
+        )),
+    }
+}
+
+fn format_candidates(devices: &[CliDeviceSnapshot], indices: &[usize]) -> String {
+    indices
+        .iter()
+        .map(|&i| {
+            let d = &devices[i];
+            format!("[{}] {} ({}, {})", i + 1, d.id, d.name, d.kind)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn run_list<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliOutput {
+    let all = backend.list_devices();
+    let selected: Vec<(usize, &CliDeviceSnapshot)> = if let Some(sel) = options.device.as_deref() {
+        match resolve_device_selector(all, sel) {
+            Ok(idx) => vec![(idx, &all[idx])],
+            Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+        }
+    } else {
+        all.iter().enumerate().collect()
+    };
+
+    if options.json {
+        let items = selected
+            .iter()
+            .map(|(idx, dev)| device_to_json(*idx, dev))
+            .collect();
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("list".into())),
+            ("mode".into(), JsonValue::String(backend.mode().into())),
+            ("devices".into(), JsonValue::Array(items)),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+
+    if selected.is_empty() {
+        return CliOutput::ok_stdout("No Logitech HID++ 2.0 devices found.\n".to_string());
+    }
+
+    let mut out = String::new();
+    for (idx, dev) in selected {
+        let bat = dev.battery.map_or_else(
+            || "n/a".to_string(),
+            |b| format!("{}% ({})", b.percentage, b.charging_state),
+        );
+        let dpi = dev.dpi.map_or_else(
+            || "n/a".to_string(),
+            |d| {
+                if d.x == d.y {
+                    format!("{}", d.x)
+                } else {
+                    format!("{}x{}", d.x, d.y)
+                }
+            },
+        );
+        let poll = dev
+            .polling_rate
+            .map_or_else(|| "n/a".to_string(), |r| r.to_string());
+        let ro = if dev.read_only { "read-only" } else { "rw" };
+        out.push_str(&format!(
+            "[{}] {} ({}) kind={} usb={} conn={} battery={} dpi={} polling={} status={}\n",
+            idx + 1,
+            dev.name,
+            dev.id,
+            dev.kind,
+            dev.usb_id,
+            dev.connection_mode,
+            bat,
+            dpi,
+            poll,
+            ro
+        ));
+    }
+    CliOutput::ok_stdout(out)
+}
+
+fn run_battery<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliOutput {
+    let indices: Vec<usize> = if let Some(sel) = options.device.as_deref() {
+        match resolve_device_selector(backend.list_devices(), sel) {
+            Ok(idx) => vec![idx],
+            Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+        }
+    } else {
+        (0..backend.list_devices().len()).collect()
+    };
+
+    if indices.is_empty() {
+        return CliOutput::error(
+            EXIT_RUNTIME,
+            options.json,
+            "no Logitech HID++ 2.0 devices found",
+        );
+    }
+
+    let mut entries = Vec::new();
+    for idx in indices {
+        match backend.read_battery(idx) {
+            Ok(Some(status)) => {
+                let dev = &backend.list_devices()[idx];
+                entries.push((idx, dev.id.clone(), dev.name.clone(), status));
+            }
+            Ok(None) => {
+                if options.device.is_some() {
+                    let dev = &backend.list_devices()[idx];
+                    return CliOutput::error(
+                        EXIT_RUNTIME,
+                        options.json,
+                        &format!(
+                            "device '{}' ({}) does not report battery status",
+                            dev.name, dev.id
+                        ),
+                    );
+                }
+            }
+            Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+        }
+    }
+
+    if entries.is_empty() {
+        return CliOutput::error(
+            EXIT_RUNTIME,
+            options.json,
+            "no devices with battery telemetry found",
+        );
+    }
+
+    if options.json {
+        let items = entries
+            .iter()
+            .map(|(idx, id, name, bat)| {
+                JsonValue::Object(vec![
+                    ("index".into(), JsonValue::Int((*idx + 1) as i64)),
+                    ("id".into(), JsonValue::String(id.clone())),
+                    ("name".into(), JsonValue::String(name.clone())),
+                    (
+                        "battery_percent".into(),
+                        JsonValue::Int(i64::from(bat.percentage)),
+                    ),
+                    (
+                        "charging".into(),
+                        JsonValue::String(bat.charging_state.to_string()),
+                    ),
+                ])
+            })
+            .collect();
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("battery".into())),
+            ("mode".into(), JsonValue::String(backend.mode().into())),
+            ("devices".into(), JsonValue::Array(items)),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+
+    let mut out = String::new();
+    for (_idx, id, name, bat) in entries {
+        out.push_str(&format!(
+            "{name} ({id}): {}% ({})\n",
+            bat.percentage, bat.charging_state
+        ));
+    }
+    CliOutput::ok_stdout(out)
+}
+
+fn run_set_dpi<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    dpi_x: u16,
+    dpi_y: u16,
+    lod: Option<LodLevel>,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::Dpi,
+        "set-dpi",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    let stage = match DpiStage::new(0, dpi_x, dpi_y) {
+        Ok(s) => s,
+        Err(err) => return CliOutput::error(EXIT_USAGE, options.json, &err.to_string()),
+    };
+    if let Err(err) = backend.set_dpi(idx, stage, lod) {
+        return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string());
+    }
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("set-dpi".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            ("dpi_x".into(), JsonValue::Int(i64::from(dpi_x))),
+            ("dpi_y".into(), JsonValue::Int(i64::from(dpi_y))),
+            (
+                "lod".into(),
+                lod.map_or(JsonValue::Null, |l| {
+                    JsonValue::String(l.as_str().to_string())
+                }),
+            ),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    let dpi_label = if dpi_x == dpi_y {
+        format!("{dpi_x}")
+    } else {
+        format!("{dpi_x}x{dpi_y}")
+    };
+    let lod_suffix = lod.map_or_else(String::new, |l| format!(" (lod={})", l.as_str()));
+    CliOutput::ok_stdout(format!(
+        "{} ({}): DPI set to {dpi_label}{lod_suffix}\n",
+        dev.name, dev.id
+    ))
+}
+
+fn run_set_polling<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    rate: domain::PollingRate,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::PollingRate,
+        "set-polling",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    if let Err(err) = backend.set_polling_rate(idx, rate) {
+        return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string());
+    }
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("set-polling".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            ("polling_hz".into(), JsonValue::Int(i64::from(rate.as_hz()))),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    CliOutput::ok_stdout(format!(
+        "{} ({}): polling rate set to {rate}\n",
+        dev.name, dev.id
+    ))
+}
+
+fn run_set_profile<B: CliBackend>(options: &CliOptions, backend: &mut B, slot: u8) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::OnboardProfiles,
+        "set-profile",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    if let Err(err) = backend.set_profile_slot(idx, slot) {
+        return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string());
+    }
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("set-profile".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            ("slot".into(), JsonValue::Int(i64::from(slot))),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    CliOutput::ok_stdout(format!(
+        "{} ({}): active profile switched to slot {slot}\n",
+        dev.name, dev.id
+    ))
+}
+
+fn run_set_rgb<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    effect: LightingEffect,
+    brightness: Option<u8>,
+    zone: Option<u8>,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::RgbLighting,
+        "set-rgb",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    let applied = match backend.set_lighting(idx, effect, brightness, zone) {
+        Ok(cfg) => cfg,
+        Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    };
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let (eff_name, color_val, period_val) = describe_effect(&applied);
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("set-rgb".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            ("effect".into(), JsonValue::String(eff_name.into())),
+            (
+                "color".into(),
+                color_val.map_or(JsonValue::Null, JsonValue::String),
+            ),
+            (
+                "period_ms".into(),
+                period_val.map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
+            ),
+            (
+                "brightness".into(),
+                JsonValue::Int(i64::from(applied.brightness)),
+            ),
+            ("zone".into(), JsonValue::Int(i64::from(applied.zone_id))),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    let (eff_name, color_val, period_val) = describe_effect(&applied);
+    let color_part = color_val.map_or_else(String::new, |c| format!(" {c}"));
+    let period_part = period_val.map_or_else(String::new, |p| format!(" period={p}ms"));
+    CliOutput::ok_stdout(format!(
+        "{} ({}): RGB set to {eff_name}{color_part}{period_part} (brightness={}%, zone={})\n",
+        dev.name, dev.id, applied.brightness, applied.zone_id
+    ))
+}
+
+fn run_set_sidetone<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    level: domain::SidetoneLevel,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::HeadsetSidetone,
+        "set-sidetone",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    if let Err(err) = backend.set_sidetone(idx, level) {
+        return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string());
+    }
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("set-sidetone".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            (
+                "sidetone_percent".into(),
+                JsonValue::Int(i64::from(level.as_percent())),
+            ),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    CliOutput::ok_stdout(format!(
+        "{} ({}): sidetone set to {}%\n",
+        dev.name,
+        dev.id,
+        level.as_percent()
+    ))
+}
+
+fn describe_effect(cfg: &LightingConfig) -> (&'static str, Option<String>, Option<u16>) {
+    match cfg.effect {
+        LightingEffect::Off => ("off", None, None),
+        LightingEffect::Static { color } => ("static", Some(color.to_string()), None),
+        LightingEffect::Breathing { color, period_ms } => {
+            ("breathing", Some(color.to_string()), Some(period_ms))
+        }
+        LightingEffect::ColorCycle { period_ms } => ("cycle", None, Some(period_ms)),
+    }
+}
+
+fn device_to_json(index: usize, dev: &CliDeviceSnapshot) -> JsonValue {
+    let caps = dev
+        .capabilities
+        .iter()
+        .map(|cap| JsonValue::String(capability_label(*cap).into()))
+        .collect();
+    JsonValue::Object(vec![
+        ("index".into(), JsonValue::Int((index + 1) as i64)),
+        ("id".into(), JsonValue::String(dev.id.clone())),
+        ("name".into(), JsonValue::String(dev.name.clone())),
+        ("kind".into(), JsonValue::String(dev.kind.to_string())),
+        ("usb_id".into(), JsonValue::String(dev.usb_id.to_string())),
+        (
+            "connection".into(),
+            JsonValue::String(dev.connection_mode.to_string()),
+        ),
+        (
+            "battery_percent".into(),
+            dev.battery
+                .map_or(JsonValue::Null, |b| JsonValue::Int(i64::from(b.percentage))),
+        ),
+        (
+            "charging".into(),
+            dev.battery.map_or(JsonValue::Null, |b| {
+                JsonValue::String(b.charging_state.to_string())
+            }),
+        ),
+        (
+            "dpi_x".into(),
+            dev.dpi
+                .map_or(JsonValue::Null, |d| JsonValue::Int(i64::from(d.x))),
+        ),
+        (
+            "dpi_y".into(),
+            dev.dpi
+                .map_or(JsonValue::Null, |d| JsonValue::Int(i64::from(d.y))),
+        ),
+        (
+            "polling_hz".into(),
+            dev.polling_rate
+                .map_or(JsonValue::Null, |r| JsonValue::Int(i64::from(r.as_hz()))),
+        ),
+        (
+            "active_profile_slot".into(),
+            dev.active_profile_slot
+                .map_or(JsonValue::Null, |s| JsonValue::Int(i64::from(s))),
+        ),
+        (
+            "profile_count".into(),
+            dev.profile_count
+                .map_or(JsonValue::Null, |c| JsonValue::Int(i64::from(c))),
+        ),
+        (
+            "sidetone_percent".into(),
+            dev.sidetone.map_or(JsonValue::Null, |s| {
+                JsonValue::Int(i64::from(s.as_percent()))
+            }),
+        ),
+        ("read_only".into(), JsonValue::Bool(dev.read_only)),
+        (
+            "read_only_reason".into(),
+            dev.read_only_reason
+                .as_deref()
+                .map_or(JsonValue::Null, |r| JsonValue::String(r.to_string())),
+        ),
+        ("capabilities".into(), JsonValue::Array(caps)),
+    ])
+}
+
+fn capability_label(cap: DeviceCapability) -> &'static str {
+    match cap {
+        DeviceCapability::Dpi => "dpi",
+        DeviceCapability::ExtendedDpi => "extended_dpi",
+        DeviceCapability::PollingRate => "polling_rate",
+        DeviceCapability::HighSpeedPolling => "high_speed_polling",
+        DeviceCapability::OnboardProfiles => "onboard_profiles",
+        DeviceCapability::ProgrammableControls => "programmable_controls",
+        DeviceCapability::RgbLighting => "rgb_lighting",
+        DeviceCapability::PerKeyRgb => "per_key_rgb",
+        DeviceCapability::BatteryStatus => "battery_status",
+        DeviceCapability::HeadsetSidetone => "headset_sidetone",
+    }
+}
