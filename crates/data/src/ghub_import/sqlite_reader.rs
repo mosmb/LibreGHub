@@ -17,6 +17,7 @@ const TABLE_LEAF_PAGE: u8 = 0x0D;
 const MAX_BTREE_DEPTH: usize = 64;
 const MAX_OVERFLOW_HOPS: usize = 131_072;
 const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 const MIN_USABLE_PAGE_SIZE: usize = 480;
 
 /// Single row extracted from the SQLite `DATA` table.
@@ -83,8 +84,10 @@ fn find_data_table(reader: &mut SqliteFileReader) -> Result<(u32, String), Domai
             let root_page = u32::try_from(root_raw).map_err(|_| {
                 DomainError::Storage(format!("invalid DATA rootpage value: {root_raw}"))
             })?;
-            if root_page == 0 {
-                return Err(DomainError::Storage("DATA table has rootpage 0".into()));
+            if root_page < 2 {
+                return Err(DomainError::Storage(format!(
+                    "DATA table has invalid rootpage {root_page} (expected >= 2)"
+                )));
             }
             let sql = cols[4].as_str().ok_or_else(|| {
                 DomainError::Storage("DATA table schema entry is missing SQL text".into())
@@ -102,6 +105,9 @@ struct SqliteFileReader {
     file_len: u64,
     page_size: usize,
     usable_size: usize,
+    visited_overflow: HashSet<u32>,
+    total_payload_bytes: u64,
+    max_total_payload_bytes: u64,
 }
 
 impl SqliteFileReader {
@@ -164,11 +170,15 @@ impl SqliteFileReader {
             ));
         }
 
+        let max_total_payload_bytes = (MAX_TOTAL_PAYLOAD_BYTES as u64).min(file_len);
         Ok(Self {
             file,
             file_len,
             page_size,
             usable_size,
+            visited_overflow: HashSet::new(),
+            total_payload_bytes: 0,
+            max_total_payload_bytes,
         })
     }
 
@@ -209,19 +219,37 @@ impl SqliteFileReader {
                 "SQLite payload size {total_size} exceeds safety cap {MAX_PAYLOAD_BYTES}"
             )));
         }
+        if total_size as u64 > self.file_len {
+            return Err(DomainError::Storage(format!(
+                "SQLite payload size {total_size} exceeds file length {}",
+                self.file_len
+            )));
+        }
+        let next_total = self
+            .total_payload_bytes
+            .checked_add(total_size as u64)
+            .ok_or_else(|| {
+                DomainError::Storage("cumulative SQLite payload size overflow".into())
+            })?;
+        if next_total > self.max_total_payload_bytes {
+            return Err(DomainError::Storage(format!(
+                "cumulative SQLite payload size {next_total} exceeds safety cap {}",
+                self.max_total_payload_bytes
+            )));
+        }
         if local_bytes.len() > total_size {
             return Err(DomainError::Storage(
                 "SQLite local payload exceeds declared payload size".into(),
             ));
         }
 
+        self.total_payload_bytes = next_total;
         let mut payload = Vec::with_capacity(total_size);
         payload.extend_from_slice(local_bytes);
 
         let chunk_capacity = self.usable_size.checked_sub(4).ok_or_else(|| {
             DomainError::Storage("usable page size too small for overflow page".into())
         })?;
-        let mut visited_overflow = HashSet::new();
         let mut hops = 0usize;
 
         while payload.len() < total_size {
@@ -235,21 +263,24 @@ impl SqliteFileReader {
                     "SQLite overflow chain exceeded maximum hop limit".into(),
                 ));
             }
-            if !visited_overflow.insert(next_overflow_page) {
+            if !self.visited_overflow.insert(next_overflow_page) {
                 return Err(DomainError::Storage(format!(
-                    "cyclic SQLite overflow page pointer detected at page {next_overflow_page}"
+                    "cyclic or shared SQLite overflow page pointer detected at page {next_overflow_page}"
                 )));
             }
             hops += 1;
 
             let ovf_page = self.read_page(next_overflow_page)?;
-            let next_ptr = read_u32_be(&ovf_page, 0)?;
+            let ovf_usable = ovf_page
+                .get(..self.usable_size)
+                .ok_or_else(|| DomainError::Storage("truncated SQLite overflow page".into()))?;
+            let next_ptr = read_u32_be(ovf_usable, 0)?;
             let remaining = total_size - payload.len();
             let take = remaining.min(chunk_capacity);
             let data_end = 4usize
                 .checked_add(take)
                 .ok_or_else(|| DomainError::Storage("overflow slice bounds overflow".into()))?;
-            let chunk = ovf_page
+            let chunk = ovf_usable
                 .get(4..data_end)
                 .ok_or_else(|| DomainError::Storage("truncated SQLite overflow page".into()))?;
             payload.extend_from_slice(chunk);
@@ -296,19 +327,22 @@ where
 
     let page = reader.read_page(page_no)?;
     let usable = reader.usable_size;
+    let usable_slice = page
+        .get(..usable)
+        .ok_or_else(|| DomainError::Storage("usable page slice out of bounds".into()))?;
     let hdr_offset = if page_no == 1 {
         PAGE_1_HEADER_OFFSET
     } else {
         0
     };
-    let page_type = *page
+    let page_type = *usable_slice
         .get(hdr_offset)
         .ok_or_else(|| DomainError::Storage("truncated B-tree page header".into()))?;
-    let cell_count = usize::from(read_u16_be(&page, hdr_offset + 3)?);
+    let cell_count = usize::from(read_u16_be(usable_slice, hdr_offset + 3)?);
 
     match page_type {
         TABLE_INTERIOR_PAGE => {
-            let right_child = read_u32_be(&page, hdr_offset + 8)?;
+            let right_child = read_u32_be(usable_slice, hdr_offset + 8)?;
             let ptr_array_start = hdr_offset + 12;
             let ptr_array_end = ptr_array_start
                 .checked_add(cell_count.saturating_mul(2))
@@ -318,14 +352,20 @@ where
                     "interior B-tree cell pointer array exceeds page bounds".into(),
                 ));
             }
+            let mut seen_offsets = HashSet::with_capacity(cell_count);
             for i in 0..cell_count {
-                let cell_offset = usize::from(read_u16_be(&page, ptr_array_start + i * 2)?);
-                if cell_offset >= usable {
+                let cell_offset = usize::from(read_u16_be(usable_slice, ptr_array_start + i * 2)?);
+                if cell_offset < ptr_array_end || cell_offset >= usable {
                     return Err(DomainError::Storage(
-                        "interior B-tree cell offset exceeds usable page bounds".into(),
+                        "interior B-tree cell offset out of usable page bounds".into(),
                     ));
                 }
-                let child_page = read_u32_be(&page, cell_offset)?;
+                if !seen_offsets.insert(cell_offset) {
+                    return Err(DomainError::Storage(format!(
+                        "duplicate interior B-tree cell offset {cell_offset} on page {page_no}"
+                    )));
+                }
+                let child_page = read_u32_be(usable_slice, cell_offset)?;
                 traverse_table_btree_inner(reader, child_page, depth + 1, visited, on_row)?;
             }
             traverse_table_btree_inner(reader, right_child, depth + 1, visited, on_row)?;
@@ -341,16 +381,19 @@ where
                     "leaf B-tree cell pointer array exceeds page bounds".into(),
                 ));
             }
+            let mut seen_offsets = HashSet::with_capacity(cell_count);
             for i in 0..cell_count {
-                let cell_offset = usize::from(read_u16_be(&page, ptr_array_start + i * 2)?);
-                if cell_offset >= usable {
+                let cell_offset = usize::from(read_u16_be(usable_slice, ptr_array_start + i * 2)?);
+                if cell_offset < ptr_array_end || cell_offset >= usable {
                     return Err(DomainError::Storage(
-                        "leaf B-tree cell offset exceeds usable page bounds".into(),
+                        "leaf B-tree cell offset out of usable page bounds".into(),
                     ));
                 }
-                let usable_slice = page.get(..usable).ok_or_else(|| {
-                    DomainError::Storage("usable page slice out of bounds".into())
-                })?;
+                if !seen_offsets.insert(cell_offset) {
+                    return Err(DomainError::Storage(format!(
+                        "duplicate leaf B-tree cell offset {cell_offset} on page {page_no}"
+                    )));
+                }
                 let (rowid, payload) = read_leaf_cell(reader, usable_slice, cell_offset)?;
                 on_row(rowid, payload)?;
             }
