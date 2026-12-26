@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use domain::{
     BatteryStatus, ButtonAction, ButtonMapping, ChargingState, DeviceInfo, DomainError, DpiStage,
-    LightingConfig, PollingRate, SidetoneLevel,
+    LightingConfig, PollingRate, RgbColor, SidetoneLevel,
 };
 
 use crate::codec::device_info::{TRANSPORT_BLE, TRANSPORT_EQUAD, TRANSPORT_USB};
@@ -97,6 +97,12 @@ pub struct MockDeviceState {
     pub lighting: BTreeMap<u8, Vec<u8>>,
     /// Whether software lighting control was acquired via `0x8070` fn `8` or `0x8071` fn `5`.
     pub lighting_sw_control: bool,
+    /// Staged `0x8081` per-key LED colors awaiting fn `0x07` commit.
+    pub per_key_staging: BTreeMap<u8, RgbColor>,
+    /// Committed `0x8081` per-key LED colors flushed by fn `0x07`.
+    pub per_key_leds: BTreeMap<u8, RgbColor>,
+    /// Number of `0x8081` fn `0x07` commit packets observed.
+    pub per_key_commits: usize,
     /// Headset sidetone level (`0..=100`).
     pub sidetone: Option<SidetoneLevel>,
     /// Optional forced raw response error code.
@@ -249,6 +255,9 @@ impl MockTransport {
             lighting_zones: Vec::new(),
             lighting: BTreeMap::new(),
             lighting_sw_control: false,
+            per_key_staging: BTreeMap::new(),
+            per_key_leds: BTreeMap::new(),
+            per_key_commits: 0,
             sidetone: None,
             inject_protocol_error: None,
         })
@@ -287,6 +296,7 @@ impl MockTransport {
                 FeatureId::REPROG_CONTROLS_V4,
                 FeatureId::RGB_EFFECTS,
                 FeatureId::ONBOARD_PROFILES,
+                FeatureId::PER_KEY_LIGHTING,
             ],
             battery: Some(BatteryStatus {
                 percentage: 62,
@@ -318,6 +328,9 @@ impl MockTransport {
             lighting_zones: standard_rgb_zones(),
             lighting: BTreeMap::new(),
             lighting_sw_control: false,
+            per_key_staging: BTreeMap::new(),
+            per_key_leds: BTreeMap::new(),
+            per_key_commits: 0,
             sidetone: None,
             inject_protocol_error: None,
         })
@@ -367,6 +380,9 @@ impl MockTransport {
             lighting_zones: Vec::new(),
             lighting: BTreeMap::new(),
             lighting_sw_control: false,
+            per_key_staging: BTreeMap::new(),
+            per_key_leds: BTreeMap::new(),
+            per_key_commits: 0,
             sidetone: SidetoneLevel::new(40).ok(),
             inject_protocol_error: None,
         })
@@ -1099,6 +1115,62 @@ impl MockTransport {
         }
     }
 
+    fn handle_per_key_lighting(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        if req.report_id() != ReportId::Long {
+            return self.error_packet(req, 0x02);
+        }
+        let p = req.payload();
+        match req.function_id() {
+            0x01 => {
+                let mut staged = 0usize;
+                for slot in 0..4 {
+                    let base = slot * 4;
+                    let key_code = p[base];
+                    if key_code == 0xFF {
+                        break;
+                    }
+                    if key_code == 0x00 {
+                        return self.error_packet(req, 0x02);
+                    }
+                    self.state.per_key_staging.insert(
+                        key_code,
+                        RgbColor::new(p[base + 1], p[base + 2], p[base + 3]),
+                    );
+                    staged += 1;
+                }
+                if staged == 0 {
+                    return self.error_packet(req, 0x02);
+                }
+                Ok(req.clone())
+            }
+            0x06 => {
+                let color = RgbColor::new(p[0], p[1], p[2]);
+                let mut staged = 0usize;
+                for &key_code in &p[3..16] {
+                    if key_code == 0xFF {
+                        break;
+                    }
+                    if key_code == 0x00 {
+                        return self.error_packet(req, 0x02);
+                    }
+                    self.state.per_key_staging.insert(key_code, color);
+                    staged += 1;
+                }
+                if staged == 0 {
+                    return self.error_packet(req, 0x02);
+                }
+                Ok(req.clone())
+            }
+            0x07 => {
+                let pending = std::mem::take(&mut self.state.per_key_staging);
+                self.state.per_key_leds.extend(pending);
+                self.state.per_key_commits += 1;
+                Ok(req.clone())
+            }
+            _ => self.error_packet(req, 0x07),
+        }
+    }
+
     fn handle_sidetone(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
         match req.function_id() {
             0x00 => {
@@ -1183,6 +1255,7 @@ impl HidTransport for MockTransport {
             }
             FeatureId::COLOR_LEDS => self.handle_color_leds(request),
             FeatureId::RGB_EFFECTS => self.handle_rgb_effects(request),
+            FeatureId::PER_KEY_LIGHTING => self.handle_per_key_lighting(request),
             FeatureId::SIDETONE => self.handle_sidetone(request),
             _ => self.error_packet(request, 0x09),
         }

@@ -31,6 +31,7 @@ impl FeatureSafetyPolicy {
                 | FeatureId::EXTENDED_REPORT_RATE
                 | FeatureId::COLOR_LEDS
                 | FeatureId::RGB_EFFECTS
+                | FeatureId::PER_KEY_LIGHTING
                 | FeatureId::ONBOARD_PROFILES
                 | FeatureId::SIDETONE
         )
@@ -48,6 +49,7 @@ impl FeatureSafetyPolicy {
                 | FeatureId::EXTENDED_REPORT_RATE
                 | FeatureId::COLOR_LEDS
                 | FeatureId::RGB_EFFECTS
+                | FeatureId::PER_KEY_LIGHTING
                 | FeatureId::ONBOARD_PROFILES
                 | FeatureId::SIDETONE
         )
