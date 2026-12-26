@@ -1,0 +1,40 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Keep Cargo.lock tracked for binary and application workspaces.
+# Do not add Cargo.lock here.
+
+# Local backups and debug dumps
+*.bak
+*.backup
+*.log
+*.tmp
+*.local.*
+
+# Windows artifacts
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+*.pdb
+*.msi
+*.user
+*.suo
+
+# macOS artifacts
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Environment files and local secrets
+.env
+.env.*
+!.env.example

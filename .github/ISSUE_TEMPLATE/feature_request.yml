@@ -1,0 +1,46 @@
+name: Feature request
+description: Suggest a feature or improvement within LibreGHub scope.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before filing a request, review the project roadmap and out-of-scope items in README.md.
+        Firmware updates, DFU flashing, telemetry, and cloud accounts are permanently out of scope.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: Describe the gap or workflow problem you want to address.
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-behavior
+    attributes:
+      label: Proposed behavior
+      description: Describe what LibreGHub should do.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Note any workarounds or other approaches you considered.
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Project area
+      description: Select the area that best fits this request.
+      options:
+        - HID++ 2.0 protocol
+        - Onboard profiles, DPI, and polling rate
+        - Button remapping and macros
+        - LIGHTSYNC RGB
+        - G HUB settings.db import
+        - Desktop UI and system tray
+        - Documentation and tooling
+        - Other
+    validations:
+      required: true
