@@ -1,11 +1,11 @@
 ---
 name: verify-libreghub
-description: "Verify LibreGHub (native Rust Logitech G HUB alternative, v0.2.0) across CLI, raw-wire HID++ 2.0 virtual bus self-tests, headless Workbench PNG previews, read-only G HUB import/storage tests, and Windows PE32+ cross-compile checks. Reach for this whenever proving LibreGHub changes on macOS or auditing Windows-only and physical-hardware coverage."
+description: "Verify LibreGHub (native Rust Logitech G HUB alternative, v0.3.0) across CLI, raw-wire HID++ 2.0 virtual bus self-tests, headless Workbench PNG previews, read-only G HUB import/storage tests, and Windows/Linux cross-compile checks. Reach for this whenever proving LibreGHub changes on macOS/Linux or auditing platform-only and physical-hardware coverage."
 ---
 
 # Verify LibreGHub
 
-LibreGHub is a native Rust open-source replacement for Logitech G HUB targeting Windows 10/11 over USB HID++ 2.0. On macOS, verification drives the real Rust workspace binaries (`libreghub-cli`, `libreghub-probe`, `libreghub`), the 14-scenario raw-wire virtual HID bus suite, pure-Rust unit/integration tests, and the `x86_64-pc-windows-gnu` cross-compile. Live Win32 desktop UI/tray, foreground window hooks, USB hot-plug events, registry startup keys, and physical Logitech G USB hardware require a Windows 10/11 x64 host and are explicitly flagged in [the feature map](./features/README.md).
+LibreGHub is a native Rust open-source replacement for Logitech G HUB targeting Windows 10/11, macOS, and Linux over USB HID++ 2.0. On macOS, verification drives the real Rust workspace binaries (`libreghub-cli`, `libreghub-probe`, `libreghub`), the 16-scenario raw-wire virtual HID bus suite, pure-Rust unit/integration tests, and the `x86_64-pc-windows-gnu` and `x86_64`/`aarch64-unknown-linux-musl` cross-compiles. Live desktop UI/tray, foreground window hooks, USB hot-plug events, login startup hooks, and physical Logitech G USB hardware are explicitly flagged in [the feature map](./features/README.md).
 
 ## Launch
 
@@ -50,7 +50,7 @@ mac ./target/debug/libreghub-probe --help | head -n 3
 Healthy result:
 - Worktree path matches the target branch, not `~/workspace/LibreGHub`.
 - `cargo`, `rustup`, and `x86_64-w64-mingw32-objdump` resolve; `x86_64-pc-windows-gnu` is listed under installed targets.
-- `libreghub-cli --version` prints `libreghub-cli 0.2.0` (matching `Cargo.toml` workspace version).
+- `libreghub-cli --version` prints `libreghub-cli 0.3.0` (matching `Cargo.toml` workspace version).
 - `libreghub-probe --help` prints usage and exits `0`.
 
 If `target/debug/libreghub-probe` is missing, re-run Launch. Do not drive a stale binary from an earlier commit without rebuilding after source changes.
@@ -59,8 +59,8 @@ If `target/debug/libreghub-probe` is missing, re-run Launch. Do not drive a stal
 
 Read [the feature map](./features/README.md) before selecting recipes. Start from the feature file matching the surface under test:
 
-- **Scriptable CLI (`libreghub-cli`):** [cli-control.md](./features/cli-control.md) — `list`, `battery`, `set-dpi`, `set-polling`, `set-profile`, `set-rgb`, `set-sidetone`, `set-keys`, `--mock`, `--json`, `--device`, and exit codes `0`/`1`/`2`.
-- **Probe & raw-wire HID++ 2.0:** [probe-and-hidpp.md](./features/probe-and-hidpp.md) — `libreghub-probe --mock`, `--self-test`, `--self-test --json` (14 virtual HID bus scenarios), DFU/CRC/Bolt/read-only safety guards, and physical USB prerequisites.
+- **Scriptable CLI (`libreghub-cli`):** [cli-control.md](./features/cli-control.md) — `list`, `battery`, `set-dpi`, `set-polling`, `set-profile`, `set-rgb`, `set-sidetone`, `set-keys`, `get-eq`, `set-eq`, `set-auto-off`, `backups`, `restore-backup`, `export-profile`, `import-profile`, `--mock`, `--json`, `--device`, and exit codes `0`/`1`/`2`.
+- **Probe & raw-wire HID++ 2.0:** [probe-and-hidpp.md](./features/probe-and-hidpp.md) — `libreghub-probe --mock`, `--self-test`, `--self-test --json` (16 virtual HID bus scenarios), DFU/CRC/Bolt/read-only safety guards, and physical USB prerequisites.
 - **Workbench UI & previews:** [workbench-ui.md](./features/workbench-ui.md) — `libreghub --render-preview <dir>` (7 PNGs including 200% DPI) and `cargo test -p app --test workbench_tests`.
 - **G HUB import & local storage:** [ghub-import-and-storage.md](./features/ghub-import-and-storage.md) — `ghub_import`, `storage_roundtrip`, and `auto_switch_storage` integration suites.
 - **Windows shell & physical hardware:** [windows-shell-and-hardware.md](./features/windows-shell-and-hardware.md) — `x86_64-pc-windows-gnu` release cross-compile and `objdump` zero-MinGW-DLL audit, plus explicit Windows 10/11 x64 and physical Logitech G USB prerequisites.
@@ -76,7 +76,7 @@ Driving rules:
 Save proof artifacts under `/data/OpenBot/Shared/forge/verify/<run-id>/` (outside the repository working tree so nothing untracked enters git). Capture both the command invoked and the observable result:
 
 - **Full repo gate:** save `pr-check.log` containing the complete output and exit status of `mac ./scripts/pr-check.sh`.
-- **Self-test & probe:** save `selftest.json` (from `libreghub-probe --self-test --json`) and `probe-mock.json` (from `libreghub-probe --mock --json`). Confirm `"all_passed": true` and `"passed_count": 14`.
+- **Self-test & probe:** save `selftest.json` (from `libreghub-probe --self-test --json`) and `probe-mock.json` (from `libreghub-probe --mock --json`). Confirm `"all_passed": true` and `"passed_count": 16`.
 - **CLI actions:** save exact stdout, stderr, and exit code (for example `cli-list.json`, `cli-set-keys-fps.json`, `cli-usage-error.json` verifying exit code `2`).
 - **Workbench previews:** copy the 7 rendered PNGs from `$SCRATCH_DIR/previews/` to `$PROOF_DIR/previews/` (`mouse.png`, `keyboard.png`, `headset.png`, `readonly.png`, `import-modal.png`, `tray-popover.png`, `mouse-200dpi.png`) and record non-zero byte sizes.
 - **Windows cross-compile:** when proving Windows release artifacts, save `objdump-imports.txt` showing DLL imports for `libreghub.exe`, `libreghub-probe.exe`, and `libreghub-cli.exe` (zero `libgcc`/`libstdc++`/`libwinpthread` MinGW runtime DLLs).

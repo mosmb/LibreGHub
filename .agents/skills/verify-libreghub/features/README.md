@@ -1,12 +1,12 @@
 # LibreGHub verification map
 
-This directory is the maintained source for verifying the user-facing, CLI, Workbench, data import, protocol, and Windows-only behavior of LibreGHub (`v0.2.0`). Read this index before driving the app, then follow the matching feature file as the recipe.
+This directory is the maintained source for verifying the user-facing, CLI, Workbench, data import, protocol, and cross-platform behavior of LibreGHub (`v0.3.0`). Read this index before driving the app, then follow the matching feature file as the recipe.
 
 ## Baseline preconditions
 
 - Work in an isolated git worktree under `/data/OpenBot/Shared/worktrees/libreghub/<branch>`, never `~/workspace/LibreGHub`.
 - Run all Cargo, Rust, and MinGW commands on the macOS host via `mac ...`.
-- Confirm `Doctor` in [SKILL.md](../SKILL.md) passes (`cargo`, `rustup`, `x86_64-pc-windows-gnu`, `x86_64-w64-mingw32-objdump`, and `libreghub-cli --version` reporting `0.2.0`).
+- Confirm `Doctor` in [SKILL.md](../SKILL.md) passes (`cargo`, `rustup`, `x86_64-pc-windows-gnu`, `x86_64-w64-mingw32-objdump`, and `libreghub-cli --version` reporting `0.3.0`).
 - Create a disposable scratch directory (`$SCRATCH_DIR`) and a persistent proof directory (`/data/OpenBot/Shared/forge/verify/<run-id>/`).
 - Never expect live USB HID enumeration, Win32 windows, registry startup keys, or foreground window hooks to execute on macOS; those surfaces are marked with their Windows 10/11 x64 and/or physical-hardware prerequisites.
 
@@ -37,8 +37,8 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 ## Features
 
-- [CLI control (`libreghub-cli`)](./cli-control.md) covers `list`, `battery`, `set-dpi`, `set-polling`, `set-profile`, `set-rgb`, `set-sidetone`, `set-keys`, device selection, JSON/exit codes, and mock safety checks. Live USB control requires Windows 10/11 x64 + physical Logitech G hardware.
-- [Probe and HID++ 2.0 protocol](./probe-and-hidpp.md) covers `libreghub-probe` (`--mock`, `--self-test`, `--self-test --json`), all 14 raw-wire virtual HID bus scenarios, and hardware safety guards. Live USB probing requires Windows 10/11 x64 + physical Logitech G hardware.
+- [CLI control (`libreghub-cli`)](./cli-control.md) covers `list`, `battery`, `set-dpi`, `set-polling`, `set-profile`, `set-rgb`, `set-sidetone`, `set-keys`, `get-eq`, `set-eq`, `set-auto-off`, `backups`, `restore-backup`, `export-profile`, `import-profile`, device selection, JSON/exit codes, and mock safety checks. Live USB control requires Windows/macOS/Linux + physical Logitech G hardware.
+- [Probe and HID++ 2.0 protocol](./probe-and-hidpp.md) covers `libreghub-probe` (`--mock`, `--self-test`, `--self-test --json`), all 16 raw-wire virtual HID bus scenarios, and hardware safety guards. Live USB probing requires Windows/macOS/Linux + physical Logitech G hardware.
 - [Workbench UI and previews](./workbench-ui.md) covers headless PNG rendering (`--render-preview`, 7 PNGs including 200% DPI) and Workbench controller tests (commit bar, read-only lock, tray quick actions, `0x8081` presets, automation card). Live Win32 rendering requires Windows 10/11 x64.
 - [G HUB import and local storage](./ghub-import-and-storage.md) covers read-only `settings.db` SQLite import, 26-model matching, atomic profile/backup persistence, and auto-switch JSON storage. The native `GetOpenFileNameW` dialog and default `%LOCALAPPDATA%\LGHUB\settings.db` lookup require Windows 10/11 x64.
 - [Windows shell and physical hardware](./windows-shell-and-hardware.md) covers the macOS-reachable `x86_64-pc-windows-gnu` cross-compile and zero-MinGW-DLL import audit, and catalogs all `verified-unreachable` Windows-only and physical Logitech G USB surfaces with their exact prerequisites.

@@ -1,23 +1,28 @@
 //! Application controller wiring `hid-windows`, `hidpp`, `data`, `ui`, and `win32-shell`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_designsystem::{ColorPalette, DesignTheme};
 use data::{
-    default_ghub_settings_db_path, import_settings_db, import_settings_json, FileAutoSwitchStore,
+    default_auto_switch_path, default_backups_dir, default_ghub_settings_db_path,
+    default_profiles_export_dir, export_profile_to_file, import_profile_from_file,
+    import_settings_db, import_settings_json, validate_backup_for_restore, FileAutoSwitchStore,
     FileBackupStore, InMemoryAutoSwitchStore, InMemoryBackupStore,
 };
 use domain::{
-    normalize_process_name, AppProfileRule, AutoSwitchConfig, AutoSwitchStore, BatteryStatus,
-    ButtonAction, ButtonMapping, ChargingState, DeviceCapability, DeviceKind, DomainError,
-    DpiConfig, DpiStage, ImportReport, ImportWarning, LightingConfig, LightingEffect,
-    OnboardBackupStore, OnboardProfile, PerKeyLightingFrame, PerKeyPreset, PollingRate,
-    ProfileBackup, RgbColor, SidetoneLevel,
+    normalize_process_name, AppProfileRule, AutoPowerOffTimeout, AutoSwitchConfig, AutoSwitchStore,
+    BatteryStatus, ButtonAction, ButtonMapping, ChargingState, DeviceCapability, DeviceKind,
+    DomainError, DpiConfig, DpiStage, HeadsetEqConfig, ImportReport, ImportWarning,
+    LiftOffDistance, LightingConfig, LightingEffect, OnboardBackupStore, OnboardProfile,
+    PerKeyLightingFrame, PerKeyPreset, PollingRate, ProfileBackup, RgbColor, SidetoneLevel,
 };
-use hid_windows::{VirtualHidTransport, WindowsHidTransport};
+use hid_windows::{NativeHidTransport, VirtualHidTransport};
 use hidpp::{
-    codec::onboard_profiles::{self, OnboardMode, OnboardProfilesDescription},
+    codec::{
+        dpi::{ExtendedDpiCapabilities, ExtendedDpiState},
+        onboard_profiles::{self, OnboardMode, OnboardProfilesDescription},
+    },
     DeviceSession, FeatureId, HidTransport, MockTransport,
 };
 use ui::{
@@ -25,10 +30,12 @@ use ui::{
     ImportModalPhase, ImportModalState, SafetyBanner, TrayPopoverView,
 };
 use win32_shell::{
-    query_start_with_windows, set_start_with_windows, tray_badge::format_tray_tooltip, HostMetrics,
-    RenderedFrame, ShellAction, ShellCallbacks, ShellEvent, TrayBadgeState, WindowKind,
+    pick_open_file, query_start_at_login, set_start_at_login, tray_badge::format_tray_tooltip,
+    HostMetrics, RenderedFrame, ShellAction, ShellCallbacks, ShellEvent, TrayBadgeState,
+    WindowKind,
 };
 
+use crate::backup_scope::DeviceIdScopedBackupStore;
 use crate::selftest::VirtualReceiverFirmware;
 use crate::workbench::canvas::to_shell_color;
 use crate::workbench::layout::{
@@ -39,7 +46,7 @@ use crate::workbench::renderer;
 /// Concrete transport backing one discovered peripheral entry.
 enum DeviceBackend {
     Mock(Box<DeviceSession<MockTransport>>),
-    Live(Box<DeviceSession<WindowsHidTransport>>),
+    Live(Box<DeviceSession<NativeHidTransport>>),
     Virtual(Box<DeviceSession<VirtualHidTransport<VirtualReceiverFirmware>>>),
 }
 
@@ -75,11 +82,41 @@ impl DeviceBackend {
         }
     }
 
+    #[allow(dead_code)]
+    fn read_dpi_capabilities(&mut self) -> Result<ExtendedDpiCapabilities, DomainError> {
+        match self {
+            Self::Mock(s) => s.read_dpi_capabilities(),
+            Self::Live(s) => s.read_dpi_capabilities(),
+            Self::Virtual(s) => s.read_dpi_capabilities(),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn read_dpi_state(&mut self) -> Result<ExtendedDpiState, DomainError> {
+        match self {
+            Self::Mock(s) => s.read_dpi_state(),
+            Self::Live(s) => s.read_dpi_state(),
+            Self::Virtual(s) => s.read_dpi_state(),
+        }
+    }
+
     fn set_dpi(&mut self, stage: DpiStage) -> Result<(), DomainError> {
         match self {
             Self::Mock(s) => s.set_dpi(stage),
             Self::Live(s) => s.set_dpi(stage),
             Self::Virtual(s) => s.set_dpi(stage),
+        }
+    }
+
+    fn set_dpi_with_lod(
+        &mut self,
+        stage: DpiStage,
+        lod: Option<LiftOffDistance>,
+    ) -> Result<(), DomainError> {
+        match self {
+            Self::Mock(s) => s.set_dpi_with_lod(stage, lod),
+            Self::Live(s) => s.set_dpi_with_lod(stage, lod),
+            Self::Virtual(s) => s.set_dpi_with_lod(stage, lod),
         }
     }
 
@@ -96,6 +133,40 @@ impl DeviceBackend {
             Self::Mock(s) => s.set_sidetone(level),
             Self::Live(s) => s.set_sidetone(level),
             Self::Virtual(s) => s.set_sidetone(level),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn read_equalizer(&mut self) -> Result<HeadsetEqConfig, DomainError> {
+        match self {
+            Self::Mock(s) => s.read_equalizer(),
+            Self::Live(s) => s.read_equalizer(),
+            Self::Virtual(s) => s.read_equalizer(),
+        }
+    }
+
+    fn set_equalizer(&mut self, config: &HeadsetEqConfig) -> Result<(), DomainError> {
+        match self {
+            Self::Mock(s) => s.set_equalizer(config),
+            Self::Live(s) => s.set_equalizer(config),
+            Self::Virtual(s) => s.set_equalizer(config),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn read_auto_power_off(&mut self) -> Result<AutoPowerOffTimeout, DomainError> {
+        match self {
+            Self::Mock(s) => s.read_auto_power_off(),
+            Self::Live(s) => s.read_auto_power_off(),
+            Self::Virtual(s) => s.read_auto_power_off(),
+        }
+    }
+
+    fn set_auto_power_off(&mut self, timeout: AutoPowerOffTimeout) -> Result<(), DomainError> {
+        match self {
+            Self::Mock(s) => s.set_auto_power_off(timeout),
+            Self::Live(s) => s.set_auto_power_off(timeout),
+            Self::Virtual(s) => s.set_auto_power_off(timeout),
         }
     }
 
@@ -236,6 +307,7 @@ struct AutoSwitchBaseline {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ActiveDrag {
     Dpi { x: f32, w: f32 },
+    DpiY { x: f32, w: f32 },
     Brightness { x: f32, w: f32 },
     Sidetone { x: f32, w: f32 },
 }
@@ -280,6 +352,8 @@ pub struct WorkbenchController {
     active_matched_rules: Vec<AppProfileRule>,
     /// Pre-switch hardware state captured lazily per targeted device.
     pre_switch_baselines: Vec<AutoSwitchBaseline>,
+    /// Default directory used for portable JSON profile exports.
+    pub profiles_export_dir: PathBuf,
     /// Backup storage enforcing pre-write snapshots.
     backup_store: Box<dyn OnboardBackupStore>,
     /// Last rendered hit regions for the main window.
@@ -317,6 +391,7 @@ impl WorkbenchController {
             auto_switch_store: Box::new(auto_switch_store),
             active_matched_rules: Vec::new(),
             pre_switch_baselines: Vec::new(),
+            profiles_export_dir: default_profiles_export_dir(),
             backup_store: Box::new(InMemoryBackupStore::new()),
             main_hits: Vec::new(),
             popover_hits: Vec::new(),
@@ -326,14 +401,12 @@ impl WorkbenchController {
         controller
     }
 
-    /// Creates a live Windows controller using `hid-windows` discovery and `%LOCALAPPDATA%` backup dir.
+    /// Creates a live cross-platform controller using [`NativeHidTransport`] and OS data paths.
     #[must_use]
     pub fn new_live() -> Self {
         let theme = DesignTheme::dark_default();
-        let app_data_dir = resolve_app_data_dir();
-        let backup_dir = app_data_dir.join("backups");
-        let auto_switch_store =
-            FileAutoSwitchStore::new(app_data_dir.join("auto_switch_rules.json"));
+        let backup_dir = default_backups_dir();
+        let auto_switch_store = FileAutoSwitchStore::new(default_auto_switch_path());
         let auto_switch_config = auto_switch_store.load_config().unwrap_or_default();
         let default_import = default_ghub_settings_db_path().map_or_else(
             || r"%LOCALAPPDATA%\LGHUB\settings.db".to_string(),
@@ -356,10 +429,11 @@ impl WorkbenchController {
             auto_switch_config,
             foreground_process: None,
             active_auto_rule_id: None,
-            start_with_windows: query_start_with_windows(),
+            start_with_windows: query_start_at_login(),
             auto_switch_store: Box::new(auto_switch_store),
             active_matched_rules: Vec::new(),
             pre_switch_baselines: Vec::new(),
+            profiles_export_dir: default_profiles_export_dir(),
             backup_store: Box::new(FileBackupStore::new(backup_dir)),
             main_hits: Vec::new(),
             popover_hits: Vec::new(),
@@ -384,11 +458,36 @@ impl WorkbenchController {
         ];
         let mut mouse_panel = ControlPanelState::from_device(
             &mouse_info,
-            mouse_slots,
+            mouse_slots.clone(),
             0,
             None,
             mouse_session.read_only_reason().map(str::to_string),
             &self.theme,
+        );
+        if let Ok(caps) = mouse_session.read_dpi_capabilities() {
+            let lod = mouse_session
+                .read_dpi_state()
+                .ok()
+                .and_then(|st| LiftOffDistance::from_wire_byte(st.lod).ok());
+            mouse_panel.hydrate_extended_dpi(caps.supports_independent_y, caps.supports_lod, lod);
+        }
+        let seed_hex = mouse_session
+            .read_onboard_profile(0)
+            .ok()
+            .map(|(raw, _)| onboard_profiles::to_lower_hex(&raw))
+            .unwrap_or_default();
+        let seed_backup = ProfileBackup {
+            device_id: mouse_info.id.clone(),
+            slot: 0,
+            captured_at_epoch_secs: 1_735_230_120,
+            profile: mouse_slots[0].clone(),
+            raw_payload_hex: seed_hex,
+        };
+        let _ = self.backup_store.save_backup(&seed_backup);
+        mouse_panel.set_backup_entries(
+            self.backup_store
+                .list_backups(&mouse_info.id)
+                .unwrap_or_default(),
         );
         mouse_panel.last_backup_label = Some("slot-0-ts-1735230120.json".to_string());
         let mouse_summary = DeviceSummaryView::from_device(
@@ -466,7 +565,7 @@ impl WorkbenchController {
             .ok()
             .or_else(|| SidetoneLevel::new(40).ok());
         let hs_info = hs_session.device_info().clone();
-        let hs_panel = ControlPanelState::from_device(
+        let mut hs_panel = ControlPanelState::from_device(
             &hs_info,
             Vec::new(),
             0,
@@ -474,6 +573,12 @@ impl WorkbenchController {
             hs_session.read_only_reason().map(str::to_string),
             &self.theme,
         );
+        if let Ok(eq) = hs_session.read_equalizer() {
+            hs_panel.hydrate_headset_eq(eq);
+        }
+        if let Ok(timeout) = hs_session.read_auto_power_off() {
+            hs_panel.hydrate_auto_power_off(timeout);
+        }
         let hs_summary = DeviceSummaryView::from_device(
             &hs_info,
             hs_battery,
@@ -495,9 +600,13 @@ impl WorkbenchController {
 
     /// Hydrates a [`MockTransport`] session through the exact live discovery path.
     pub fn add_hydrated_mock_session(&mut self, session: DeviceSession<MockTransport>) {
-        let managed = build_managed_device_from_session(session, &self.devices, &self.theme, |s| {
-            DeviceBackend::Mock(Box::new(s))
-        });
+        let managed = build_managed_device_from_session(
+            session,
+            &self.devices,
+            self.backup_store.as_ref(),
+            &self.theme,
+            |s| DeviceBackend::Mock(Box::new(s)),
+        );
         self.devices.push(managed);
         if self.selected_device_id.is_none() {
             self.selected_device_id = self.devices.first().map(|d| d.summary.id.clone());
@@ -508,12 +617,36 @@ impl WorkbenchController {
         &mut self,
         session: DeviceSession<VirtualHidTransport<VirtualReceiverFirmware>>,
     ) {
-        let managed = build_managed_device_from_session(session, &self.devices, &self.theme, |s| {
-            DeviceBackend::Virtual(Box::new(s))
-        });
+        let managed = build_managed_device_from_session(
+            session,
+            &self.devices,
+            self.backup_store.as_ref(),
+            &self.theme,
+            |s| DeviceBackend::Virtual(Box::new(s)),
+        );
         self.devices.push(managed);
         if self.selected_device_id.is_none() {
             self.selected_device_id = self.devices.first().map(|d| d.summary.id.clone());
+        }
+    }
+
+    /// Replaces the backing onboard profile backup store and refreshes displayed history.
+    pub fn set_backup_store(&mut self, store: Box<dyn OnboardBackupStore>) {
+        self.backup_store = store;
+        let ids: Vec<String> = self.devices.iter().map(|d| d.summary.id.clone()).collect();
+        for id in ids {
+            self.refresh_backup_history(&id);
+        }
+    }
+
+    /// Refreshes displayed onboard backup entries for `device_id`.
+    pub fn refresh_backup_history(&mut self, device_id: &str) {
+        let entries = self
+            .backup_store
+            .list_backups(device_id)
+            .unwrap_or_default();
+        if let Some(dev) = self.devices.iter_mut().find(|d| d.summary.id == device_id) {
+            dev.panel.set_backup_entries(entries);
         }
     }
 
@@ -613,14 +746,14 @@ impl WorkbenchController {
         true
     }
 
-    /// Toggles `Start with Windows` via the Win32 Run key on live sessions or directly in mock mode.
+    /// Toggles launch at sign-in via platform startup hooks on live sessions or directly in mock mode.
     pub fn toggle_start_with_windows(&mut self) {
         let next = !self.start_with_windows;
         if self.is_mock {
             self.start_with_windows = next;
             return;
         }
-        match set_start_with_windows(next) {
+        match set_start_at_login(next) {
             Ok(()) => self.start_with_windows = next,
             Err(msg) => {
                 let danger = self.theme.colors.danger;
@@ -819,27 +952,30 @@ impl WorkbenchController {
         }
     }
 
-    /// Enumerates real Windows USB HID++ 2.0 devices, failing closed read-only on errors.
+    /// Enumerates real USB HID++ 2.0 devices via [`NativeHidTransport`], failing closed read-only on errors.
     pub fn rescan_live_devices(&mut self) {
         self.devices.clear();
-        let Ok(collections) = WindowsHidTransport::enumerate_interfaces() else {
+        let Ok(collections) = NativeHidTransport::enumerate_interfaces() else {
             self.selected_device_id = None;
             return;
         };
 
         for collection in collections {
-            let Ok(indices) = WindowsHidTransport::probe_device_indices(&collection) else {
+            let Ok(indices) = NativeHidTransport::probe_device_indices(&collection) else {
                 continue;
             };
             for (dev_idx, _proto) in indices {
-                let Ok(transport) = WindowsHidTransport::open(&collection, dev_idx) else {
+                let Ok(transport) = NativeHidTransport::open(&collection, dev_idx) else {
                     continue;
                 };
                 let session = DeviceSession::new(transport);
-                let managed =
-                    build_managed_device_from_session(session, &self.devices, &self.theme, |s| {
-                        DeviceBackend::Live(Box::new(s))
-                    });
+                let managed = build_managed_device_from_session(
+                    session,
+                    &self.devices,
+                    self.backup_store.as_ref(),
+                    &self.theme,
+                    |s| DeviceBackend::Live(Box::new(s)),
+                );
                 self.devices.push(managed);
             }
         }
@@ -1122,6 +1258,8 @@ impl WorkbenchController {
             Some(p) => p.lighting != profile.lighting,
             None => true,
         };
+        let pending_lod = dev.panel.lod;
+        let has_ext_dpi = dev.backend.has_feature(FeatureId::EXTENDED_ADJUSTABLE_DPI);
 
         let onboard_desc = if dev.backend.has_feature(FeatureId::ONBOARD_PROFILES) {
             dev.backend.read_onboard_description().ok()
@@ -1139,11 +1277,15 @@ impl WorkbenchController {
             || dev.backend.has_feature(FeatureId::COLOR_LEDS);
 
         if writable_onboard {
-            match dev
-                .backend
-                .write_onboard_profile(&profile, self.backup_store.as_mut(), ts)
-            {
-                Ok(backup) => {
+            let dev_id = dev.summary.id.clone();
+            let write_result = {
+                let mut scoped =
+                    DeviceIdScopedBackupStore::new(self.backup_store.as_mut(), &dev_id);
+                dev.backend.write_onboard_profile(&profile, &mut scoped, ts)
+            };
+            match write_result {
+                Ok(mut backup) => {
+                    backup.device_id = dev_id.clone();
                     let label = format!(
                         "slot-{}-ts-{}.json",
                         backup.slot, backup.captured_at_epoch_secs
@@ -1156,7 +1298,12 @@ impl WorkbenchController {
                                 if let Some(stage) =
                                     profile.dpi.as_ref().and_then(DpiConfig::current)
                                 {
-                                    if let Err(err) = dev.backend.set_dpi(stage) {
+                                    let res = if has_ext_dpi && dev.panel.supports_lod {
+                                        dev.backend.set_dpi_with_lod(stage, pending_lod)
+                                    } else {
+                                        dev.backend.set_dpi(stage)
+                                    };
+                                    if let Err(err) = res {
                                         dev.panel.fail_write(&err, &theme);
                                         return;
                                     }
@@ -1210,6 +1357,10 @@ impl WorkbenchController {
                     }
 
                     dev.panel.complete_write(label);
+                    let dev_id = dev.summary.id.clone();
+                    if let Ok(list) = self.backup_store.list_backups(&dev_id) {
+                        dev.panel.set_backup_entries(list);
+                    }
                 }
                 Err(err) => {
                     dev.panel.fail_write(&err, &theme);
@@ -1243,7 +1394,12 @@ impl WorkbenchController {
 
         if has_dpi && dpi_changed {
             if let Some(stage) = profile.dpi.as_ref().and_then(DpiConfig::current) {
-                if let Err(err) = dev.backend.set_dpi(stage) {
+                let res = if has_ext_dpi && dev.panel.supports_lod {
+                    dev.backend.set_dpi_with_lod(stage, pending_lod)
+                } else {
+                    dev.backend.set_dpi(stage)
+                };
+                if let Err(err) = res {
                     dev.panel.fail_write(&err, &theme);
                     return;
                 }
@@ -1284,6 +1440,204 @@ impl WorkbenchController {
         }
 
         dev.panel.complete_write(label);
+        let dev_id = dev.summary.id.clone();
+        if let Ok(list) = self.backup_store.list_backups(&dev_id) {
+            dev.panel.set_backup_entries(list);
+        }
+    }
+
+    /// Restores the latest validated backup for the active device via `write_onboard_profile`.
+    ///
+    /// Always checks read-only state first (0 TX), validates device/slot matching via
+    /// [`validate_backup_for_restore`], and takes a pre-restore safety backup before flashing.
+    pub fn restore_latest_backup(&mut self) {
+        let theme = self.theme;
+        let ts = now_epoch_secs();
+        let Some(selected_id) = self.selected_device_id.clone() else {
+            return;
+        };
+        let backups = match self.backup_store.list_backups(&selected_id) {
+            Ok(list) => list,
+            Err(err) => {
+                if let Some(dev) = self.active_device_mut() {
+                    dev.panel.backup_history.status_message =
+                        Some(format!("Restore failed: {err}"));
+                }
+                return;
+            }
+        };
+        let Some(dev) = self
+            .devices
+            .iter_mut()
+            .find(|d| d.summary.id == selected_id)
+        else {
+            return;
+        };
+        if dev.panel.is_read_only || !dev.panel.backup_history.can_restore {
+            return;
+        }
+        let Some(latest) = backups.iter().max_by_key(|b| b.captured_at_epoch_secs) else {
+            dev.panel.backup_history.status_message = Some("No backups available".to_string());
+            return;
+        };
+        let validated_profile = match validate_backup_for_restore(latest, &selected_id) {
+            Ok(p) => p,
+            Err(err) => {
+                dev.panel.backup_history.status_message = Some(err.to_string());
+                dev.panel.safety_banner = Some(SafetyBanner {
+                    severity: BannerSeverity::Error,
+                    title: "Backup restore rejected".to_string(),
+                    detail: err.to_string(),
+                    accent_color: theme.colors.danger,
+                });
+                return;
+            }
+        };
+        let write_result = {
+            let mut scoped =
+                DeviceIdScopedBackupStore::new(self.backup_store.as_mut(), &selected_id);
+            dev.backend
+                .write_onboard_profile(&validated_profile, &mut scoped, ts)
+        };
+        match write_result {
+            Ok(mut safety_backup) => {
+                safety_backup.device_id = selected_id.clone();
+                if let Some(slot) = dev
+                    .panel
+                    .slots
+                    .iter_mut()
+                    .find(|s| s.slot == validated_profile.slot)
+                {
+                    *slot = validated_profile.clone();
+                } else {
+                    dev.panel.slots.push(validated_profile.clone());
+                }
+                let _ = dev.panel.select_slot(validated_profile.slot);
+                dev.panel.sync_committed_snapshot();
+                let label = format!(
+                    "slot-{}-ts-{}.json",
+                    safety_backup.slot, safety_backup.captured_at_epoch_secs
+                );
+                dev.panel.last_backup_label = Some(label);
+                if let Ok(updated_list) = self.backup_store.list_backups(&selected_id) {
+                    dev.panel.set_backup_entries(updated_list);
+                }
+                dev.panel.backup_history.status_message = Some(format!(
+                    "Restored slot {} (pre-restore backup saved)",
+                    validated_profile.slot + 1
+                ));
+                if !dev.panel.is_read_only {
+                    dev.panel.safety_banner = None;
+                }
+            }
+            Err(err) => {
+                dev.panel.backup_history.status_message = Some(format!("Restore failed: {err}"));
+                dev.panel.safety_banner = Some(SafetyBanner {
+                    severity: BannerSeverity::Error,
+                    title: "Backup restore failed".to_string(),
+                    detail: err.to_string(),
+                    accent_color: theme.colors.danger,
+                });
+            }
+        }
+    }
+
+    /// Exports the currently selected device's active onboard profile as a portable JSON file.
+    pub fn export_active_profile_to(&mut self, path: &Path) -> Result<(), DomainError> {
+        let theme = self.theme;
+        let Some(dev) = self.active_device_mut() else {
+            return Err(DomainError::Validation("no device selected".into()));
+        };
+        let Some(profile) = dev.panel.active_profile().cloned() else {
+            return Err(DomainError::UnsupportedFeature(
+                "active device has no onboard profile to export".into(),
+            ));
+        };
+        if let Err(err) = export_profile_to_file(path, &dev.summary.id, &profile) {
+            dev.panel.backup_history.status_message = Some(format!("Export failed: {err}"));
+            if !dev.panel.is_read_only {
+                dev.panel.safety_banner = Some(SafetyBanner {
+                    severity: BannerSeverity::Error,
+                    title: "Profile export failed".to_string(),
+                    detail: err.to_string(),
+                    accent_color: theme.colors.danger,
+                });
+            }
+            return Err(err);
+        }
+        let file_label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("profile.json");
+        dev.panel.backup_history.status_message = Some(format!("Exported {file_label}"));
+        if !dev.panel.is_read_only {
+            dev.panel.safety_banner = Some(SafetyBanner {
+                severity: BannerSeverity::Info,
+                title: "Profile exported".to_string(),
+                detail: path.display().to_string(),
+                accent_color: theme.colors.accent,
+            });
+        }
+        Ok(())
+    }
+
+    /// Imports a portable JSON profile envelope (or backup JSON) into the active device as dirty edits.
+    ///
+    /// Never writes flash directly and fails closed with zero TX on read-only devices.
+    pub fn import_profile_json_from(&mut self, path: &Path) -> Result<(), DomainError> {
+        let theme = self.theme;
+        let Some(dev) = self.active_device_mut() else {
+            return Err(DomainError::Validation("no device selected".into()));
+        };
+        if dev.panel.is_read_only {
+            return Err(DomainError::ReadOnlyMode {
+                reason: dev
+                    .panel
+                    .read_only_reason
+                    .clone()
+                    .unwrap_or_else(|| "device is locked in read-only mode".into()),
+            });
+        }
+        let (device_id, profile) = match import_profile_from_file(path) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                dev.panel.backup_history.status_message = Some(format!("Import failed: {err}"));
+                dev.panel.safety_banner = Some(SafetyBanner {
+                    severity: BannerSeverity::Error,
+                    title: "Profile import failed".to_string(),
+                    detail: err.to_string(),
+                    accent_color: theme.colors.danger,
+                });
+                return Err(err);
+            }
+        };
+        if device_id != dev.summary.id {
+            let err = DomainError::Validation(format!(
+                "profile targets device '{device_id}', expected '{}'",
+                dev.summary.id
+            ));
+            dev.panel.backup_history.status_message = Some(err.to_string());
+            dev.panel.safety_banner = Some(SafetyBanner {
+                severity: BannerSeverity::Error,
+                title: "Profile import rejected".to_string(),
+                detail: err.to_string(),
+                accent_color: theme.colors.danger,
+            });
+            return Err(err);
+        }
+        let target_slot = profile.slot;
+        if let Some(slot) = dev.panel.slots.iter_mut().find(|s| s.slot == target_slot) {
+            *slot = profile;
+        } else {
+            dev.panel.slots.push(profile);
+        }
+        dev.panel.select_slot(target_slot)?;
+        dev.panel.backup_history.status_message = Some(format!(
+            "Staged import for slot {} (click Backup & Write)",
+            target_slot + 1
+        ));
+        dev.panel.safety_banner = None;
+        Ok(())
     }
 
     /// Handles a resolved [`HitTarget`] from pointer input.
@@ -1320,9 +1674,169 @@ impl WorkbenchController {
                 });
                 ShellAction::Redraw
             }
+            HitTarget::ToggleLinkXy => {
+                if let Some(dev) = self.active_device_mut() {
+                    let next = !dev.panel.independent_xy_enabled;
+                    let _ = dev.panel.set_independent_xy_enabled(next);
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::DpiYSlider { track } => {
+                self.active_drag = Some(ActiveDrag::DpiY {
+                    x: track.x,
+                    w: track.w,
+                });
+                ShellAction::Redraw
+            }
+            HitTarget::SelectLod(lod) => {
+                let theme = self.theme;
+                if let Some(dev) = self.active_device_mut() {
+                    let was_dirty = dev.panel.is_dirty;
+                    let prev_lod = dev.panel.lod;
+                    if dev.panel.set_lod(lod).is_ok()
+                        && dev.backend.has_feature(FeatureId::EXTENDED_ADJUSTABLE_DPI)
+                    {
+                        if let Some(stage) = dev.panel.dpi.as_ref().and_then(DpiConfig::current) {
+                            match dev.backend.set_dpi_with_lod(stage, Some(lod)) {
+                                Ok(()) => {
+                                    if !dev.panel.is_read_only {
+                                        dev.panel.safety_banner = None;
+                                    }
+                                    if !was_dirty {
+                                        dev.panel.sync_committed_snapshot();
+                                    }
+                                }
+                                Err(err) => {
+                                    if was_dirty {
+                                        dev.panel.lod = prev_lod;
+                                    } else {
+                                        dev.panel.revert();
+                                    }
+                                    dev.panel.safety_banner = Some(SafetyBanner {
+                                        severity: BannerSeverity::Error,
+                                        title: "LOD update failed".to_string(),
+                                        detail: err.to_string(),
+                                        accent_color: theme.colors.danger,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                ShellAction::Redraw
+            }
             HitTarget::SelectPollingRate(rate) => {
                 if let Some(dev) = self.active_device_mut() {
                     let _ = dev.panel.set_polling_rate(rate);
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::RestoreLatestBackup => {
+                self.restore_latest_backup();
+                ShellAction::Redraw
+            }
+            HitTarget::ExportProfileJson => {
+                if let Some(dev) = self.active_device() {
+                    let slot = dev.panel.active_slot + 1;
+                    let file_name = format!("{}-slot-{slot}.json", dev.summary.id);
+                    let path = self.profiles_export_dir.join(file_name);
+                    let _ = self.export_active_profile_to(&path);
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::ImportProfileJson => {
+                if !self.active_device().is_some_and(|d| d.panel.is_read_only) {
+                    if let Some(path) = pick_open_file("Import LibreGHub Profile JSON") {
+                        let _ = self.import_profile_json_from(Path::new(&path));
+                    }
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SelectHeadsetEqPreset(preset) => {
+                let theme = self.theme;
+                if let Some(dev) = self.active_device_mut() {
+                    if dev.panel.apply_headset_eq_preset(preset).is_ok()
+                        && dev.backend.has_feature(FeatureId::EQUALIZER)
+                    {
+                        if let Some(eq) = dev.panel.headset_eq.clone() {
+                            match dev.backend.set_equalizer(&eq) {
+                                Ok(()) => {
+                                    if !dev.panel.is_read_only {
+                                        dev.panel.safety_banner = None;
+                                    }
+                                }
+                                Err(err) => {
+                                    dev.panel.safety_banner = Some(SafetyBanner {
+                                        severity: BannerSeverity::Error,
+                                        title: "Headset EQ update failed".to_string(),
+                                        detail: err.to_string(),
+                                        accent_color: theme.colors.danger,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::AdjustHeadsetEqBand {
+                band_index,
+                delta_db,
+            } => {
+                let theme = self.theme;
+                if let Some(dev) = self.active_device_mut() {
+                    let target_gain = dev.panel.headset_eq.as_ref().and_then(|eq| {
+                        let current = *eq.gains_db.get(band_index)?;
+                        Some(eq.info.clamp_gain(current.saturating_add(delta_db)))
+                    });
+                    if let Some(gain_db) = target_gain {
+                        if dev.panel.set_headset_eq_band(band_index, gain_db).is_ok()
+                            && dev.backend.has_feature(FeatureId::EQUALIZER)
+                        {
+                            if let Some(eq) = dev.panel.headset_eq.clone() {
+                                match dev.backend.set_equalizer(&eq) {
+                                    Ok(()) => {
+                                        if !dev.panel.is_read_only {
+                                            dev.panel.safety_banner = None;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        dev.panel.safety_banner = Some(SafetyBanner {
+                                            severity: BannerSeverity::Error,
+                                            title: "Headset EQ update failed".to_string(),
+                                            detail: err.to_string(),
+                                            accent_color: theme.colors.danger,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SelectAutoPowerOff(timeout) => {
+                let theme = self.theme;
+                if let Some(dev) = self.active_device_mut() {
+                    if dev.panel.set_auto_power_off(timeout).is_ok()
+                        && dev.backend.has_feature(FeatureId::ADC_MEASUREMENT)
+                    {
+                        match dev.backend.set_auto_power_off(timeout) {
+                            Ok(()) => {
+                                if !dev.panel.is_read_only {
+                                    dev.panel.safety_banner = None;
+                                }
+                            }
+                            Err(err) => {
+                                dev.panel.safety_banner = Some(SafetyBanner {
+                                    severity: BannerSeverity::Error,
+                                    title: "Auto-power-off update failed".to_string(),
+                                    detail: err.to_string(),
+                                    accent_color: theme.colors.danger,
+                                });
+                            }
+                        }
+                    }
                 }
                 ShellAction::Redraw
             }
@@ -1639,6 +2153,7 @@ impl WorkbenchController {
         };
         let (x, w) = match drag {
             ActiveDrag::Dpi { x, w }
+            | ActiveDrag::DpiY { x, w }
             | ActiveDrag::Brightness { x, w }
             | ActiveDrag::Sidetone { x, w } => (x, w),
         };
@@ -1651,10 +2166,29 @@ impl WorkbenchController {
                 let stepped =
                     ((raw / 50.0).round() as u16 * 50).clamp(DpiStage::MIN_DPI, DPI_SLIDER_MAX);
                 if let Some(dev) = self.active_device_mut() {
+                    let independent = dev.panel.independent_xy_enabled;
                     if let Some(mut dpi) = dev.panel.dpi.clone() {
                         let active = dpi.active_stage;
                         if let Some(stage) = dpi.stages.iter_mut().find(|s| s.index == active) {
                             stage.x = stepped;
+                            if !independent {
+                                stage.y = stepped;
+                            }
+                        }
+                        let _ = dev.panel.set_dpi(dpi);
+                    }
+                }
+            }
+            ActiveDrag::DpiY { .. } => {
+                let min = f32::from(DpiStage::MIN_DPI);
+                let max = f32::from(DPI_SLIDER_MAX);
+                let raw = min + ratio * (max - min);
+                let stepped =
+                    ((raw / 50.0).round() as u16 * 50).clamp(DpiStage::MIN_DPI, DPI_SLIDER_MAX);
+                if let Some(dev) = self.active_device_mut() {
+                    if let Some(mut dpi) = dev.panel.dpi.clone() {
+                        let active = dpi.active_stage;
+                        if let Some(stage) = dpi.stages.iter_mut().find(|s| s.index == active) {
                             stage.y = stepped;
                         }
                         let _ = dev.panel.set_dpi(dpi);
@@ -2157,6 +2691,7 @@ fn disambiguate_device_id(base_id: &str, existing: &[ManagedDevice]) -> String {
 fn build_managed_device_from_session<T: HidTransport>(
     mut session: DeviceSession<T>,
     existing: &[ManagedDevice],
+    backup_store: &dyn OnboardBackupStore,
     theme: &DesignTheme,
     wrap_backend: impl FnOnce(DeviceSession<T>) -> DeviceBackend,
 ) -> ManagedDevice {
@@ -2169,124 +2704,163 @@ fn build_managed_device_from_session<T: HidTransport>(
     };
     info.id = disambiguate_device_id(&info.id, existing);
 
-    let (battery, sidetone, slots, active_slot) = if discover_err.is_none() {
-        let battery = session.read_battery().ok();
-        let sidetone = if session.features().index_of(FeatureId::SIDETONE).is_some() {
-            session.read_sidetone().ok()
-        } else {
-            None
-        };
-        let live_dpi = if session
-            .features()
-            .index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI)
-            .is_some()
-            || session
+    let (battery, sidetone, slots, active_slot, ext_dpi, headset_eq, auto_power_off) =
+        if discover_err.is_none() {
+            let battery = session.read_battery().ok();
+            let sidetone = if session.features().index_of(FeatureId::SIDETONE).is_some() {
+                session.read_sidetone().ok()
+            } else {
+                None
+            };
+            let ext_dpi = if session
                 .features()
-                .index_of(FeatureId::ADJUSTABLE_DPI)
+                .index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI)
                 .is_some()
-        {
-            session.read_dpi().ok()
-        } else {
-            None
-        };
-        let live_rate = if session
-            .features()
-            .index_of(FeatureId::EXTENDED_REPORT_RATE)
-            .is_some()
-            || session
+            {
+                session.read_dpi_capabilities().ok().map(|caps| {
+                    let lod = session
+                        .read_dpi_state()
+                        .ok()
+                        .and_then(|st| LiftOffDistance::from_wire_byte(st.lod).ok());
+                    (caps.supports_independent_y, caps.supports_lod, lod)
+                })
+            } else {
+                None
+            };
+            let headset_eq = if session.features().index_of(FeatureId::EQUALIZER).is_some() {
+                session.read_equalizer().ok()
+            } else {
+                None
+            };
+            let auto_power_off = if session
                 .features()
-                .index_of(FeatureId::REPORT_RATE)
+                .get(FeatureId::ADC_MEASUREMENT)
+                .is_some_and(|e| {
+                    e.version >= hidpp::codec::auto_power_off::MIN_AUTO_POWER_OFF_VERSION
+                }) {
+                session.read_auto_power_off().ok()
+            } else {
+                None
+            };
+            let live_dpi = if session
+                .features()
+                .index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI)
                 .is_some()
-        {
-            session.read_polling_rate().ok()
-        } else {
-            None
-        };
-        let lighting_zones = if session
-            .features()
-            .index_of(FeatureId::RGB_EFFECTS)
-            .is_some()
-            || session.features().index_of(FeatureId::COLOR_LEDS).is_some()
-        {
-            session.discover_lighting_zones().ok()
-        } else {
-            None
-        };
-        let default_zone_id = lighting_zones
-            .as_ref()
-            .and_then(|zones| zones.first())
-            .map_or(0, |z| z.zone_id);
-        let default_lighting = info.supports(DeviceCapability::RgbLighting).then(|| {
-            LightingConfig::new(
-                default_zone_id,
-                LightingEffect::Static {
-                    color: RgbColor::new(56, 189, 248),
-                },
-                65,
+                || session
+                    .features()
+                    .index_of(FeatureId::ADJUSTABLE_DPI)
+                    .is_some()
+            {
+                session.read_dpi().ok()
+            } else {
+                None
+            };
+            let live_rate = if session
+                .features()
+                .index_of(FeatureId::EXTENDED_REPORT_RATE)
+                .is_some()
+                || session
+                    .features()
+                    .index_of(FeatureId::REPORT_RATE)
+                    .is_some()
+            {
+                session.read_polling_rate().ok()
+            } else {
+                None
+            };
+            let lighting_zones = if session
+                .features()
+                .index_of(FeatureId::RGB_EFFECTS)
+                .is_some()
+                || session.features().index_of(FeatureId::COLOR_LEDS).is_some()
+            {
+                session.discover_lighting_zones().ok()
+            } else {
+                None
+            };
+            let default_zone_id = lighting_zones
+                .as_ref()
+                .and_then(|zones| zones.first())
+                .map_or(0, |z| z.zone_id);
+            let default_lighting = info.supports(DeviceCapability::RgbLighting).then(|| {
+                LightingConfig::new(
+                    default_zone_id,
+                    LightingEffect::Static {
+                        color: RgbColor::new(56, 189, 248),
+                    },
+                    65,
+                )
+                .ok()
+            });
+
+            let mut slots = Vec::new();
+            let mut active_slot = 0u8;
+            if session
+                .features()
+                .index_of(FeatureId::ONBOARD_PROFILES)
+                .is_some()
+            {
+                if let Ok(desc) = session.read_onboard_description() {
+                    for slot_idx in 0..desc.profile_count.min(5) {
+                        if let Ok((_raw, profile)) = session.read_onboard_profile(slot_idx) {
+                            slots.push(profile);
+                        }
+                    }
+                }
+                if !slots.is_empty() {
+                    if let Ok(sector) = session.get_current_profile_sector() {
+                        active_slot = ((sector & 0x00FF) as u8)
+                            .checked_sub(1)
+                            .filter(|desired| slots.iter().any(|s| s.slot == *desired))
+                            .unwrap_or(slots[0].slot);
+                    } else {
+                        active_slot = slots[0].slot;
+                    }
+                }
+            }
+
+            if slots.is_empty()
+                && (info.supports(DeviceCapability::Dpi)
+                    || info.supports(DeviceCapability::PollingRate)
+                    || info.supports(DeviceCapability::RgbLighting)
+                    || info.supports(DeviceCapability::ProgrammableControls))
+            {
+                let mut live_profile = OnboardProfile::new(0, "Live Profile".to_string());
+                live_profile.dpi = live_dpi;
+                live_profile.polling_rate = live_rate;
+                if let Some(Some(cfg)) = default_lighting {
+                    live_profile.lighting.push(cfg);
+                }
+                slots.push(live_profile);
+                active_slot = 0;
+            } else {
+                for slot in &mut slots {
+                    if slot.dpi.is_none() && slot.slot == active_slot {
+                        slot.dpi.clone_from(&live_dpi);
+                    }
+                    if slot.polling_rate.is_none() && slot.slot == active_slot {
+                        slot.polling_rate = live_rate;
+                    }
+                    if slot.lighting.is_empty() {
+                        if let Some(Some(cfg)) = default_lighting {
+                            slot.lighting.push(cfg);
+                        }
+                    }
+                }
+            }
+
+            (
+                battery,
+                sidetone,
+                slots,
+                active_slot,
+                ext_dpi,
+                headset_eq,
+                auto_power_off,
             )
-            .ok()
-        });
-
-        let mut slots = Vec::new();
-        let mut active_slot = 0u8;
-        if session
-            .features()
-            .index_of(FeatureId::ONBOARD_PROFILES)
-            .is_some()
-        {
-            if let Ok(desc) = session.read_onboard_description() {
-                for slot_idx in 0..desc.profile_count.min(5) {
-                    if let Ok((_raw, profile)) = session.read_onboard_profile(slot_idx) {
-                        slots.push(profile);
-                    }
-                }
-            }
-            if !slots.is_empty() {
-                if let Ok(sector) = session.get_current_profile_sector() {
-                    active_slot = ((sector & 0x00FF) as u8)
-                        .checked_sub(1)
-                        .filter(|desired| slots.iter().any(|s| s.slot == *desired))
-                        .unwrap_or(slots[0].slot);
-                } else {
-                    active_slot = slots[0].slot;
-                }
-            }
-        }
-
-        if slots.is_empty()
-            && (info.supports(DeviceCapability::Dpi)
-                || info.supports(DeviceCapability::PollingRate)
-                || info.supports(DeviceCapability::RgbLighting)
-                || info.supports(DeviceCapability::ProgrammableControls))
-        {
-            let mut live_profile = OnboardProfile::new(0, "Live Profile".to_string());
-            live_profile.dpi = live_dpi;
-            live_profile.polling_rate = live_rate;
-            if let Some(Some(cfg)) = default_lighting {
-                live_profile.lighting.push(cfg);
-            }
-            slots.push(live_profile);
-            active_slot = 0;
         } else {
-            for slot in &mut slots {
-                if slot.dpi.is_none() && slot.slot == active_slot {
-                    slot.dpi.clone_from(&live_dpi);
-                }
-                if slot.polling_rate.is_none() && slot.slot == active_slot {
-                    slot.polling_rate = live_rate;
-                }
-                if slot.lighting.is_empty() {
-                    if let Some(Some(cfg)) = default_lighting {
-                        slot.lighting.push(cfg);
-                    }
-                }
-            }
-        }
-
-        (battery, sidetone, slots, active_slot)
-    } else {
-        (None, None, Vec::new(), 0)
-    };
+            (None, None, Vec::new(), 0, None, None, None)
+        };
 
     let ro_reason = session
         .read_only_reason()
@@ -2301,8 +2875,20 @@ fn build_managed_device_from_session<T: HidTransport>(
     };
     let is_read_only = ro_reason.is_some();
     let identity_pill = format!("USB {} · idx 0x{dev_idx:02X}", info.usb_id);
-    let panel =
+    let mut panel =
         ControlPanelState::from_device(&info, slots, active_slot, sidetone, ro_reason, theme);
+    if let Some((ind_y, supports_lod, lod)) = ext_dpi {
+        panel.hydrate_extended_dpi(ind_y, supports_lod, lod);
+    }
+    if let Some(eq) = headset_eq {
+        panel.hydrate_headset_eq(eq);
+    }
+    if let Some(timeout) = auto_power_off {
+        panel.hydrate_auto_power_off(timeout);
+    }
+    if let Ok(backups) = backup_store.list_backups(&info.id) {
+        panel.set_backup_entries(backups);
+    }
     let summary =
         DeviceSummaryView::from_device(&info, battery, is_read_only, theme).with_sidetone(sidetone);
 
@@ -2341,13 +2927,6 @@ fn extract_feature_hex(reason: &str) -> Option<&str> {
         i += 1;
     }
     None
-}
-
-fn resolve_app_data_dir() -> PathBuf {
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local_app_data).join("LibreGHub");
-    }
-    PathBuf::from("libreghub-data")
 }
 
 fn seed_mock_auto_switch_config() -> AutoSwitchConfig {
@@ -2559,4 +3138,119 @@ fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{execute_cli, parse_args, SessionCliBackend, EXIT_OK};
+    use crate::selftest::profiles;
+    use domain::UsbId;
+    use hid_windows::{VirtualHidBus, VirtualUsbDevice};
+
+    #[test]
+    fn receiver_backup_device_id_scoped_to_canonical_id_for_workbench_and_cli() {
+        let mut bus = VirtualHidBus::new();
+        bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+            UsbId::logitech(0xC54D),
+            0xDEAD_C54D,
+        ));
+        let iface = &bus.enumerate_interfaces()[0];
+
+        let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+        rx.attach_slot(0x01, profiles::g_pro_x_superlight_2());
+        let transport = VirtualHidTransport::open(iface, 0x01, rx).expect("open virtual rx");
+        let transport_id = transport.device_info().id.clone();
+
+        let mut controller = WorkbenchController::new_mock();
+        controller.devices.clear();
+        controller.selected_device_id = None;
+        controller.set_backup_store(Box::new(InMemoryBackupStore::new()));
+        controller.add_hydrated_virtual_session(DeviceSession::new(transport));
+
+        let canonical_id = controller
+            .active_device()
+            .expect("hydrated sl2")
+            .summary
+            .id
+            .clone();
+        assert_ne!(
+            canonical_id, transport_id,
+            "test requires receiver transport id to differ from canonical device id"
+        );
+
+        controller
+            .active_device_mut()
+            .unwrap()
+            .panel
+            .set_polling_rate(PollingRate::Hz4000)
+            .expect("4kHz supported");
+        controller.commit_active_onboard();
+
+        let after_commit = controller.active_device().expect("sl2");
+        assert!(!after_commit.panel.is_dirty);
+        assert_eq!(after_commit.panel.backup_history.entries.len(), 1);
+        assert!(after_commit.panel.backup_history.can_restore);
+
+        controller.restore_latest_backup();
+        let after_restore = controller.active_device().expect("sl2");
+        assert!(
+            after_restore.panel.backup_history.entries.len() >= 2,
+            "restore must save pre-restore safety backup under canonical id"
+        );
+        assert!(
+            after_restore
+                .panel
+                .backup_history
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Restored slot 1")),
+            "unexpected status message: {:?}",
+            after_restore.panel.backup_history.status_message
+        );
+
+        let mut rx_cli = VirtualReceiverFirmware::lightspeed_20b();
+        rx_cli.attach_slot(0x01, profiles::g_pro_x_superlight_2());
+        let cli_transport = VirtualHidTransport::open(iface, 0x01, rx_cli).expect("open cli rx");
+        let mut cli_session = DeviceSession::new(cli_transport);
+        cli_session.discover().expect("discover");
+        let (raw, prof) = cli_session.read_onboard_profile(0).expect("read slot 0");
+        let cli_seed = ProfileBackup {
+            device_id: canonical_id.clone(),
+            slot: 0,
+            captured_at_epoch_secs: 1_735_230_120,
+            profile: prof,
+            raw_payload_hex: onboard_profiles::to_lower_hex(&raw),
+        };
+        let mut cli_store = InMemoryBackupStore::new();
+        cli_store.save_backup(&cli_seed).expect("seed backup");
+        let mut cli_backend = SessionCliBackend::from_sessions_with_backup_store(
+            "virtual",
+            vec![cli_session],
+            Box::new(cli_store),
+        );
+
+        let list_out = execute_cli(
+            &parse_args(&["backups", "--json"]).unwrap(),
+            &mut cli_backend,
+        );
+        assert_eq!(list_out.exit_code, EXIT_OK);
+        assert!(list_out.stdout.contains(&canonical_id));
+
+        let restore_out = execute_cli(
+            &parse_args(&["restore-backup", "--slot", "1", "--json"]).unwrap(),
+            &mut cli_backend,
+        );
+        assert_eq!(restore_out.exit_code, EXIT_OK, "{}", restore_out.stdout);
+        let list_after = execute_cli(
+            &parse_args(&["backups", "--json"]).unwrap(),
+            &mut cli_backend,
+        );
+        let parsed = data::parse_json(&list_after.stdout).expect("valid backups json");
+        let count = parsed
+            .get("backups")
+            .and_then(data::JsonValue::as_array)
+            .map(<[data::JsonValue]>::len);
+        assert_eq!(count, Some(2));
+    }
 }

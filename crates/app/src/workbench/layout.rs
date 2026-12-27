@@ -1,6 +1,6 @@
 //! Workbench layout constants, interactive hit targets, and hardware schematic maps.
 
-use domain::{PerKeyPreset, PollingRate};
+use domain::{AutoPowerOffTimeout, HeadsetEqPreset, LiftOffDistance, PerKeyPreset, PollingRate};
 use win32_shell::ShellRect;
 
 /// Logical 96-DPI default desktop window width (`SPEC.md` Section 2.1).
@@ -96,8 +96,34 @@ pub enum HitTarget {
         /// Horizontal slider track bounds.
         track: ShellRect,
     },
+    /// Toggle independent X/Y DPI editing (`0x2202`).
+    ToggleLinkXy,
+    /// Interactive Y-axis DPI slider track (`0x2202` split mode).
+    DpiYSlider {
+        /// Horizontal slider track bounds.
+        track: ShellRect,
+    },
+    /// Select a `0x2202` sensor lift-off distance (`LOD`) preset.
+    SelectLod(LiftOffDistance),
     /// Select a USB polling rate button.
     SelectPollingRate(PollingRate),
+    /// One-click restore of the latest pre-write onboard backup.
+    RestoreLatestBackup,
+    /// Export the active onboard profile as a portable JSON envelope.
+    ExportProfileJson,
+    /// Import a portable JSON profile envelope (or backup JSON).
+    ImportProfileJson,
+    /// Select a built-in hardware headset EQ preset (`0x8310`).
+    SelectHeadsetEqPreset(HeadsetEqPreset),
+    /// Increment or decrement a single hardware headset EQ band gain (`0x8310`).
+    AdjustHeadsetEqBand {
+        /// Zero-based EQ band index.
+        band_index: usize,
+        /// Signed gain step in dB (`+1` or `-1`).
+        delta_db: i8,
+    },
+    /// Select a headset auto-power-off timeout (`0x1F20` v2+).
+    SelectAutoPowerOff(AutoPowerOffTimeout),
     /// Select a clickable mouse schematic zone.
     SelectMouseZone(MouseZone),
     /// Cycle the onboard button action bound to the selected mouse zone.

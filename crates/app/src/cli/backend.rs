@@ -1,15 +1,24 @@
 //! Hardware-safe CLI backend trait with mock and live Windows HID++ 2.0 implementations.
 
-use domain::{
-    BatteryStatus, ConnectionMode, DeviceCapability, DeviceKind, DomainError, DpiStage,
-    LightingConfig, LightingEffect, PerKeyLightingFrame, PollingRate, SidetoneLevel, UsbId,
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use data::{
+    default_backups_dir, import_profile_from_file, validate_backup_for_restore, FileBackupStore,
+    InMemoryBackupStore,
 };
-use hid_windows::{redact_sensitive_text, sanitize_device_label, WindowsHidTransport};
+use domain::{
+    AutoPowerOffTimeout, BatteryStatus, ConnectionMode, DeviceCapability, DeviceKind, DomainError,
+    DpiStage, HeadsetEqConfig, LightingConfig, LightingEffect, OnboardBackupStore, OnboardProfile,
+    PerKeyLightingFrame, PollingRate, ProfileBackup, SidetoneLevel, UsbId,
+};
+use hid_windows::{redact_sensitive_text, sanitize_device_label, NativeHidTransport};
 use hidpp::{
-    codec::{dpi, onboard_profiles::OnboardMode},
+    codec::{dpi, onboard_profiles, onboard_profiles::OnboardMode},
     DeviceSession, FeatureId, HidTransport, MockTransport,
 };
 
+use crate::backup_scope::DeviceIdScopedBackupStore;
 use crate::cli::args::{LodLevel, DEFAULT_RGB_BRIGHTNESS};
 
 /// Read-only snapshot of a discovered peripheral exposed to CLI commands.
@@ -96,6 +105,39 @@ pub trait CliBackend {
         index: usize,
         frame: &PerKeyLightingFrame,
     ) -> Result<(), DomainError>;
+
+    /// Reads hardware headset equalizer info and band gains (`0x8310`).
+    fn read_equalizer(&mut self, index: usize) -> Result<HeadsetEqConfig, DomainError>;
+
+    /// Writes validated hardware headset equalizer band gains (`0x8310`).
+    fn set_equalizer(&mut self, index: usize, config: &HeadsetEqConfig) -> Result<(), DomainError>;
+
+    /// Sets headset auto-power-off inactivity timeout (`0x1F20` v2+).
+    fn set_auto_power_off(
+        &mut self,
+        index: usize,
+        timeout: AutoPowerOffTimeout,
+    ) -> Result<(), DomainError>;
+
+    /// Lists stored pre-write onboard profile backups (optionally filtered by `device_id`).
+    fn list_backups(&self, device_id: Option<&str>) -> Result<Vec<ProfileBackup>, DomainError>;
+
+    /// Restores the latest validated onboard backup for device at `index` safely.
+    fn restore_backup(
+        &mut self,
+        index: usize,
+        slot_one_based: Option<u8>,
+    ) -> Result<(ProfileBackup, OnboardProfile), DomainError>;
+
+    /// Reads the active onboard profile slot and profile payload (read-only).
+    fn read_active_profile(&mut self, index: usize) -> Result<(u8, OnboardProfile), DomainError>;
+
+    /// Imports a portable JSON profile into device at `index` safely with a pre-import backup.
+    fn import_profile(
+        &mut self,
+        index: usize,
+        path: &Path,
+    ) -> Result<(ProfileBackup, OnboardProfile), DomainError>;
 }
 
 struct ManagedSession<T: HidTransport> {
@@ -108,26 +150,45 @@ pub struct SessionCliBackend<T: HidTransport> {
     mode: String,
     entries: Vec<ManagedSession<T>>,
     snapshots: Vec<CliDeviceSnapshot>,
+    backup_store: Box<dyn OnboardBackupStore>,
 }
 
 /// Deterministic mock CLI backend backed by the built-in Logitech G trio.
 pub type MockCliBackend = SessionCliBackend<MockTransport>;
 
-/// Live Windows HID++ 2.0 CLI backend backed by [`WindowsHidTransport`].
-pub type LiveCliBackend = SessionCliBackend<WindowsHidTransport>;
+/// Live cross-platform HID++ 2.0 CLI backend backed by [`NativeHidTransport`].
+pub type LiveCliBackend = SessionCliBackend<NativeHidTransport>;
 
 impl MockCliBackend {
     /// Creates a mock backend populated with the 3 priority V1 peripherals.
     #[must_use]
     pub fn new_mock() -> Self {
-        Self::from_sessions(
+        let mut backend = Self::from_sessions(
             "mock",
             vec![
                 DeviceSession::new(MockTransport::g_pro_x_lightspeed()),
                 DeviceSession::new(MockTransport::g915_x_lightspeed_tkl()),
                 DeviceSession::new(MockTransport::g_pro_x_headset()),
             ],
-        )
+        );
+        if let Some(mouse) = backend.entries.first_mut() {
+            if let Ok((raw, profile)) = mouse.session.read_onboard_profile(0) {
+                let seed = ProfileBackup {
+                    device_id: mouse.snapshot.id.clone(),
+                    slot: 0,
+                    captured_at_epoch_secs: 1_735_230_120,
+                    profile,
+                    raw_payload_hex: onboard_profiles::to_lower_hex(&raw),
+                };
+                let _ = backend.backup_store.save_backup(&seed);
+            }
+        }
+        backend
+    }
+
+    /// Replaces the backing onboard backup store for deterministic tests.
+    pub fn set_backup_store(&mut self, store: Box<dyn OnboardBackupStore>) {
+        self.backup_store = store;
     }
 
     /// Returns recorded HID++ request packets for the mock device at `index`.
@@ -147,28 +208,42 @@ impl MockCliBackend {
 }
 
 impl LiveCliBackend {
-    /// Enumerates live Windows USB HID++ 2.0 peripherals, failing closed read-only on errors.
+    /// Enumerates live USB HID++ 2.0 peripherals via [`NativeHidTransport`], failing closed read-only on errors.
     pub fn new_live() -> Result<Self, DomainError> {
-        let collections = WindowsHidTransport::enumerate_interfaces()?;
+        let collections = NativeHidTransport::enumerate_interfaces()?;
         let mut sessions = Vec::new();
         for collection in collections {
-            let Ok(indices) = WindowsHidTransport::probe_device_indices(&collection) else {
+            let Ok(indices) = NativeHidTransport::probe_device_indices(&collection) else {
                 continue;
             };
             for (dev_idx, _proto) in indices {
-                if let Ok(transport) = WindowsHidTransport::open(&collection, dev_idx) {
+                if let Ok(transport) = NativeHidTransport::open(&collection, dev_idx) {
                     sessions.push(DeviceSession::new(transport));
                 }
             }
         }
-        Ok(Self::from_sessions("live", sessions))
+        Ok(Self::from_sessions_with_backup_store(
+            "live",
+            sessions,
+            Box::new(FileBackupStore::new(default_backups_dir())),
+        ))
     }
 }
 
 impl<T: HidTransport> SessionCliBackend<T> {
-    /// Hydrates a list of [`DeviceSession`] instances through the safe discovery path.
+    /// Hydrates a list of [`DeviceSession`] instances with an in-memory backup store.
     #[must_use]
     pub fn from_sessions(mode: &str, sessions: Vec<DeviceSession<T>>) -> Self {
+        Self::from_sessions_with_backup_store(mode, sessions, Box::new(InMemoryBackupStore::new()))
+    }
+
+    /// Hydrates a list of [`DeviceSession`] instances with an explicit backup store.
+    #[must_use]
+    pub fn from_sessions_with_backup_store(
+        mode: &str,
+        sessions: Vec<DeviceSession<T>>,
+        backup_store: Box<dyn OnboardBackupStore>,
+    ) -> Self {
         let mut entries = Vec::with_capacity(sessions.len());
         let mut snapshots = Vec::with_capacity(sessions.len());
         for session in sessions {
@@ -180,6 +255,7 @@ impl<T: HidTransport> SessionCliBackend<T> {
             mode: mode.to_string(),
             entries,
             snapshots,
+            backup_store,
         }
     }
 
@@ -420,6 +496,155 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
             .map_err(sanitize_domain_error)?;
         Ok(())
     }
+
+    fn read_equalizer(&mut self, index: usize) -> Result<HeadsetEqConfig, DomainError> {
+        let entry = self.entry_mut(index)?;
+        entry
+            .session
+            .read_equalizer()
+            .map_err(sanitize_domain_error)
+    }
+
+    fn set_equalizer(&mut self, index: usize, config: &HeadsetEqConfig) -> Result<(), DomainError> {
+        let entry = self.entry_mut(index)?;
+        Self::ensure_writable(entry)?;
+        entry
+            .session
+            .set_equalizer(config)
+            .map_err(sanitize_domain_error)
+    }
+
+    fn set_auto_power_off(
+        &mut self,
+        index: usize,
+        timeout: AutoPowerOffTimeout,
+    ) -> Result<(), DomainError> {
+        let entry = self.entry_mut(index)?;
+        Self::ensure_writable(entry)?;
+        entry
+            .session
+            .set_auto_power_off(timeout)
+            .map_err(sanitize_domain_error)
+    }
+
+    fn list_backups(&self, device_id: Option<&str>) -> Result<Vec<ProfileBackup>, DomainError> {
+        if let Some(id) = device_id {
+            return self
+                .backup_store
+                .list_backups(id)
+                .map_err(sanitize_domain_error);
+        }
+        let mut all = Vec::new();
+        for snap in &self.snapshots {
+            if let Ok(mut list) = self.backup_store.list_backups(&snap.id) {
+                all.append(&mut list);
+            }
+        }
+        all.sort_by(|a, b| {
+            b.captured_at_epoch_secs
+                .cmp(&a.captured_at_epoch_secs)
+                .then_with(|| a.device_id.cmp(&b.device_id))
+                .then_with(|| a.slot.cmp(&b.slot))
+        });
+        Ok(all)
+    }
+
+    fn restore_backup(
+        &mut self,
+        index: usize,
+        slot_one_based: Option<u8>,
+    ) -> Result<(ProfileBackup, OnboardProfile), DomainError> {
+        let ts = now_epoch_secs();
+        let entry = self
+            .entries
+            .get_mut(index)
+            .ok_or_else(|| DomainError::Validation(format!("device index {index} out of range")))?;
+        Self::ensure_writable(entry)?;
+        let device_id = entry.snapshot.id.clone();
+        let backups = self
+            .backup_store
+            .list_backups(&device_id)
+            .map_err(sanitize_domain_error)?;
+        let slot_filter = match slot_one_based {
+            None => None,
+            Some(0) => {
+                return Err(DomainError::Validation(
+                    "backup slot must be in 1..=5".to_string(),
+                ));
+            }
+            Some(slot) => Some(slot - 1),
+        };
+        let candidate = backups
+            .iter()
+            .filter(|b| match slot_filter {
+                None => true,
+                Some(slot) => b.slot == slot,
+            })
+            .max_by_key(|b| b.captured_at_epoch_secs)
+            .ok_or_else(|| {
+                DomainError::Storage(match slot_one_based {
+                    Some(slot) => format!("no backup found for '{device_id}' slot {slot}"),
+                    None => format!("no backup found for '{device_id}'"),
+                })
+            })?;
+        let profile =
+            validate_backup_for_restore(candidate, &device_id).map_err(sanitize_domain_error)?;
+        let mut scoped = DeviceIdScopedBackupStore::new(self.backup_store.as_mut(), &device_id);
+        let mut safety_backup = entry
+            .session
+            .write_onboard_profile(&profile, &mut scoped, ts)
+            .map_err(sanitize_domain_error)?;
+        safety_backup.device_id = device_id;
+        Ok((safety_backup, profile))
+    }
+
+    fn read_active_profile(&mut self, index: usize) -> Result<(u8, OnboardProfile), DomainError> {
+        let entry = self.entry_mut(index)?;
+        let slot = entry
+            .snapshot
+            .active_profile_slot
+            .and_then(|s| s.checked_sub(1))
+            .unwrap_or(0);
+        let (_raw, profile) = entry
+            .session
+            .read_onboard_profile(slot)
+            .map_err(sanitize_domain_error)?;
+        Ok((slot, profile))
+    }
+
+    fn import_profile(
+        &mut self,
+        index: usize,
+        path: &Path,
+    ) -> Result<(ProfileBackup, OnboardProfile), DomainError> {
+        let ts = now_epoch_secs();
+        let entry = self
+            .entries
+            .get_mut(index)
+            .ok_or_else(|| DomainError::Validation(format!("device index {index} out of range")))?;
+        Self::ensure_writable(entry)?;
+        let (target_device_id, profile) =
+            import_profile_from_file(path).map_err(sanitize_domain_error)?;
+        let device_id = entry.snapshot.id.clone();
+        if target_device_id != device_id {
+            return Err(DomainError::Validation(format!(
+                "profile targets device '{target_device_id}', expected '{device_id}'"
+            )));
+        }
+        let mut scoped = DeviceIdScopedBackupStore::new(self.backup_store.as_mut(), &device_id);
+        let mut safety_backup = entry
+            .session
+            .write_onboard_profile(&profile, &mut scoped, ts)
+            .map_err(sanitize_domain_error)?;
+        safety_backup.device_id = device_id;
+        Ok((safety_backup, profile))
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn hydrate_session<T: HidTransport>(

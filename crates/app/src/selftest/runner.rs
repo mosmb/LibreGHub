@@ -1,26 +1,42 @@
-//! End-to-end raw-wire self-validation suite across 14 Logitech G profiles and safety scenarios.
+//! End-to-end raw-wire self-validation suite across 16 Logitech G profiles and safety scenarios.
 
 use std::fs;
 
-use data::{FileAutoSwitchStore, InMemoryAutoSwitchStore, InMemoryBackupStore};
+use data::{
+    export_profile_to_json, import_profile_from_json, validate_backup_for_restore,
+    FileAutoSwitchStore, InMemoryAutoSwitchStore, InMemoryBackupStore,
+};
 use domain::{
-    AppProfileRule, AutoSwitchConfig, AutoSwitchStore, DeviceKind, DomainError, DpiStage,
-    KeyLedColor, LightingConfig, LightingEffect, OnboardProfile, PerKeyLightingFrame, PerKeyPreset,
-    PollingRate, RgbColor, SidetoneLevel, UsbId,
+    AppProfileRule, AutoPowerOffTimeout, AutoSwitchConfig, AutoSwitchStore, DeviceKind,
+    DomainError, DpiStage, HeadsetEqConfig, HeadsetEqPreset, KeyLedColor, LiftOffDistance,
+    LightingConfig, LightingEffect, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame,
+    PerKeyPreset, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UsbId,
 };
 use hid_windows::{
-    classify_usb_device, RawWireFrame, VirtualHidBus, VirtualHidTransport, VirtualUsbDevice,
-    WireChannel, DIRECT_DEVICE_INDEX,
+    build_iokit_path, classify_usb_device, filter_and_deduplicate_iokit_devices,
+    parse_hidpp_report_caps, parse_hidraw_uevent, parse_iokit_path, select_linux_hidraw_caps,
+    HidReportCaps, MacOsDeviceProperties, RawWireFrame, VirtualHidBus, VirtualHidTransport,
+    VirtualUsbDevice, WireChannel, DIRECT_DEVICE_INDEX,
 };
-use hidpp::codec::onboard_profiles::{verify_sector_crc, OnboardMode};
+use hidpp::codec::onboard_profiles::{to_lower_hex, verify_sector_crc, OnboardMode};
 use hidpp::codec::per_key_lighting::{scale_color, FN_COMMIT, FN_SET_KEYS_BIG, FN_SET_KEYS_SMALL};
 use hidpp::codec::root;
 use hidpp::{DeviceSession, FeatureId, HidTransport, ReportId};
+use win32_shell::linux_x11::{
+    decode_event, encode_create_window, encode_setup_request, parse_display,
+    parse_proc_status_vmrss_mb, try_take_packet, X11Event, X11Packet,
+};
+use win32_shell::login_startup::{
+    is_valid_desktop_entry, is_valid_launch_agent_plist, render_desktop_entry,
+    render_launch_agent_plist, xdg_autostart_desktop_path,
+};
 use win32_shell::tray_badge::{format_tray_tooltip, render_tray_icon_rgba};
 use win32_shell::{ShellCallbacks, ShellEvent};
 
 use crate::selftest::profiles;
-use crate::selftest::virtual_firmware::{VirtualDeviceFirmware, VirtualReceiverFirmware};
+use crate::selftest::virtual_firmware::{
+    VirtualDeviceFirmware, VirtualEqSpec, VirtualReceiverFirmware,
+};
 use crate::workbench::WorkbenchController;
 
 /// Outcome of a single end-to-end raw-wire self-test scenario.
@@ -43,7 +59,7 @@ pub struct SelfTestScenarioResult {
 /// Aggregate result returned by [`run_wire_self_test`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfTestReport {
-    /// Ordered results for all 14 self-test scenarios.
+    /// Ordered results for all 16 self-test scenarios.
     pub scenarios: Vec<SelfTestScenarioResult>,
 }
 
@@ -116,7 +132,7 @@ struct ProbeOutcome {
     frames: usize,
 }
 
-/// Runs all 14 deterministic raw-wire virtual HID bus self-validation scenarios.
+/// Runs all 16 deterministic raw-wire virtual HID bus self-validation scenarios.
 #[must_use]
 pub fn run_wire_self_test() -> SelfTestReport {
     let entries: Vec<(&str, &str, ScenarioFn)> = vec![
@@ -189,6 +205,16 @@ pub fn run_wire_self_test() -> SelfTestReport {
             "lot-c-per-key-0x8081-and-cli",
             "Lot C: 0x8081 per-key RGB raw-wire, RO 0 TX, and libreghub-cli E2E",
             scenario_lot_c_per_key_0x8081_and_cli,
+        ),
+        (
+            "lot-b-headset-eq-auto-off-hero2-and-backup-restore",
+            "Lot B: 0x8310 EQ (5/10-band), 0x1F20 v2/v1 fail-closed, 0x2202 LOD+X/Y, backup restore, JSON, CLI",
+            scenario_lot_b_headset_eq_auto_off_hero2_and_backup_restore,
+        ),
+        (
+            "cross-platform-hid-descriptors-and-x11-protocol",
+            "Cross-platform: HID report descriptor parser, sysfs uevent, IOKit dedup, X11 wire, startup plists/.desktop",
+            scenario_cross_platform_hid_descriptors_and_x11_protocol,
         ),
     ];
 
@@ -1660,4 +1686,361 @@ fn scenario_lot_c_per_key_0x8081_and_cli(ctx: &mut ScenarioCtx) -> Result<String
     }
 
     Ok("0x8081 fn 0x06/0x01/0x07 packing, 0x8071 SW control, atomic error 0x02, 0 flash writes, RO 0 TX, and 8 CLI JSON invocations verified".into())
+}
+
+fn scenario_lot_b_headset_eq_auto_off_hero2_and_backup_restore(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    let mut bus = VirtualHidBus::new();
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+        UsbId::logitech(0x0ABA),
+        0xBEEF_0B01,
+    ));
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+        UsbId::logitech(0x0AB5),
+        0xBEEF_0B02,
+    ));
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+        UsbId::logitech(0xC54D),
+        0xBEEF_0B03,
+    ));
+    let ifaces = bus.enumerate_interfaces();
+
+    let mut gprox = profiles::g_pro_x_wireless_headset();
+    for (fid, _, ver) in &mut gprox.features {
+        if *fid == FeatureId::ADC_MEASUREMENT {
+            *ver = 2;
+        }
+    }
+    gprox.features.push((FeatureId::EQUALIZER, 0, 0));
+    gprox.equalizer = Some(VirtualEqSpec {
+        db_min: -12,
+        db_max: 12,
+        frequencies_hz: vec![64, 250, 1000, 4000, 16000],
+        gains_db: vec![0, 0, 0, 0, 0],
+    });
+    gprox.auto_power_off_minutes = Some(15);
+
+    let mut rx1 = VirtualReceiverFirmware::lightspeed_20b();
+    rx1.attach_slot(DIRECT_DEVICE_INDEX, gprox);
+    let mut hs_session = DeviceSession::new(
+        VirtualHidTransport::open(&ifaces[0], DIRECT_DEVICE_INDEX, rx1)
+            .map_err(|e| e.to_string())?,
+    );
+    hs_session.discover().map_err(|e| e.to_string())?;
+    let eq = hs_session.read_equalizer().map_err(|e| e.to_string())?;
+    ctx.check(eq.info.band_count == 5, "expected 5-band 0x8310 EQ")?;
+    let mut updated_eq = eq.clone();
+    updated_eq.gains_db = vec![-2, 0, 2, 4, 2];
+    hs_session
+        .set_equalizer(&updated_eq)
+        .map_err(|e| e.to_string())?;
+    let eq_after = hs_session.read_equalizer().map_err(|e| e.to_string())?;
+    ctx.check(
+        eq_after.gains_db == vec![-2, 0, 2, 4, 2],
+        "0x8310 signed gain round-trip mismatch",
+    )?;
+    ctx.check(
+        hs_session
+            .read_auto_power_off()
+            .map_err(|e| e.to_string())?
+            .as_minutes()
+            == 15,
+        "expected initial 0x1F20 v2 auto-power-off = 15m",
+    )?;
+    hs_session
+        .set_auto_power_off(AutoPowerOffTimeout::new(30))
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        hs_session
+            .read_auto_power_off()
+            .map_err(|e| e.to_string())?
+            .as_minutes()
+            == 30,
+        "expected updated 0x1F20 v2 auto-power-off = 30m",
+    )?;
+    hs_session
+        .set_auto_power_off(AutoPowerOffTimeout::disabled())
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        hs_session
+            .read_auto_power_off()
+            .map_err(|e| e.to_string())?
+            .is_disabled(),
+        "expected 0x1F20 v2 auto-power-off disabled (0m)",
+    )?;
+    let mut preset_eq = HeadsetEqConfig::flat(eq.info);
+    preset_eq.apply_preset(HeadsetEqPreset::FpsFootsteps);
+    hs_session
+        .set_equalizer(&preset_eq)
+        .map_err(|e| e.to_string())?;
+    ctx.count_frames(hs_session.transport());
+
+    let mut g733 = profiles::g733_headset();
+    for (fid, _, ver) in &mut g733.features {
+        if *fid == FeatureId::ADC_MEASUREMENT {
+            *ver = 1;
+        }
+    }
+    g733.features.push((FeatureId::EQUALIZER, 0, 0));
+    g733.equalizer = Some(VirtualEqSpec {
+        db_min: -12,
+        db_max: 12,
+        frequencies_hz: vec![32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
+        gains_db: vec![0; 10],
+    });
+    g733.auto_power_off_minutes = Some(15);
+
+    let mut rx2 = VirtualReceiverFirmware::lightspeed_20b();
+    rx2.attach_slot(DIRECT_DEVICE_INDEX, g733);
+    let mut g733_session = DeviceSession::new(
+        VirtualHidTransport::open(&ifaces[1], DIRECT_DEVICE_INDEX, rx2)
+            .map_err(|e| e.to_string())?,
+    );
+    g733_session.discover().map_err(|e| e.to_string())?;
+    let eq10 = g733_session.read_equalizer().map_err(|e| e.to_string())?;
+    ctx.check(
+        eq10.info.band_count == 10 && eq10.info.frequencies_hz[9] == 16000,
+        "expected multi-page 10-band 0x8310 EQ on G733",
+    )?;
+    let writes_before = g733_session.transport().responder().total_write_commands;
+    let v1_err = g733_session.set_auto_power_off(AutoPowerOffTimeout::new(5));
+    ctx.check(
+        matches!(v1_err, Err(DomainError::UnsupportedFeature(_))),
+        "expected 0x1F20 v1 set_auto_power_off to fail closed",
+    )?;
+    ctx.check(
+        g733_session.transport().responder().total_write_commands == writes_before,
+        "0x1F20 v1 fail-closed must emit 0 write TX",
+    )?;
+    ctx.count_frames(g733_session.transport());
+
+    let mut rx3 = VirtualReceiverFirmware::lightspeed_20b();
+    rx3.attach_slot(0x01, profiles::g_pro_x_superlight_2());
+    let mut hero2 = DeviceSession::new(
+        VirtualHidTransport::open(&ifaces[2], 0x01, rx3).map_err(|e| e.to_string())?,
+    );
+    hero2.discover().map_err(|e| e.to_string())?;
+    let caps = hero2.read_dpi_capabilities().map_err(|e| e.to_string())?;
+    ctx.check(
+        caps.supports_independent_y && caps.supports_lod,
+        "HERO 2 must advertise independent X/Y and LOD",
+    )?;
+    let stage = DpiStage::new(0, 1600, 1200).map_err(|e| e.to_string())?;
+    hero2
+        .set_dpi_with_lod(stage, Some(LiftOffDistance::High))
+        .map_err(|e| e.to_string())?;
+    let dpi_state = hero2.read_dpi_state().map_err(|e| e.to_string())?;
+    ctx.check(
+        dpi_state.x == 1600 && dpi_state.y == 1200 && dpi_state.lod == 3,
+        "HERO 2 0x2202 X/Y+LOD write round-trip mismatch",
+    )?;
+
+    let (raw_before, prof_before) = hero2.read_onboard_profile(0).map_err(|e| e.to_string())?;
+    let dev_id = hero2.device_info().id.clone();
+    let backup = ProfileBackup {
+        device_id: dev_id.clone(),
+        slot: 0,
+        captured_at_epoch_secs: 1_735_230_120,
+        profile: prof_before.clone(),
+        raw_payload_hex: to_lower_hex(&raw_before),
+    };
+    let validated = validate_backup_for_restore(&backup, &dev_id).map_err(|e| e.to_string())?;
+    let mut store = InMemoryBackupStore::new();
+    let safety = hero2
+        .write_onboard_profile(&validated, &mut store, 1_735_230_500)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        store
+            .list_backups(&dev_id)
+            .map_err(|e| e.to_string())?
+            .len()
+            == 1
+            && safety.captured_at_epoch_secs == 1_735_230_500,
+        "restore must persist pre-restore safety backup",
+    )?;
+    let (raw_after, _) = hero2.read_onboard_profile(0).map_err(|e| e.to_string())?;
+    ctx.check(
+        verify_sector_crc(&raw_after),
+        "restored sector must maintain valid CRC-16",
+    )?;
+
+    let exported = export_profile_to_json(&dev_id, &prof_before);
+    let (imp_id, imp_prof) = import_profile_from_json(&exported).map_err(|e| e.to_string())?;
+    ctx.check(
+        imp_id == dev_id && imp_prof == prof_before,
+        "portable JSON profile export/import round-trip mismatch",
+    )?;
+    ctx.count_frames(hero2.transport());
+
+    let cli_cases: &[&[&str]] = &[
+        &["--mock", "get-eq", "--json"],
+        &["--mock", "set-eq", "--preset", "fps", "--json"],
+        &["--mock", "set-eq", "-2,0,2,4,2", "--json"],
+        &["--mock", "set-eq", "--gains", "-3,-1,1,4,3", "--json"],
+        &["--mock", "set-auto-off", "30", "--json"],
+        &["--mock", "set-auto-off", "never", "--json"],
+        &["--mock", "backups", "--json"],
+        &[
+            "--mock",
+            "--device",
+            "mouse",
+            "restore-backup",
+            "--slot",
+            "1",
+            "--json",
+        ],
+    ];
+    for &argv in cli_cases {
+        let out = crate::cli::run_cli_args(argv);
+        ctx.check(
+            out.exit_code == 0,
+            &format!("CLI {argv:?} exited {}: {}", out.exit_code, out.stderr),
+        )?;
+        let parsed =
+            data::parse_json(&out.stdout).map_err(|e| format!("CLI {argv:?} invalid JSON: {e}"))?;
+        ctx.check(
+            parsed.get("ok").and_then(data::JsonValue::as_bool) == Some(true),
+            &format!("CLI {argv:?} missing ok=true"),
+        )?;
+    }
+
+    Ok("5-band & 10-band 0x8310 EQ, 0x1F20 v2/v1 fail-closed 0 TX, 0x2202 X/Y+LOD, CRC-16 backup restore, JSON round-trip, and 8 Lot B CLI commands verified".into())
+}
+
+fn scenario_cross_platform_hid_descriptors_and_x11_protocol(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    const HID_END_COLLECTION: u8 = 192;
+    let hidpp_desc: &[u8] = &[
+        0x06,
+        0x00,
+        0xFF, // Usage Page (0xFF00)
+        0x09,
+        0x02, // Usage (0x02)
+        0xA1,
+        0x01, // Collection (Application)
+        0x85,
+        0x11, // Report ID (0x11 Long)
+        0x75,
+        0x08, // Report Size (8 bits)
+        0x95,
+        0x13, // Report Count (19 bytes)
+        0x81,
+        0x00, // Input
+        0x95,
+        0x13, // Report Count (19 bytes)
+        0x91,
+        0x00, // Output
+        HID_END_COLLECTION,
+    ];
+    let caps_list = parse_hidpp_report_caps(hidpp_desc).map_err(|e| e.to_string())?;
+    let caps = caps_list
+        .first()
+        .copied()
+        .ok_or_else(|| "expected valid HID++ 20B report descriptor caps".to_string())?;
+    ctx.check(
+        caps.usage_page == 0xFF00
+            && caps.usage == 0x0002
+            && caps.input_report_len == 20
+            && caps.output_report_len == 20,
+        "parsed HID report caps mismatch",
+    )?;
+
+    let uevent = "HID_ID=0003:0000046D:0000C547\nHID_PHYS=usb-0000:00:14.0-1/input2\nHID_NAME=Logitech USB Receiver\n";
+    let meta = parse_hidraw_uevent(uevent)
+        .ok_or_else(|| "failed to parse Linux hidraw uevent".to_string())?;
+    ctx.check(
+        meta.usb_id == UsbId::logitech(0xC547) && meta.bus_type == 0x0003,
+        "parsed Linux hidraw uevent mismatch",
+    )?;
+    let linux_caps = select_linux_hidraw_caps(&caps_list)
+        .ok_or_else(|| "expected Linux hidraw selector to accept HID++ descriptor".to_string())?;
+    ctx.check(
+        linux_caps.output_report_len == 20,
+        "Linux hidraw caps length mismatch",
+    )?;
+
+    let path = build_iokit_path(UsbId::logitech(0xC547), 0x0011_2233, 0xFF00, 0x0002);
+    ctx.check(
+        parse_iokit_path(&path) == Some((UsbId::logitech(0xC547), 0x0011_2233, 0xFF00, 0x0002)),
+        "macOS IOKit path round-trip mismatch",
+    )?;
+    let dedup = filter_and_deduplicate_iokit_devices(vec![
+        MacOsDeviceProperties {
+            usb_id: UsbId::logitech(0xC547),
+            location_id: 0x0011_2233,
+            caps: HidReportCaps {
+                usage_page: 0xFF00,
+                usage: 0x0001,
+                input_report_len: 7,
+                output_report_len: 7,
+                feature_report_len: 0,
+            },
+        },
+        MacOsDeviceProperties {
+            usb_id: UsbId::logitech(0xC547),
+            location_id: 0x0011_2233,
+            caps: HidReportCaps {
+                usage_page: 0xFF00,
+                usage: 0x0002,
+                input_report_len: 20,
+                output_report_len: 20,
+                feature_report_len: 0,
+            },
+        },
+    ]);
+    ctx.check(
+        dedup.len() == 1
+            && dedup[0].caps.output_report_len == 20
+            && dedup[0].sibling_short_path.is_some(),
+        "macOS IOKit dedup must keep 20B primary with 7B sibling",
+    )?;
+
+    let target = parse_display(":0.0").map_err(|e| e.to_string())?;
+    ctx.check(
+        matches!(target, win32_shell::linux_x11::DisplayTarget::Unix { .. }),
+        "expected Unix socket target for :0.0",
+    )?;
+    let setup = encode_setup_request("MIT-MAGIC-COOKIE-1", &[0xAA; 16]);
+    ctx.check(
+        setup.len() >= 12 && setup[0] == b'l',
+        "invalid X11 setup request header",
+    )?;
+    let create_win = encode_create_window(0x0020_0001, 0x100, 0, 0, 1040, 680, 24, 0, 0);
+    ctx.check(create_win[0] == 1, "invalid X11 CreateWindow opcode")?;
+    let mut rx_buf = [0u8; 32];
+    rx_buf[0] = 12; // Expose
+    ctx.check(
+        matches!(decode_event(&rx_buf), X11Event::Expose { .. }),
+        "X11 Expose event decode failed",
+    )?;
+    let mut stream_buf = rx_buf.to_vec();
+    ctx.check(
+        matches!(try_take_packet(&mut stream_buf), Some(X11Packet::Event(_))),
+        "X11 stream packet framing failed",
+    )?;
+    ctx.check(
+        parse_proc_status_vmrss_mb("Name:\tlibreghub\nVmRSS:\t   12288 kB\n")
+            .is_some_and(|mb| (mb - 12.0).abs() < 0.01),
+        "Linux /proc/self/status VmRSS parser mismatch",
+    )?;
+
+    let plist = render_launch_agent_plist("/Applications/LibreGHub.app/Contents/MacOS/libreghub")?;
+    ctx.check(
+        is_valid_launch_agent_plist(&plist),
+        "generated macOS LaunchAgent plist invalid",
+    )?;
+    let desktop = render_desktop_entry("/usr/local/bin/libreghub")?;
+    ctx.check(
+        is_valid_desktop_entry(&desktop),
+        "generated Linux XDG desktop entry invalid",
+    )?;
+    ctx.check(
+        xdg_autostart_desktop_path(Some("/home/u/.cfg"), Some("/home/u"))
+            .is_some_and(|p| p.ends_with("autostart/libreghub.desktop")),
+        "XDG autostart path resolution mismatch",
+    )?;
+
+    Ok("HID descriptor parser, Linux sysfs uevent, macOS IOKit dedup, X11 wire/framing, VmRSS, and LaunchAgent/.desktop validators verified".into())
 }

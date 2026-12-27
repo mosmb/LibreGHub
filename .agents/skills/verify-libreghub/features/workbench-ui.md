@@ -5,7 +5,7 @@ The pure-Rust Workbench UI renders device controls, interactive vector schematic
 ## Sub-features
 
 - `wb-render-preview` writes all 7 Workbench PNG previews (`mouse.png`, `keyboard.png`, `headset.png`, `readonly.png`, `import-modal.png`, `tray-popover.png`, `mouse-200dpi.png`) headlessly with zero windowing system required.
-- `wb-device-controls` switches across mouse, keyboard, and headset views, enforces DPI slider dragging up to 25600 DPI with non-ellipsis numeric readouts, and clips scrolled control hit-testing to the controls pane.
+- `wb-device-controls` switches across mouse, keyboard, and headset views, enforces DPI slider dragging up to 25600 DPI with non-ellipsis numeric readouts, renders `LINK X/Y` + split Y slider + `LOD` pills on `0x2202` mice, renders `HARDWARE EQ (0x8310)` preset/band controls and `AUTO POWER OFF (0x1F20)` pills on headsets, renders `Restore Latest` / `Export JSON` / `Import JSON` on onboard cards, and clips scrolled control hit-testing to the controls pane.
 - `wb-safety-and-backup` enforces backup-before-write and revert, locks all write controls in read-only mode, writes valid CRC sectors on format-3 mice, and skips flash writes on format-4 keyboards and Host-mode DPI sync.
 - `wb-tray-and-automation` tests tray popover quick actions, battery refresh ticks, dynamic tray badge selection (lowest battery), foreground auto-switch dedup/restore/read-only blocking, automation card hit-testing, and startup menu toggle state.
 - `wb-live-win32-window` (`verified-unreachable` on macOS) renders the interactive Win32 GDI/DWM window, ClearType text, and tray popover via `win32-shell`. Prerequisite: Windows 10/11 x64 host with desktop session.

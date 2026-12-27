@@ -1,5 +1,6 @@
 //! Composition root library exposing the LibreGHub Workbench UI engine, CLI engine, and controller.
 
+pub(crate) mod backup_scope;
 pub mod cli;
 pub mod selftest;
 pub mod workbench;

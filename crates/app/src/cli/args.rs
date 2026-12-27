@@ -1,7 +1,8 @@
 //! Zero-dependency CLI argument parser and command model for `libreghub-cli`.
 
 use domain::{
-    DpiStage, KeyLedColor, LightingEffect, PerKeyPreset, PollingRate, RgbColor, SidetoneLevel,
+    AutoPowerOffTimeout, DpiStage, HeadsetEqPreset, KeyLedColor, LightingEffect, PerKeyPreset,
+    PollingRate, RgbColor, SidetoneLevel,
 };
 
 /// Exit code for successful command execution.
@@ -149,6 +150,37 @@ pub enum CliCommand {
         /// Explicit `KEY=#RRGGBB` overrides applied on top of preset/base.
         overrides: Vec<KeyLedColor>,
     },
+    /// Read hardware headset equalizer capabilities and active band gains (`0x8310`).
+    GetEq,
+    /// Apply hardware headset equalizer preset or per-band signed dB gains (`0x8310`).
+    SetEq {
+        /// Optional built-in EQ preset.
+        preset: Option<HeadsetEqPreset>,
+        /// Optional explicit signed dB gains ordered from lowest to highest frequency.
+        gains_db: Option<Vec<i8>>,
+    },
+    /// Set headset auto-power-off inactivity timeout (`0x1F20` v2+).
+    SetAutoOff {
+        /// Timeout in minutes (`0` / `never` disables auto-power-off).
+        timeout: AutoPowerOffTimeout,
+    },
+    /// List stored pre-write onboard profile backups.
+    Backups,
+    /// Restore the latest validated onboard profile backup (taking a pre-restore safety backup).
+    RestoreBackup {
+        /// Optional 1-based onboard slot filter (`1..=5`).
+        slot: Option<u8>,
+    },
+    /// Export the active onboard profile to a portable JSON file (`libreghub-profile-v1`).
+    ExportProfile {
+        /// Destination JSON file path.
+        path: String,
+    },
+    /// Import a portable JSON profile envelope (taking a pre-import safety backup before write).
+    ImportProfile {
+        /// Source JSON file path.
+        path: String,
+    },
 }
 
 /// Structured error returned by argument parsing.
@@ -196,6 +228,16 @@ COMMANDS:
                                                  --base <#RRGGBB> --accent <#RRGGBB>
                                                  --brightness <0..=100>
                                         Groups: WASD, ZQSD, ARROWS, FKEYS, MODIFIERS
+  get-eq                                Read hardware headset EQ bands and gains (0x8310)
+  set-eq (--preset <p> | <b0,b1,...>)   Set hardware headset EQ (0x8310):
+                                        Presets: flat, bass, fps, voice
+                                        Gains:   comma-separated signed dB (e.g. -2,0,2,4,2)
+                                                 or --gains <b0,b1,...>
+  set-auto-off <0..=255|never>          Set headset auto-power-off timeout (0x1F20 v2+)
+  backups                               List stored onboard profile backups
+  restore-backup [--slot <1..=5>]       Restore latest validated onboard backup safely
+  export-profile <path>                 Export active onboard profile to portable JSON
+  import-profile <path>                 Import portable JSON profile safely (with backup)
 
 EXIT CODES:
   0  Success
@@ -237,7 +279,9 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
     let mut period_ms: Option<u16> = None;
     let mut brightness: Option<u8> = None;
     let mut zone: Option<u8> = None;
-    let mut preset: Option<PerKeyPreset> = None;
+    let mut preset_raw: Option<&str> = None;
+    let mut gains_raw: Option<&str> = None;
+    let mut slot_flag: Option<u8> = None;
     let mut base: Option<RgbColor> = None;
     let mut accent: Option<RgbColor> = None;
     let mut positionals: Vec<&str> = Vec::new();
@@ -300,10 +344,20 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                 .map_err(|_| err(format!("invalid --zone value '{val}' (expected 0..=255)")))?;
             zone = Some(parsed);
         } else if let Some(val) = take_flag_value(&raw, &mut idx, "--preset").map_err(err)? {
-            if preset.is_some() {
+            if preset_raw.is_some() {
                 return Err(err("--preset may only be specified once".to_string()));
             }
-            preset = Some(PerKeyPreset::parse_slug(val).map_err(|e| err(e.to_string()))?);
+            preset_raw = Some(val);
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--gains").map_err(err)? {
+            if gains_raw.is_some() {
+                return Err(err("--gains may only be specified once".to_string()));
+            }
+            gains_raw = Some(val);
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--slot").map_err(err)? {
+            if slot_flag.is_some() {
+                return Err(err("--slot may only be specified once".to_string()));
+            }
+            slot_flag = Some(parse_profile_slot(val).map_err(err)?);
         } else if let Some(val) = take_flag_value(&raw, &mut idx, "--base").map_err(err)? {
             if base.is_some() {
                 return Err(err("--base may only be specified once".to_string()));
@@ -314,6 +368,8 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                 return Err(err("--accent may only be specified once".to_string()));
             }
             accent = Some(RgbColor::parse_hex(val).map_err(|e| err(e.to_string()))?);
+        } else if is_signed_gain_list(token) {
+            positionals.push(token);
         } else if token.starts_with('-') {
             return Err(err(format!("unknown flag '{token}'")));
         } else {
@@ -346,10 +402,12 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
     };
     let rest = &positionals[1..];
 
-    let has_per_key_flags = preset.is_some() || base.is_some() || accent.is_some();
+    let has_per_key_flags = preset_raw.is_some() || base.is_some() || accent.is_some();
+    let has_lot_b_flags = gains_raw.is_some() || slot_flag.is_some();
 
     let command = match subcmd {
         "list" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
             reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             reject_unexpected_flags(
                 subcmd,
@@ -365,6 +423,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             CliCommand::List
         }
         "battery" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
             reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             reject_unexpected_flags(
                 subcmd,
@@ -383,6 +442,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             CliCommand::Battery
         }
         "set-dpi" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
             reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             reject_unexpected_flags(
                 subcmd,
@@ -401,6 +461,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             CliCommand::SetDpi { dpi_x, dpi_y, lod }
         }
         "set-polling" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
             reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             reject_unexpected_flags(
                 subcmd,
@@ -425,6 +486,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             CliCommand::SetPolling { rate }
         }
         "set-profile" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
             reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             reject_unexpected_flags(
                 subcmd,
@@ -439,20 +501,11 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                     "usage: set-profile <{CLI_MIN_PROFILE_SLOT}..={CLI_MAX_PROFILE_SLOT}>"
                 )));
             }
-            let slot = rest[0].parse::<u8>().map_err(|_| {
-                err(format!(
-                    "invalid profile slot '{}' (expected {CLI_MIN_PROFILE_SLOT}..={CLI_MAX_PROFILE_SLOT})",
-                    rest[0]
-                ))
-            })?;
-            if !(CLI_MIN_PROFILE_SLOT..=CLI_MAX_PROFILE_SLOT).contains(&slot) {
-                return Err(err(format!(
-                    "profile slot {slot} outside allowed range {CLI_MIN_PROFILE_SLOT}..={CLI_MAX_PROFILE_SLOT}"
-                )));
-            }
+            let slot = parse_profile_slot(rest[0]).map_err(err)?;
             CliCommand::SetProfile { slot }
         }
         "set-rgb" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
             reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             if lod.is_some() {
                 return Err(err("--lod is only valid with `set-dpi`".to_string()));
@@ -465,6 +518,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             }
         }
         "set-sidetone" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
             reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
             reject_unexpected_flags(
                 subcmd,
@@ -482,6 +536,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             CliCommand::SetSidetone { level }
         }
         "set-keys" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
             reject_unexpected_flags(
                 subcmd,
                 lod.is_some(),
@@ -490,6 +545,12 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                 zone.is_some(),
             )
             .map_err(err)?;
+            let preset = match preset_raw {
+                Some(raw_p) => {
+                    Some(PerKeyPreset::parse_slug(raw_p).map_err(|e| err(e.to_string()))?)
+                }
+                None => None,
+            };
             let overrides = parse_key_overrides(rest).map_err(err)?;
             if preset.is_none() && overrides.is_empty() {
                 return Err(err(
@@ -502,6 +563,166 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                 accent,
                 brightness,
                 overrides,
+            }
+        }
+        "get-eq" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if !rest.is_empty() {
+                return Err(err(format!(
+                    "unexpected argument '{}' for `get-eq`",
+                    rest[0]
+                )));
+            }
+            CliCommand::GetEq
+        }
+        "set-eq" => {
+            if slot_flag.is_some() {
+                return Err(err("--slot is only valid with `restore-backup`".to_string()));
+            }
+            if base.is_some() || accent.is_some() {
+                return Err(err(
+                    "--base and --accent are only valid with `set-keys`".to_string()
+                ));
+            }
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            let has_gains_arg = gains_raw.is_some() || !rest.is_empty();
+            if preset_raw.is_some() && has_gains_arg {
+                return Err(err(
+                    "specify either `--preset <name>` or explicit gains `<b0,b1,...>`, not both"
+                        .to_string(),
+                ));
+            }
+            if let Some(raw_p) = preset_raw {
+                let preset = HeadsetEqPreset::parse(raw_p).map_err(|e| err(e.to_string()))?;
+                CliCommand::SetEq {
+                    preset: Some(preset),
+                    gains_db: None,
+                }
+            } else {
+                let raw_list = match (gains_raw, rest) {
+                    (Some(g), []) => g,
+                    (None, [single]) => *single,
+                    _ => {
+                        return Err(err(
+                            "usage: set-eq (--preset flat|bass|fps|voice | --gains <b0,b1,...> | <b0,b1,...>)"
+                                .to_string(),
+                        ));
+                    }
+                };
+                let gains_db = parse_eq_gains(raw_list).map_err(err)?;
+                CliCommand::SetEq {
+                    preset: None,
+                    gains_db: Some(gains_db),
+                }
+            }
+        }
+        "set-auto-off" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if rest.len() != 1 {
+                return Err(err("usage: set-auto-off <0..=255|never>".to_string()));
+            }
+            let timeout = parse_auto_off(rest[0]).map_err(err)?;
+            CliCommand::SetAutoOff { timeout }
+        }
+        "backups" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if !rest.is_empty() {
+                return Err(err(format!(
+                    "unexpected argument '{}' for `backups`",
+                    rest[0]
+                )));
+            }
+            CliCommand::Backups
+        }
+        "restore-backup" => {
+            if gains_raw.is_some() {
+                return Err(err("--gains is only valid with `set-eq`".to_string()));
+            }
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if !rest.is_empty() {
+                return Err(err(format!(
+                    "unexpected argument '{}' for `restore-backup`",
+                    rest[0]
+                )));
+            }
+            CliCommand::RestoreBackup { slot: slot_flag }
+        }
+        "export-profile" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if rest.len() != 1 || rest[0].trim().is_empty() {
+                return Err(err("usage: export-profile <path>".to_string()));
+            }
+            CliCommand::ExportProfile {
+                path: rest[0].to_string(),
+            }
+        }
+        "import-profile" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if rest.len() != 1 || rest[0].trim().is_empty() {
+                return Err(err("usage: import-profile <path>".to_string()));
+            }
+            CliCommand::ImportProfile {
+                path: rest[0].to_string(),
             }
         }
         other => {
@@ -565,10 +786,62 @@ fn reject_unexpected_flags(
 fn reject_per_key_flags(subcmd: &str, has_per_key_flags: bool) -> Result<(), String> {
     if has_per_key_flags {
         return Err(format!(
-            "--preset, --base, and --accent are only valid with `set-keys`, not `{subcmd}`"
+            "--preset, --base, and --accent are not valid with `{subcmd}`"
         ));
     }
     Ok(())
+}
+
+fn reject_lot_b_flags(subcmd: &str, has_lot_b_flags: bool) -> Result<(), String> {
+    if has_lot_b_flags {
+        return Err(format!("--gains and --slot are not valid with `{subcmd}`"));
+    }
+    Ok(())
+}
+
+fn is_signed_gain_list(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() >= 2 && bytes[0] == b'-' && bytes[1].is_ascii_digit()
+}
+
+fn parse_profile_slot(raw: &str) -> Result<u8, String> {
+    let slot = raw.parse::<u8>().map_err(|_| {
+        format!(
+            "invalid profile slot '{raw}' (expected {CLI_MIN_PROFILE_SLOT}..={CLI_MAX_PROFILE_SLOT})"
+        )
+    })?;
+    if !(CLI_MIN_PROFILE_SLOT..=CLI_MAX_PROFILE_SLOT).contains(&slot) {
+        return Err(format!(
+            "profile slot {slot} outside allowed range {CLI_MIN_PROFILE_SLOT}..={CLI_MAX_PROFILE_SLOT}"
+        ));
+    }
+    Ok(slot)
+}
+
+fn parse_eq_gains(raw: &str) -> Result<Vec<i8>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("EQ gains list must not be empty".to_string());
+    }
+    let mut gains = Vec::new();
+    for part in trimmed.split(',') {
+        let g = part.trim().parse::<i8>().map_err(|_| {
+            format!("invalid EQ gain '{part}' (expected signed integer dB, e.g. -2,0,2,4,2)")
+        })?;
+        gains.push(g);
+    }
+    Ok(gains)
+}
+
+fn parse_auto_off(raw: &str) -> Result<AutoPowerOffTimeout, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "never" | "off" | "disable" | "disabled") {
+        return Ok(AutoPowerOffTimeout::disabled());
+    }
+    let mins = lower
+        .parse::<u8>()
+        .map_err(|_| format!("invalid auto-off timeout '{raw}' (expected 0..=255 or 'never')"))?;
+    Ok(AutoPowerOffTimeout::new(mins))
 }
 
 fn parse_key_overrides(tokens: &[&str]) -> Result<Vec<KeyLedColor>, String> {
