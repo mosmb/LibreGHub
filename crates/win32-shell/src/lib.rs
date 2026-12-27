@@ -16,8 +16,9 @@ pub mod types;
 mod win32_gui;
 
 pub use platform::{
-    pick_open_file, query_process_memory_mb, query_reduced_motion, query_start_at_login,
-    query_start_with_windows, run_shell, set_start_at_login, set_start_with_windows,
+    pick_open_file, query_foreground_process_name, query_process_memory_mb, query_reduced_motion,
+    query_start_at_login, query_start_with_windows, query_usb_topology_signature, run_shell,
+    send_desktop_notification, set_start_at_login, set_start_with_windows,
 };
 pub use types::{
     FrameBuffer, HostMetrics, RenderedFrame, ShellAction, ShellCallbacks, ShellColor, ShellConfig,

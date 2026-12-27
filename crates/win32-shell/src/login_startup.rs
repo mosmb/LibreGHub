@@ -8,11 +8,20 @@ use std::path::{Path, PathBuf};
 /// macOS `LaunchAgents` bundle label for LibreGHub.
 pub const LAUNCH_AGENT_LABEL: &str = "io.libreghub.app";
 
+/// macOS `LaunchAgents` bundle label for LibreGHub headless daemon mode.
+pub const LAUNCH_AGENT_DAEMON_LABEL: &str = "io.libreghub.daemon";
+
 /// macOS `LaunchAgents` filename.
 pub const LAUNCH_AGENT_FILENAME: &str = "io.libreghub.app.plist";
 
+/// macOS `LaunchAgents` filename for headless daemon mode.
+pub const LAUNCH_AGENT_DAEMON_FILENAME: &str = "io.libreghub.daemon.plist";
+
 /// Linux XDG autostart desktop entry filename.
 pub const XDG_AUTOSTART_FILENAME: &str = "libreghub.desktop";
+
+/// Linux systemd user unit filename for headless daemon mode.
+pub const SYSTEMD_DAEMON_UNIT_FILENAME: &str = "libreghub.service";
 
 /// Returns `~/Library/LaunchAgents/io.libreghub.app.plist` given the user's home directory.
 #[must_use]
@@ -44,28 +53,113 @@ pub fn xml_escape(input: &str) -> String {
 ///
 /// Rejects empty, relative, or control-character-containing paths.
 pub fn render_launch_agent_plist(exe_path: &str) -> Result<String, String> {
+    render_plist_with_arg(
+        LAUNCH_AGENT_LABEL,
+        exe_path,
+        "--minimized",
+        "Interactive",
+        false,
+    )
+}
+
+/// Generates a macOS `LaunchAgent` plist launching `exe_path` in headless `--daemon` mode.
+///
+/// Rejects empty, relative, or control-character-containing paths.
+pub fn render_macos_daemon_launch_agent_plist(exe_path: &str) -> Result<String, String> {
+    render_plist_with_arg(
+        LAUNCH_AGENT_DAEMON_LABEL,
+        exe_path,
+        "--daemon",
+        "Background",
+        true,
+    )
+}
+
+fn render_plist_with_arg(
+    label: &str,
+    exe_path: &str,
+    arg: &str,
+    process_type: &str,
+    keep_alive: bool,
+) -> Result<String, String> {
     let trimmed = validate_unix_abs_exe_path(exe_path)?;
     let escaped = xml_escape(trimmed);
+    let keep_alive_block = if keep_alive {
+        "    <key>KeepAlive</key>\n    <true/>\n"
+    } else {
+        ""
+    };
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>{LAUNCH_AGENT_LABEL}</string>
+    <string>{label}</string>
     <key>ProgramArguments</key>
     <array>
         <string>{escaped}</string>
-        <string>--minimized</string>
+        <string>{arg}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
-    <key>ProcessType</key>
-    <string>Interactive</string>
+{keep_alive_block}    <key>ProcessType</key>
+    <string>{process_type}</string>
 </dict>
 </plist>
 "#
     ))
+}
+
+/// Generates a Linux systemd user service unit launching `exe_path --daemon`.
+///
+/// Rejects empty, relative, or control-character-containing paths.
+pub fn render_linux_systemd_daemon_unit(exe_path: &str) -> Result<String, String> {
+    let trimmed = validate_unix_abs_exe_path(exe_path)?;
+    let exec_bin = escape_systemd_exec_arg(trimmed)?;
+    Ok(format!(
+        "[Unit]\n\
+Description=LibreGHub headless daemon\n\
+After=default.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+ExecStart={exec_bin} --daemon\n\
+Restart=on-failure\n\
+RestartSec=3\n\
+\n\
+[Install]\n\
+WantedBy=default.target\n"
+    ))
+}
+
+fn escape_systemd_exec_arg(arg: &str) -> Result<String, String> {
+    if arg.is_empty() {
+        return Err("systemd ExecStart argument must not be empty.".to_string());
+    }
+    if arg.chars().any(char::is_control) {
+        return Err("systemd ExecStart argument contains control characters.".to_string());
+    }
+    let needs_quote = arg
+        .chars()
+        .any(|c| matches!(c, ' ' | '\t' | '"' | '\'' | '\\' | ';' | '$' | '*'));
+    let mut out = String::with_capacity(arg.len() + 2);
+    if needs_quote {
+        out.push('"');
+    }
+    for ch in arg.chars() {
+        match ch {
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            '\\' if needs_quote => out.push_str("\\\\"),
+            '"' if needs_quote => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    if needs_quote {
+        out.push('"');
+    }
+    Ok(out)
 }
 
 /// Checks whether a LaunchAgent plist file enables LibreGHub at login.

@@ -948,6 +948,414 @@ fn u32_le(bytes: &[u8], offset: usize) -> Result<u32, String> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+/// USB vendor ID for Logitech peripherals (`0x046D`).
+pub const LOGITECH_USB_VID: u32 = 0x046D;
+
+const SWAY_IPC_MAGIC: &[u8; 6] = b"i3-ipc";
+const SWAY_IPC_TYPE_GET_TREE: u32 = 4;
+const SWAY_IPC_HEADER_LEN: usize = 14;
+/// Maximum Sway/i3 IPC `GET_TREE` reply payload size accepted (1 MiB).
+pub const MAX_SWAY_TREE_BYTES: usize = 1_048_576;
+const MINI_JSON_MAX_DEPTH: usize = 64;
+
+/// Builds a deterministic signature for attached Logitech (`0x046D`) `/sys/class/hidraw` devices.
+#[must_use]
+pub fn compute_hidraw_topology_signature(entries: &[(String, String)]) -> String {
+    let mut matched = Vec::<(String, String, String)>::new();
+    for (dev_name, uevent) in entries {
+        let mut hid_id: Option<String> = None;
+        let mut hid_uniq = String::new();
+        let mut is_logitech = false;
+        for line in uevent.lines() {
+            if let Some(val) = line.strip_prefix("HID_ID=") {
+                if hid_id_matches_vendor(val, LOGITECH_USB_VID) {
+                    is_logitech = true;
+                    hid_id = Some(val.trim().to_ascii_uppercase());
+                }
+            } else if let Some(val) = line.strip_prefix("HID_UNIQ=") {
+                hid_uniq = val.trim().to_string();
+            }
+        }
+        if is_logitech {
+            if let Some(id) = hid_id {
+                matched.push((dev_name.clone(), id, hid_uniq));
+            }
+        }
+    }
+    matched.sort();
+    matched
+        .into_iter()
+        .map(|(dev, id, uniq)| {
+            if uniq.is_empty() {
+                format!("{dev}:{id}")
+            } else {
+                format!("{dev}:{id}:{uniq}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn hid_id_matches_vendor(raw: &str, expected_vid: u32) -> bool {
+    let mut parts = raw.trim().split(':');
+    let _bus = parts.next();
+    let Some(vid_hex) = parts.next() else {
+        return false;
+    };
+    u32::from_str_radix(vid_hex.trim(), 16).is_ok_and(|vid| vid == expected_vid)
+}
+
+/// Encodes a Sway/i3 IPC `GET_TREE` request frame (14 bytes).
+#[must_use]
+pub fn encode_sway_ipc_get_tree() -> [u8; 14] {
+    let mut buf = [0u8; 14];
+    buf[..6].copy_from_slice(SWAY_IPC_MAGIC);
+    buf[6..10].copy_from_slice(&0u32.to_le_bytes());
+    buf[10..14].copy_from_slice(&SWAY_IPC_TYPE_GET_TREE.to_le_bytes());
+    buf
+}
+
+fn parse_sway_ipc_header(header: &[u8; SWAY_IPC_HEADER_LEN]) -> Option<usize> {
+    if &header[..6] != SWAY_IPC_MAGIC {
+        return None;
+    }
+    let len = usize::try_from(u32::from_le_bytes([
+        header[6], header[7], header[8], header[9],
+    ]))
+    .ok()?;
+    let msg_type = u32::from_le_bytes([header[10], header[11], header[12], header[13]]);
+    if msg_type != SWAY_IPC_TYPE_GET_TREE {
+        return None;
+    }
+    Some(len)
+}
+
+/// Validates a Sway/i3 IPC reply frame and returns its JSON payload slice.
+#[must_use]
+pub fn decode_sway_ipc_reply(bytes: &[u8]) -> Option<&[u8]> {
+    let header: &[u8; SWAY_IPC_HEADER_LEN] = bytes.get(..SWAY_IPC_HEADER_LEN)?.try_into().ok()?;
+    let len = parse_sway_ipc_header(header)?;
+    let end = SWAY_IPC_HEADER_LEN.checked_add(len)?;
+    if bytes.len() < end {
+        return None;
+    }
+    Some(&bytes[SWAY_IPC_HEADER_LEN..end])
+}
+
+/// Reads exactly one framed Sway/i3 IPC `GET_TREE` reply without waiting for socket EOF.
+pub fn read_sway_ipc_reply(
+    reader: &mut impl std::io::Read,
+    max_payload_bytes: usize,
+) -> Option<Vec<u8>> {
+    let mut header = [0u8; SWAY_IPC_HEADER_LEN];
+    reader.read_exact(&mut header).ok()?;
+    let payload_len = parse_sway_ipc_header(&header)?;
+    if payload_len > max_payload_bytes {
+        return None;
+    }
+    let mut payload = vec![0u8; payload_len];
+    reader.read_exact(&mut payload).ok()?;
+    Some(payload)
+}
+
+/// Extracts the normalized foreground application name from Hyprland `j/activewindow` JSON.
+#[must_use]
+pub fn parse_hyprland_active_window_json(raw: &str) -> Option<String> {
+    let val = parse_mini_json(raw)?;
+    let class = val
+        .get_str("class")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| val.get_str("initialClass").filter(|s| !s.trim().is_empty()))?;
+    crate::tray_badge::normalize_process_basename(class)
+}
+
+/// Extracts the normalized focused application name from Sway `GET_TREE` JSON.
+#[must_use]
+pub fn parse_sway_tree_focused_app(raw: &str) -> Option<String> {
+    let root = parse_mini_json(raw)?;
+    find_sway_focused_app(&root)
+}
+
+fn find_sway_focused_app(node: &MiniJson) -> Option<String> {
+    let is_focused = node.get_bool("focused") == Some(true);
+    if is_focused {
+        if let Some(app_id) = node.get_str("app_id").filter(|s| !s.trim().is_empty()) {
+            return crate::tray_badge::normalize_process_basename(app_id);
+        }
+        if let Some(props) = node.get("window_properties") {
+            if let Some(class) = props.get_str("class").filter(|s| !s.trim().is_empty()) {
+                return crate::tray_badge::normalize_process_basename(class);
+            }
+        }
+    }
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(MiniJson::Array(children)) = node.get(key) {
+            for child in children {
+                if let Some(found) = find_sway_focused_app(child) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+enum MiniJson {
+    Null,
+    Bool(bool),
+    Number,
+    Str(String),
+    Array(Vec<MiniJson>),
+    Object(Vec<(String, MiniJson)>),
+}
+
+impl MiniJson {
+    fn get(&self, key: &str) -> Option<&MiniJson> {
+        match self {
+            Self::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn get_str(&self, key: &str) -> Option<&str> {
+        match self.get(key) {
+            Some(Self::Str(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.get(key) {
+            Some(Self::Bool(b)) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
+struct MiniJsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+fn parse_mini_json(raw: &str) -> Option<MiniJson> {
+    let mut parser = MiniJsonParser {
+        bytes: raw.as_bytes(),
+        pos: 0,
+    };
+    let val = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos == parser.bytes.len() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+impl MiniJsonParser<'_> {
+    fn skip_ws(&mut self) {
+        while self
+            .bytes
+            .get(self.pos)
+            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<MiniJson> {
+        if depth > MINI_JSON_MAX_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match *self.bytes.get(self.pos)? {
+            b'"' => self.parse_string().map(MiniJson::Str),
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b't' => self.consume_lit(b"true").map(|()| MiniJson::Bool(true)),
+            b'f' => self.consume_lit(b"false").map(|()| MiniJson::Bool(false)),
+            b'n' => self.consume_lit(b"null").map(|()| MiniJson::Null),
+            b'-' | b'0'..=b'9' => self.skip_number().map(|()| MiniJson::Number),
+            _ => None,
+        }
+    }
+
+    fn consume_lit(&mut self, lit: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn skip_number(&mut self) -> Option<()> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return None;
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return None;
+            }
+        }
+        if self
+            .bytes
+            .get(self.pos)
+            .is_some_and(|b| matches!(b, b'e' | b'E'))
+        {
+            self.pos += 1;
+            if self
+                .bytes
+                .get(self.pos)
+                .is_some_and(|b| matches!(b, b'+' | b'-'))
+            {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return None;
+            }
+        }
+        (self.pos > start).then_some(())
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0C'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = self.bytes.get(self.pos..self.pos + 4)?;
+                            let hex_str = std::str::from_utf8(hex).ok()?;
+                            let code = u32::from_str_radix(hex_str, 16).ok()?;
+                            self.pos += 4;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                    let low_hex = self.bytes.get(self.pos + 2..self.pos + 6)?;
+                                    let low_str = std::str::from_utf8(low_hex).ok()?;
+                                    let low = u32::from_str_radix(low_str, 16).ok()?;
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        let combined =
+                                            0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                        out.push(char::from_u32(combined)?);
+                                        self.pos += 6;
+                                    } else {
+                                        return None;
+                                    }
+                                } else {
+                                    return None;
+                                }
+                            } else {
+                                out.push(char::from_u32(code)?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1F => return None,
+                0x20..=0x7F => {
+                    out.push(char::from(b));
+                    self.pos += 1;
+                }
+                _ => {
+                    let rest = std::str::from_utf8(self.bytes.get(self.pos..)?).ok()?;
+                    let ch = rest.chars().next()?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<MiniJson> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Some(MiniJson::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match *self.bytes.get(self.pos)? {
+                b',' => self.pos += 1,
+                b']' => {
+                    self.pos += 1;
+                    return Some(MiniJson::Array(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<MiniJson> {
+        self.pos += 1;
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Some(MiniJson::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return None;
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            entries.push((key, val));
+            self.skip_ws();
+            match *self.bytes.get(self.pos)? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Some(MiniJson::Object(entries));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod runtime {
     use std::collections::VecDeque;
@@ -960,14 +1368,16 @@ mod runtime {
     use std::time::{Duration, Instant};
 
     use super::{
-        encode_change_property, encode_create_gc, encode_create_window, encode_destroy_window,
-        encode_free_gc, encode_get_property, encode_intern_atom, encode_map_window,
-        encode_put_image_chunks, encode_setup_request, encode_unmap_window,
-        encode_wm_normal_hints_min_size, pack_bgra_cropped, parse_display, parse_proc_statm_rss_mb,
-        parse_proc_status_vmrss_mb, parse_setup_reply_body, parse_xauthority, pop_matching_reply,
+        compute_hidraw_topology_signature, encode_change_property, encode_create_gc,
+        encode_create_window, encode_destroy_window, encode_free_gc, encode_get_property,
+        encode_intern_atom, encode_map_window, encode_put_image_chunks, encode_setup_request,
+        encode_sway_ipc_get_tree, encode_unmap_window, encode_wm_normal_hints_min_size,
+        pack_bgra_cropped, parse_display, parse_hyprland_active_window_json,
+        parse_proc_statm_rss_mb, parse_proc_status_vmrss_mb, parse_setup_reply_body,
+        parse_sway_tree_focused_app, parse_xauthority, pop_matching_reply, read_sway_ipc_reply,
         select_mit_magic_cookie, try_take_packet, x11_keycode_to_vk, DisplayTarget, X11Event,
         X11Packet, X11Reply, X11SetupInfo, XidAllocator, ATOM_ATOM, ATOM_CARDINAL, ATOM_STRING,
-        ATOM_WINDOW, ATOM_WM_NAME,
+        ATOM_WINDOW, ATOM_WM_NAME, MAX_SWAY_TREE_BYTES,
     };
     use crate::text_raster::rasterize_text_commands;
     use crate::tray_badge::normalize_process_basename;
@@ -978,7 +1388,11 @@ mod runtime {
     const FRAME_POLL_TIMEOUT: Duration = Duration::from_millis(25);
     const ANIMATION_INTERVAL: Duration = Duration::from_millis(50);
     const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(250);
+    const USB_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(250);
+    const USB_TOPOLOGY_DEBOUNCE: Duration = Duration::from_millis(400);
     const BATTERY_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+    const WAYLAND_IPC_TIMEOUT: Duration = Duration::from_millis(200);
+    const MAX_HYPRLAND_REPLY_BYTES: u64 = 65_536;
 
     enum X11Stream {
         Unix(UnixStream),
@@ -1290,6 +1704,103 @@ mod runtime {
         std::env::var("GTK_ENABLE_ANIMATIONS").is_ok_and(|v| v.trim() == "0")
     }
 
+    pub(crate) fn query_linux_hid_topology_signature() -> Option<String> {
+        let dir = std::fs::read_dir("/sys/class/hidraw").ok()?;
+        let mut entries = Vec::new();
+        for item in dir.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            let uevent_path = item.path().join("device").join("uevent");
+            if let Ok(uevent) = std::fs::read_to_string(uevent_path) {
+                entries.push((name, uevent));
+            }
+        }
+        Some(compute_hidraw_topology_signature(&entries))
+    }
+
+    fn query_hyprland_foreground_process() -> Option<String> {
+        let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+        if sig.is_empty() || sig.contains('/') || sig.contains("..") {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            if !xdg.is_empty() {
+                candidates.push(
+                    PathBuf::from(xdg)
+                        .join("hypr")
+                        .join(&sig)
+                        .join(".socket.sock"),
+                );
+            }
+        }
+        candidates.push(PathBuf::from("/tmp/hypr").join(&sig).join(".socket.sock"));
+        for path in candidates {
+            let Ok(mut stream) = UnixStream::connect(&path) else {
+                continue;
+            };
+            let _ = stream.set_read_timeout(Some(WAYLAND_IPC_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(WAYLAND_IPC_TIMEOUT));
+            if stream.write_all(b"j/activewindow").is_err() {
+                continue;
+            }
+            let mut buf = Vec::new();
+            if stream
+                .take(MAX_HYPRLAND_REPLY_BYTES)
+                .read_to_end(&mut buf)
+                .is_err()
+            {
+                continue;
+            }
+            if let Ok(raw) = std::str::from_utf8(&buf) {
+                if let Some(app) = parse_hyprland_active_window_json(raw) {
+                    return Some(app);
+                }
+            }
+        }
+        None
+    }
+
+    fn query_sway_foreground_process() -> Option<String> {
+        let sock = std::env::var("SWAYSOCK").ok()?;
+        if sock.is_empty() {
+            return None;
+        }
+        let mut stream = UnixStream::connect(&sock).ok()?;
+        let _ = stream.set_read_timeout(Some(WAYLAND_IPC_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(WAYLAND_IPC_TIMEOUT));
+        let req = encode_sway_ipc_get_tree();
+        stream.write_all(&req).ok()?;
+        let payload = read_sway_ipc_reply(&mut stream, MAX_SWAY_TREE_BYTES)?;
+        let json = std::str::from_utf8(&payload).ok()?;
+        parse_sway_tree_focused_app(json)
+    }
+
+    pub(crate) fn query_linux_wayland_foreground_process() -> Option<String> {
+        query_hyprland_foreground_process().or_else(query_sway_foreground_process)
+    }
+
+    pub(crate) fn query_linux_foreground_process() -> Option<String> {
+        if let Some(app) = query_linux_wayland_foreground_process() {
+            return Some(app);
+        }
+        let mut conn = X11Connection::connect_env().ok()?;
+        let active = conn.intern_atom("_NET_ACTIVE_WINDOW", true).ok()?;
+        let pid = conn.intern_atom("_NET_WM_PID", true).ok()?;
+        query_foreground_app(&mut conn, active, pid).ok().flatten()
+    }
+
+    pub(crate) fn send_linux_notification(title: &str, body: &str) -> Result<(), String> {
+        let status = Command::new("notify-send")
+            .args(["--app-name=LibreGHub", "--", title, body])
+            .status()
+            .map_err(|err| format!("Failed to invoke notify-send: {err}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("notify-send exited with status {status}."))
+        }
+    }
+
     pub(crate) fn pick_linux_open_file(title: &str) -> Option<String> {
         if let Ok(output) = Command::new("zenity")
             .args([
@@ -1401,8 +1912,11 @@ mod runtime {
         let mut last_title = config.app_title.clone();
         let mut last_anim = Instant::now();
         let mut last_fg_poll = Instant::now();
+        let mut last_usb_poll = Instant::now();
         let mut last_battery = Instant::now();
         let mut last_fg_app: Option<String> = None;
+        let mut last_usb_sig: Option<String> = query_linux_hid_topology_signature();
+        let mut pending_usb_change: Option<(Option<String>, Instant)> = None;
 
         'main: loop {
             if needs_redraw && window_mapped {
@@ -1541,11 +2055,45 @@ mod runtime {
 
             if now.duration_since(last_fg_poll) >= FOREGROUND_POLL_INTERVAL {
                 last_fg_poll = now;
-                let fg = query_foreground_app(&mut conn, atom_net_active_window, atom_net_wm_pid)?;
+                let fg = query_foreground_app(&mut conn, atom_net_active_window, atom_net_wm_pid)?
+                    .or_else(query_linux_wayland_foreground_process);
                 if fg != last_fg_app {
                     last_fg_app = fg.clone();
                     let action = callbacks
                         .handle_event(ShellEvent::ForegroundAppChanged { process_name: fg });
+                    if apply_action(
+                        action,
+                        &mut conn,
+                        wid,
+                        &mut window_mapped,
+                        &mut needs_redraw,
+                        &config.app_title,
+                        callbacks,
+                    )? {
+                        break 'main;
+                    }
+                }
+            }
+
+            if now.duration_since(last_usb_poll) >= USB_TOPOLOGY_POLL_INTERVAL {
+                last_usb_poll = now;
+                let current_sig = query_linux_hid_topology_signature();
+                if current_sig != last_usb_sig {
+                    let pending_matches = pending_usb_change
+                        .as_ref()
+                        .is_some_and(|(sig, _)| *sig == current_sig);
+                    if !pending_matches {
+                        pending_usb_change = Some((current_sig, now));
+                    }
+                } else {
+                    pending_usb_change = None;
+                }
+            }
+            if let Some((ref sig, changed_at)) = pending_usb_change {
+                if now.duration_since(changed_at) >= USB_TOPOLOGY_DEBOUNCE {
+                    last_usb_sig = sig.clone();
+                    pending_usb_change = None;
+                    let action = callbacks.handle_event(ShellEvent::UsbTopologyChanged);
                     if apply_action(
                         action,
                         &mut conn,
@@ -1635,5 +2183,7 @@ mod runtime {
 
 #[cfg(target_os = "linux")]
 pub(crate) use runtime::{
-    pick_linux_open_file, query_linux_memory_mb, query_linux_reduced_motion, run_linux_x11_shell,
+    pick_linux_open_file, query_linux_foreground_process, query_linux_hid_topology_signature,
+    query_linux_memory_mb, query_linux_reduced_motion, run_linux_x11_shell,
+    send_linux_notification,
 };

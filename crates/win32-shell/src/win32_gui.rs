@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use crate::tray_badge::{
     format_startup_command, format_tray_tooltip, normalize_process_basename, render_tray_icon_rgba,
@@ -44,6 +45,8 @@ type WinEventProc = unsafe extern "system" fn(Hwineventhook, Dword, Hwnd, i32, i
 thread_local! {
     static FOREGROUND_NOTIFY_HWND: Cell<Hwnd> = const { Cell::new(0) };
 }
+
+static ACTIVE_TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 const DWMWA_USE_IMMUTABLE_DARK_MODE: Dword = 20;
@@ -99,6 +102,8 @@ const NIM_DELETE: Dword = 0x0000_0002;
 const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
 const NIF_TIP: u32 = 0x0000_0004;
+const NIF_INFO: u32 = 0x0000_0010;
+const NIIF_WARNING: Dword = 0x0000_0002;
 
 const MF_STRING: u32 = 0x0000_0000;
 const MF_CHECKED: u32 = 0x0000_0008;
@@ -143,6 +148,10 @@ const REG_SZ: Dword = 1;
 const ERROR_SUCCESS: i32 = 0;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_INSUFFICIENT_BUFFER: Dword = 122;
+const ERROR_NO_MORE_ITEMS: Dword = 259;
+const INVALID_HANDLE_VALUE: Handle = -1;
+const DIGCF_PRESENT: Dword = 0x0000_0002;
+const DIGCF_DEVICEINTERFACE: Dword = 0x0000_0010;
 const STARTUP_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_VALUE_NAME: &str = "LibreGHub";
 
@@ -281,6 +290,14 @@ struct Guid {
 }
 
 #[repr(C)]
+struct SpDeviceInterfaceData {
+    cb_size: Dword,
+    interface_class_guid: Guid,
+    flags: Dword,
+    reserved: usize,
+}
+
+#[repr(C)]
 struct DevBroadcastDeviceInterfaceW {
     dbcc_size: Dword,
     dbcc_devicetype: Dword,
@@ -361,6 +378,7 @@ const _: () = {
     assert!(size_of::<ProcessMemoryCounters>() == 72);
     assert!(size_of::<MinMaxInfo>() == 40);
     assert!(size_of::<DevBroadcastDeviceInterfaceW>() == 32);
+    assert!(size_of::<SpDeviceInterfaceData>() == 32);
     assert!(HKEY_CURRENT_USER == -2_147_483_647isize);
 };
 
@@ -620,6 +638,32 @@ extern "system" {
     ) -> Hresult;
 }
 
+#[link(name = "setupapi")]
+extern "system" {
+    fn SetupDiGetClassDevsW(
+        class_guid: *const Guid,
+        enumerator: *const u16,
+        hwnd_parent: Hwnd,
+        flags: Dword,
+    ) -> Handle;
+    fn SetupDiEnumDeviceInterfaces(
+        device_info_set: Handle,
+        device_info_data: *const c_void,
+        interface_class_guid: *const Guid,
+        member_index: Dword,
+        device_interface_data: *mut SpDeviceInterfaceData,
+    ) -> Bool;
+    fn SetupDiGetDeviceInterfaceDetailW(
+        device_info_set: Handle,
+        device_interface_data: *const SpDeviceInterfaceData,
+        device_interface_detail_data: *mut u8,
+        device_interface_detail_data_size: Dword,
+        required_size: *mut Dword,
+        device_info_data: *mut c_void,
+    ) -> Bool;
+    fn SetupDiDestroyDeviceInfoList(device_info_set: Handle) -> Bool;
+}
+
 struct HdcReleaseGuard {
     hwnd: Hwnd,
     hdc: Hdc,
@@ -744,6 +788,20 @@ impl Drop for OwnedRegKey {
             // SAFETY: closes the registry key opened by RegOpenKeyExW.
             unsafe {
                 RegCloseKey(self.0);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+struct OwnedDevInfo(Handle);
+
+impl Drop for OwnedDevInfo {
+    fn drop(&mut self) {
+        if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: destroys the SetupAPI HDEVINFO handle owned by this guard.
+            unsafe {
+                let _ = SetupDiDestroyDeviceInfoList(self.0);
             }
             self.0 = 0;
         }
@@ -876,6 +934,12 @@ impl Drop for ShellRuntime<'_> {
             unsafe {
                 Shell_NotifyIconW(NIM_DELETE, &nid);
             }
+            let _ = ACTIVE_TRAY_HWND.compare_exchange(
+                self.tray_hwnd,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
             self.tray_active = false;
         }
         if self.main_hwnd != 0 {
@@ -2229,6 +2293,9 @@ pub(crate) fn run_win32_shell(
     let tray_ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
     runtime.tray_hwnd = main_hwnd;
     runtime.tray_active = tray_ok != 0;
+    if runtime.tray_active {
+        let _ = ACTIVE_TRAY_HWND.swap(main_hwnd, Ordering::AcqRel);
+    }
     if let Some(st) = runtime.state() {
         st.tray_active.set(runtime.tray_active);
         sync_tray_badge(st);
@@ -2376,4 +2443,156 @@ pub(crate) fn is_reduced_motion_enabled() -> bool {
         )
     };
     ok != 0 && enabled == 0
+}
+
+/// Queries the normalized lowercase basename of the current Windows foreground process.
+pub(crate) fn query_win32_foreground_process() -> Option<String> {
+    // SAFETY: GetForegroundWindow has no preconditions and returns 0 when none is active.
+    let hwnd = unsafe { GetForegroundWindow() };
+    resolve_foreground_process(hwnd)
+}
+
+/// Returns a sorted snapshot signature of present Logitech (`vid_046d`) HID device paths.
+pub(crate) fn query_win32_hid_topology_signature() -> Option<String> {
+    // SAFETY: `GUID_DEVINTERFACE_HID` is valid; handle is wrapped immediately in `OwnedDevInfo`.
+    let raw_dev_info = unsafe {
+        SetupDiGetClassDevsW(
+            &GUID_DEVINTERFACE_HID,
+            null(),
+            0,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    };
+    if raw_dev_info == 0 || raw_dev_info == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let dev_info = OwnedDevInfo(raw_dev_info);
+
+    let mut paths = Vec::new();
+    let mut member_index: Dword = 0;
+    loop {
+        let mut iface_data = SpDeviceInterfaceData {
+            cb_size: size_of::<SpDeviceInterfaceData>() as Dword,
+            interface_class_guid: Guid::default(),
+            flags: 0,
+            reserved: 0,
+        };
+        // SAFETY: `dev_info` and `iface_data` are valid for the duration of the call.
+        let ok = unsafe {
+            SetupDiEnumDeviceInterfaces(
+                dev_info.0,
+                null(),
+                &GUID_DEVINTERFACE_HID,
+                member_index,
+                &mut iface_data,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: reads the error code from `SetupDiEnumDeviceInterfaces`.
+            if unsafe { GetLastError() } == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            return None;
+        }
+        if let Some(path) = get_hid_interface_path(dev_info.0, &iface_data) {
+            let lower = path.to_ascii_lowercase();
+            if lower.contains("vid_046d") {
+                paths.push(lower);
+            }
+        }
+        let Some(next_index) = member_index.checked_add(1) else {
+            break;
+        };
+        member_index = next_index;
+    }
+
+    paths.sort();
+    Some(paths.join("\n"))
+}
+
+fn get_hid_interface_path(dev_info: Handle, iface_data: &SpDeviceInterfaceData) -> Option<String> {
+    let cb_size: Dword = if size_of::<usize>() == 8 { 8 } else { 6 };
+    let mut required_size: Dword = 0;
+    // SAFETY: queries required buffer size with null output pointer.
+    let ok = unsafe {
+        SetupDiGetDeviceInterfaceDetailW(
+            dev_info,
+            iface_data,
+            null_mut(),
+            0,
+            &mut required_size,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        // SAFETY: reads the error code from the failed size probe.
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+    }
+    if required_size < cb_size {
+        return None;
+    }
+
+    let u64_len = (required_size as usize).div_ceil(size_of::<u64>());
+    let mut aligned_buf = vec![0u64; u64_len];
+    let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+    // SAFETY: `aligned_buf` is 8-byte aligned and holds at least `required_size >= cb_size` bytes.
+    unsafe {
+        buf_ptr.cast::<u32>().write(cb_size);
+    }
+
+    // SAFETY: buffer length matches `required_size` with `cbSize` initialized.
+    let ok = unsafe {
+        SetupDiGetDeviceInterfaceDetailW(
+            dev_info,
+            iface_data,
+            buf_ptr,
+            required_size,
+            &mut required_size,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+
+    let buf_cap = aligned_buf.len() * size_of::<u64>();
+    let copy_len = (required_size as usize).min(buf_cap).saturating_sub(4);
+    // SAFETY: `DevicePath` UTF-16 string begins at byte offset 4 and is bounded by `buf_cap`.
+    let path_bytes = unsafe { std::slice::from_raw_parts(buf_ptr.add(4), copy_len) };
+    let mut utf16 = Vec::with_capacity(path_bytes.len() / 2);
+    for chunk in path_bytes.chunks_exact(2) {
+        let code_unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if code_unit == 0 {
+            break;
+        }
+        utf16.push(code_unit);
+    }
+    Some(String::from_utf16_lossy(&utf16))
+}
+
+/// Displays a native low-battery warning balloon on the active Windows System Tray icon.
+pub(crate) fn send_win32_notification(title: &str, body: &str) -> Result<(), String> {
+    let hwnd = ACTIVE_TRAY_HWND.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return Err("No active Windows tray icon to display notification balloon.".to_string());
+    }
+    // SAFETY: NotifyIconDataW is plain-old-data and zero is a valid initial state.
+    let mut nid: NotifyIconDataW = unsafe { zeroed() };
+    nid.cb_size = size_of::<NotifyIconDataW>() as Dword;
+    nid.h_wnd = hwnd;
+    nid.u_id = TRAY_ICON_ID;
+    nid.u_flags = NIF_INFO;
+    nid.dw_info_flags = NIIF_WARNING;
+    write_utf16_fixed(&mut nid.sz_info_title, title);
+    write_utf16_fixed(&mut nid.sz_info, body);
+
+    // SAFETY: `hwnd` owns the registered tray icon and `nid` stays live for the call.
+    let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+    if ok == 0 {
+        Err("Shell_NotifyIconW(NIM_MODIFY, NIF_INFO) failed.".to_string())
+    } else {
+        Ok(())
+    }
 }

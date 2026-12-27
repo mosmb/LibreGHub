@@ -90,8 +90,13 @@ const VK_ESCAPE: u32 = 0x1B;
 
 const ANIMATION_INTERVAL: Duration = Duration::from_millis(50);
 const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const USB_TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const USB_TOPOLOGY_DEBOUNCE: Duration = Duration::from_millis(400);
 const BATTERY_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const EVENT_POLL_SECONDS: f64 = 0.025;
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_CF_NUMBER_SINT32_TYPE: CfIndex = 3;
+const LOGITECH_USB_VENDOR_ID: i32 = 0x046D;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -167,7 +172,34 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: CfIndex) -> *mut c_void;
+    fn CFStringCreateWithCString(
+        allocator: *const c_void,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> *mut c_void;
+    fn CFNumberGetValue(number: *const c_void, the_type: CfIndex, value_ptr: *mut c_void) -> u8;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFNumberGetTypeID() -> usize;
     fn CFRelease(cf: *const c_void);
+}
+
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+    fn IOServiceGetMatchingServices(
+        main_port: MachPort,
+        matching: *mut c_void,
+        existing: *mut u32,
+    ) -> KernReturn;
+    fn IOIteratorNext(iterator: u32) -> u32;
+    fn IOObjectRelease(object: u32) -> KernReturn;
+    fn IORegistryEntryCreateCFProperty(
+        entry: u32,
+        key: *const c_void,
+        allocator: *const c_void,
+        options: u32,
+    ) -> *mut c_void;
+    fn IORegistryEntryGetRegistryEntryID(entry: u32, entry_id: *mut u64) -> KernReturn;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -247,6 +279,18 @@ impl Drop for CfRef {
             // SAFETY: releases the CoreFoundation/CoreGraphics object owned by this guard.
             unsafe { CFRelease(self.0) };
             self.0 = null_mut();
+        }
+    }
+}
+
+struct IoObject(u32);
+
+impl Drop for IoObject {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: releases the IOKit object handle owned by this guard.
+            unsafe { IOObjectRelease(self.0) };
+            self.0 = 0;
         }
     }
 }
@@ -732,6 +776,104 @@ unsafe fn query_frontmost_app() -> Option<String> {
     }
     let localized = msg_0_id(app, sel("localizedName"));
     ns_string_to_rust(localized).and_then(|s| normalize_process_basename(&s))
+}
+
+/// Queries the normalized lowercase basename of the frontmost macOS application.
+pub(crate) fn query_macos_foreground_process() -> Option<String> {
+    let _pool = AutoreleasePool::new();
+    // SAFETY: reads frontmostApplication metadata from NSWorkspace inside an autorelease pool.
+    unsafe { query_frontmost_app() }
+}
+
+/// Sends a native macOS desktop notification via `osascript` using explicit argv.
+pub(crate) fn send_macos_notification(title: &str, body: &str) -> Result<(), String> {
+    let script = "on run argv\n\
+display notification (item 2 of argv) with title (item 1 of argv)\n\
+end run";
+    let status = std::process::Command::new("osascript")
+        .args(["-e", script, "--", title, body])
+        .status()
+        .map_err(|err| format!("Failed to invoke osascript: {err}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("osascript exited with status {status}."))
+    }
+}
+
+unsafe fn read_iokit_i32_property(entry: u32, key: *const c_void) -> Option<i32> {
+    let val = CfRef(IORegistryEntryCreateCFProperty(entry, key, null(), 0));
+    if val.0.is_null() || CFGetTypeID(val.0) != CFNumberGetTypeID() {
+        return None;
+    }
+    let mut out = 0i32;
+    let ok = CFNumberGetValue(
+        val.0,
+        K_CF_NUMBER_SINT32_TYPE,
+        (&mut out as *mut i32).cast::<c_void>(),
+    );
+    if ok != 0 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Returns a sorted snapshot signature of attached Logitech (`0x046D`) IOKit HID devices.
+pub(crate) fn query_macos_hid_topology_signature() -> Option<String> {
+    // SAFETY: IOKit matching dictionary is consumed by IOServiceGetMatchingServices; every
+    // iterator, entry, and CF property returned is released via IoObject/CfRef guards.
+    unsafe {
+        let matching = IOServiceMatching(c"IOHIDDevice".as_ptr());
+        if matching.is_null() {
+            return None;
+        }
+        let mut raw_iter = 0u32;
+        if IOServiceGetMatchingServices(0, matching, &mut raw_iter) != KERN_SUCCESS {
+            return None;
+        }
+        let iter = IoObject(raw_iter);
+        let vid_key = CfRef(CFStringCreateWithCString(
+            null(),
+            c"VendorID".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        ));
+        let pid_key = CfRef(CFStringCreateWithCString(
+            null(),
+            c"ProductID".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        ));
+        if vid_key.0.is_null() || pid_key.0.is_null() {
+            return None;
+        }
+
+        let mut devices = Vec::<(u64, i32, i32)>::new();
+        loop {
+            let raw_entry = IOIteratorNext(iter.0);
+            if raw_entry == 0 {
+                break;
+            }
+            let entry = IoObject(raw_entry);
+            let Some(vid) = read_iokit_i32_property(entry.0, vid_key.0) else {
+                continue;
+            };
+            if vid != LOGITECH_USB_VENDOR_ID {
+                continue;
+            }
+            let pid = read_iokit_i32_property(entry.0, pid_key.0).unwrap_or(0);
+            let mut entry_id = 0u64;
+            let _ = IORegistryEntryGetRegistryEntryID(entry.0, &mut entry_id);
+            devices.push((entry_id, vid, pid));
+        }
+
+        devices.sort_unstable();
+        let signature = devices
+            .into_iter()
+            .map(|(id, vid, pid)| format!("{id:016x}:{vid:04x}:{pid:04x}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(signature)
+    }
 }
 
 // ── Thread-local event bridge ───────────────────────────────────────────────
@@ -1632,8 +1774,11 @@ pub(crate) fn run_macos_shell(
 
         let mut last_anim = Instant::now();
         let mut last_fg_poll = Instant::now();
+        let mut last_usb_poll = Instant::now();
         let mut last_battery = Instant::now();
         let mut last_fg_app: Option<String> = None;
+        let mut last_usb_sig: Option<String> = query_macos_hid_topology_signature();
+        let mut pending_usb_change: Option<(Option<String>, Instant)> = None;
 
         while with_shell_state(|st| st.running).unwrap_or(false) {
             let _iter_pool = AutoreleasePool::new();
@@ -1671,6 +1816,31 @@ pub(crate) fn run_macos_shell(
                 if fg != last_fg_app {
                     last_fg_app = fg.clone();
                     dispatch_event(ShellEvent::ForegroundAppChanged { process_name: fg });
+                }
+            }
+            if with_shell_state(|st| st.running).unwrap_or(false)
+                && now.duration_since(last_usb_poll) >= USB_TOPOLOGY_POLL_INTERVAL
+            {
+                last_usb_poll = now;
+                let current_sig = query_macos_hid_topology_signature();
+                if current_sig != last_usb_sig {
+                    let pending_matches = pending_usb_change
+                        .as_ref()
+                        .is_some_and(|(sig, _)| *sig == current_sig);
+                    if !pending_matches {
+                        pending_usb_change = Some((current_sig, now));
+                    }
+                } else {
+                    pending_usb_change = None;
+                }
+            }
+            if with_shell_state(|st| st.running).unwrap_or(false) {
+                if let Some((ref sig, changed_at)) = pending_usb_change {
+                    if now.duration_since(changed_at) >= USB_TOPOLOGY_DEBOUNCE {
+                        last_usb_sig = sig.clone();
+                        pending_usb_change = None;
+                        dispatch_event(ShellEvent::UsbTopologyChanged);
+                    }
                 }
             }
             if with_shell_state(|st| st.running).unwrap_or(false)
