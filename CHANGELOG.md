@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 No release binaries exist yet. LibreGHub is Pre-V1.
 
+## [0.4.0] - 2026-12-27 (Lot D ready)
+
+### Added
+
+- **Lot D end-to-end wiring** across `data`, `ui`, Workbench GUI, `libreghub-cli`, `libreghub-probe`, and raw-wire self-test suite (`18/18` scenarios):
+  - Onboard button bindings & macro bytecode (`0x8100`): rich Workbench action preset pills (`DEF`, `DPI`, `SHIFT`, `PROF`, `PLAY`, `MUTE`, `C+C`, `C+V`, `F13`, `PTT`, `OFF` / `A+TAB` / `MACRO`), inline macro step editor writing `macro_format_id == 1` sectors with mandatory pre-write backup, and `libreghub-cli set-button <index|cid> <action> [--macro <steps>] [--sector <n>]`.
+  - Keyboard Game Mode (`0x4521` / `0x4522`) and Fn-key inversion (`0x40A0` / `0x40A2` / `0x40A3`): compact `GAME MODE & FN` card in Workbench (`WIN KEY`, `MENU`, `CAPS`, `INS`, `TAB`, `ALL ON`, `FN LOCK`), `libreghub-cli set-gamemode`, `set-fn-inversion`, `get-fn-inversion`, `fn_inversion` field in `list --json`, and strictly read-only reporting in `libreghub-probe`.
+  - Interactive per-key RGB painter & saved custom themes (`0x8081`): atomic `FilePerKeyThemeStore` (`per_key_themes.json` in LibreGHub app data dir), `PAINT` mode toggle + swatch painter + `SAVE THEME` + custom theme pills in Workbench, live keycap color rendering on the TKL schematic, and `libreghub-cli set-keys --theme <name> / --save-theme <name>` + `list-themes` (`themes`).
+  - Self-test Scenario 17 (`onboard-buttons-and-macro-bytecode-8100`) and Scenario 18 (`gamemode-fn-inversion-and-custom-per-key-themes`) with read-only 0-TX and 0-flash-write verification.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

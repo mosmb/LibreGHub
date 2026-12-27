@@ -1,7 +1,166 @@
 //! Workbench layout constants, interactive hit targets, and hardware schematic maps.
 
-use domain::{AutoPowerOffTimeout, HeadsetEqPreset, LiftOffDistance, PerKeyPreset, PollingRate};
+use domain::{
+    AutoPowerOffTimeout, ButtonAction, HeadsetEqPreset, LiftOffDistance, MacroStep, PerKeyPreset,
+    PollingRate,
+};
 use win32_shell::ShellRect;
+
+/// Rich preset actions assignable from the Workbench button/key editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ButtonActionPreset {
+    /// Restore factory default behavior.
+    Default,
+    /// Disable the control completely.
+    Disabled,
+    /// Standard mouse buttons `1..=5`.
+    MouseButton(u8),
+    /// Consumer/Media Play/Pause (`0x00CD`).
+    MediaPlayPause,
+    /// Consumer/Media Mute (`0x00E2`).
+    MediaMute,
+    /// Consumer/Media Volume Up (`0x00E9`).
+    MediaVolUp,
+    /// Consumer/Media Volume Down (`0x00EA`).
+    MediaVolDown,
+    /// Consumer/Media Next Track (`0x00B5`).
+    MediaNext,
+    /// Consumer/Media Previous Track (`0x00B6`).
+    MediaPrev,
+    /// Cycle DPI stages.
+    DpiCycle,
+    /// Hold-to-shift DPI stage.
+    DpiShift,
+    /// Next DPI stage.
+    DpiUp,
+    /// Previous DPI stage.
+    DpiDown,
+    /// Cycle onboard profiles.
+    ProfileCycle,
+    /// `Ctrl+C` shortcut.
+    CtrlC,
+    /// `Ctrl+V` shortcut.
+    CtrlV,
+    /// `Alt+Tab` shortcut.
+    AltTab,
+    /// `F13` extra function key.
+    F13,
+    /// `F14` extra function key.
+    F14,
+    /// Push-to-Talk (`Ctrl+Shift+M`).
+    PushToTalk,
+    /// Bind to onboard macro sector slot 1.
+    MacroSlot1,
+}
+
+impl ButtonActionPreset {
+    /// Compact preset list for mouse button editor pills.
+    pub const MOUSE_PRESETS: [Self; 11] = [
+        Self::Default,
+        Self::DpiCycle,
+        Self::DpiShift,
+        Self::ProfileCycle,
+        Self::MediaPlayPause,
+        Self::MediaMute,
+        Self::CtrlC,
+        Self::CtrlV,
+        Self::F13,
+        Self::PushToTalk,
+        Self::Disabled,
+    ];
+
+    /// Compact preset list for keyboard key remap pills.
+    pub const KEY_PRESETS: [Self; 9] = [
+        Self::Default,
+        Self::CtrlC,
+        Self::CtrlV,
+        Self::AltTab,
+        Self::F13,
+        Self::MediaPlayPause,
+        Self::MediaMute,
+        Self::MacroSlot1,
+        Self::Disabled,
+    ];
+
+    /// Short pill label for the Workbench button/key editor.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Default => "DEF",
+            Self::Disabled => "OFF",
+            Self::MouseButton(1) => "MB1",
+            Self::MouseButton(2) => "MB2",
+            Self::MouseButton(3) => "MB3",
+            Self::MouseButton(4) => "MB4",
+            Self::MouseButton(5) => "MB5",
+            Self::MouseButton(_) => "MB",
+            Self::MediaPlayPause => "PLAY",
+            Self::MediaMute => "MUTE",
+            Self::MediaVolUp => "VOL+",
+            Self::MediaVolDown => "VOL-",
+            Self::MediaNext => "NEXT",
+            Self::MediaPrev => "PREV",
+            Self::DpiCycle => "DPI",
+            Self::DpiShift => "SHIFT",
+            Self::DpiUp => "DPI+",
+            Self::DpiDown => "DPI-",
+            Self::ProfileCycle => "PROF",
+            Self::CtrlC => "C+C",
+            Self::CtrlV => "C+V",
+            Self::AltTab => "A+TAB",
+            Self::F13 => "F13",
+            Self::F14 => "F14",
+            Self::PushToTalk => "PTT",
+            Self::MacroSlot1 => "MACRO",
+        }
+    }
+
+    /// Converts this preset into its typed domain [`ButtonAction`].
+    #[must_use]
+    pub fn to_action(self) -> ButtonAction {
+        match self {
+            Self::Default => ButtonAction::Default,
+            Self::Disabled => ButtonAction::Disabled,
+            Self::MouseButton(n) => ButtonAction::MouseButton(n),
+            Self::MediaPlayPause => ButtonAction::ConsumerControl(0x00CD),
+            Self::MediaMute => ButtonAction::ConsumerControl(0x00E2),
+            Self::MediaVolUp => ButtonAction::ConsumerControl(0x00E9),
+            Self::MediaVolDown => ButtonAction::ConsumerControl(0x00EA),
+            Self::MediaNext => ButtonAction::ConsumerControl(0x00B5),
+            Self::MediaPrev => ButtonAction::ConsumerControl(0x00B6),
+            Self::DpiCycle => ButtonAction::DpiCycle,
+            Self::DpiShift => ButtonAction::DpiShift,
+            Self::DpiUp => ButtonAction::DpiUp,
+            Self::DpiDown => ButtonAction::DpiDown,
+            Self::ProfileCycle => ButtonAction::ProfileCycle,
+            Self::CtrlC => ButtonAction::KeyCombo {
+                modifiers: 0x01,
+                usage: 0x06,
+            },
+            Self::CtrlV => ButtonAction::KeyCombo {
+                modifiers: 0x01,
+                usage: 0x19,
+            },
+            Self::AltTab => ButtonAction::KeyCombo {
+                modifiers: 0x04,
+                usage: 0x2B,
+            },
+            Self::F13 => ButtonAction::KeyCombo {
+                modifiers: 0x00,
+                usage: 0x68,
+            },
+            Self::F14 => ButtonAction::KeyCombo {
+                modifiers: 0x00,
+                usage: 0x69,
+            },
+            Self::PushToTalk => ButtonAction::KeyCombo {
+                modifiers: 0x03,
+                usage: 0x10,
+            },
+            Self::MacroSlot1 => ButtonAction::MacroRef("page6:off0".to_string()),
+        }
+    }
+}
 
 /// Logical 96-DPI default desktop window width (`SPEC.md` Section 2.1).
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1040.0;
@@ -128,12 +287,32 @@ pub enum HitTarget {
     SelectMouseZone(MouseZone),
     /// Cycle the onboard button action bound to the selected mouse zone.
     CycleMouseButtonAction,
+    /// Assign a rich action preset to the selected mouse zone.
+    SelectMouseActionPreset(ButtonActionPreset),
+    /// Append a bytecode step to the draft onboard macro editor.
+    AddMacroStep(MacroStep),
+    /// Clear all draft steps in the onboard macro editor.
+    ClearMacroSteps,
+    /// Commit the draft macro bytecode to the active onboard macro sector (`0x8100`).
+    SaveMacroSector,
     /// Select a clickable keycap inside the G915 X TKL schematic.
     SelectTklKey(usize),
     /// Select a LIGHTSYNC RGB lighting mode (`0=Solid, 1=Breathing, 2=ColorCycle, 3=Off`).
     SelectLightingMode(u8),
     /// Select a `0x8081` per-key RGB preset pill.
     SelectPerKeyPreset(PerKeyPreset),
+    /// Toggle interactive per-key RGB paint mode (`0x8081`).
+    TogglePerKeyPaintMode,
+    /// Save the currently painted per-key RGB map as a custom theme.
+    SaveCustomPerKeyTheme,
+    /// Apply a saved custom per-key RGB theme by name.
+    SelectCustomPerKeyTheme(String),
+    /// Toggle a single USB HID usage in keyboard Game Mode (`0x4521`/`0x4522`).
+    ToggleGameModeKey(u8),
+    /// Re-enable all keyboard Game Mode keys.
+    EnableAllGameModeKeys,
+    /// Toggle keyboard Fn-key inversion (`0x40A0`/`0x40A2`/`0x40A3`).
+    ToggleFnInversion,
     /// Select one of the 7 preset LIGHTSYNC color swatches.
     SelectLightingSwatch(usize),
     /// Interactive RGB brightness slider track (`0..=100`).
@@ -143,6 +322,8 @@ pub enum HitTarget {
     },
     /// Cycle the onboard binding for the currently selected keyboard key.
     CycleKeyAction,
+    /// Assign a rich action preset to the currently selected keyboard key.
+    SelectKeyActionPreset(ButtonActionPreset),
     /// Interactive headset sidetone slider track (`0..=100`).
     SidetoneSlider {
         /// Horizontal slider track bounds.
@@ -859,4 +1040,98 @@ pub const TKL_KEYS: &[TklKeySpec] = &[
 #[must_use]
 pub fn default_tkl_key_index() -> usize {
     TKL_KEYS.iter().position(|k| k.label == "W").unwrap_or(0)
+}
+
+/// Maps a TKL schematic synthetic control ID (`0x0101..=0x0157`) to its USB HID Usage Page `0x07` code.
+#[must_use]
+pub const fn tkl_control_to_hid_usage(control_id: u16) -> Option<u8> {
+    match control_id {
+        0x0101 => Some(0x29),
+        0x0102 => Some(0x3A),
+        0x0103 => Some(0x3B),
+        0x0104 => Some(0x3C),
+        0x0105 => Some(0x3D),
+        0x0106 => Some(0x3E),
+        0x0107 => Some(0x3F),
+        0x0108 => Some(0x40),
+        0x0109 => Some(0x41),
+        0x010A => Some(0x42),
+        0x010B => Some(0x43),
+        0x010C => Some(0x44),
+        0x010D => Some(0x45),
+        0x010E => Some(0x46),
+        0x010F => Some(0x47),
+        0x0110 => Some(0x48),
+        0x0111 => Some(0x35),
+        0x0112 => Some(0x1E),
+        0x0113 => Some(0x1F),
+        0x0114 => Some(0x20),
+        0x0115 => Some(0x21),
+        0x0116 => Some(0x22),
+        0x0117 => Some(0x23),
+        0x0118 => Some(0x24),
+        0x0119 => Some(0x25),
+        0x011A => Some(0x26),
+        0x011B => Some(0x27),
+        0x011C => Some(0x2D),
+        0x011D => Some(0x2E),
+        0x011E => Some(0x2A),
+        0x011F => Some(0x49),
+        0x0120 => Some(0x4A),
+        0x0121 => Some(0x4B),
+        0x0122 => Some(0x2B),
+        0x0123 => Some(0x14),
+        0x0124 => Some(0x1A),
+        0x0125 => Some(0x08),
+        0x0126 => Some(0x15),
+        0x0127 => Some(0x17),
+        0x0128 => Some(0x1C),
+        0x0129 => Some(0x18),
+        0x012A => Some(0x0C),
+        0x012B => Some(0x12),
+        0x012C => Some(0x13),
+        0x012D => Some(0x2F),
+        0x012E => Some(0x30),
+        0x012F => Some(0x31),
+        0x0130 => Some(0x4C),
+        0x0131 => Some(0x4D),
+        0x0132 => Some(0x4E),
+        0x0133 => Some(0x39),
+        0x0134 => Some(0x04),
+        0x0135 => Some(0x16),
+        0x0136 => Some(0x07),
+        0x0137 => Some(0x09),
+        0x0138 => Some(0x0A),
+        0x0139 => Some(0x0B),
+        0x013A => Some(0x0D),
+        0x013B => Some(0x0E),
+        0x013C => Some(0x0F),
+        0x013D => Some(0x33),
+        0x013E => Some(0x34),
+        0x013F => Some(0x28),
+        0x0140 => Some(0xE1),
+        0x0141 => Some(0x1D),
+        0x0142 => Some(0x1B),
+        0x0143 => Some(0x06),
+        0x0144 => Some(0x19),
+        0x0145 => Some(0x05),
+        0x0146 => Some(0x11),
+        0x0147 => Some(0x10),
+        0x0148 => Some(0x36),
+        0x0149 => Some(0x37),
+        0x014A => Some(0x38),
+        0x014B => Some(0xE5),
+        0x014C => Some(0x52),
+        0x014D => Some(0xE0),
+        0x014E => Some(0xE3),
+        0x014F => Some(0xE2),
+        0x0150 => Some(0x2C),
+        0x0151 => Some(0xE6),
+        0x0153 => Some(0x65),
+        0x0154 => Some(0xE4),
+        0x0155 => Some(0x50),
+        0x0156 => Some(0x51),
+        0x0157 => Some(0x4F),
+        _ => None,
+    }
 }

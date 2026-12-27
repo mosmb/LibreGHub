@@ -11,6 +11,8 @@ pub mod json_parser;
 pub mod json_serializer;
 pub mod json_value;
 pub(crate) mod path_safety;
+pub mod per_key_theme_json;
+pub mod per_key_theme_store;
 pub mod platform_paths;
 pub mod profile_json;
 pub mod profile_transfer;
@@ -25,9 +27,11 @@ pub use in_memory_backup_store::InMemoryBackupStore;
 pub use json_parser::parse_json;
 pub use json_serializer::serialize_json;
 pub use json_value::JsonValue;
+pub use per_key_theme_json::{deserialize_per_key_themes, serialize_per_key_themes};
+pub use per_key_theme_store::{FilePerKeyThemeStore, MAX_PER_KEY_THEMES_BYTES};
 pub use platform_paths::{
     default_auto_switch_path, default_backups_dir, default_libreghub_data_dir,
-    default_profiles_export_dir, resolve_data_dir,
+    default_per_key_themes_path, default_profiles_export_dir, resolve_data_dir,
 };
 pub use profile_json::{backup_from_json, backup_to_json, profile_from_json, profile_to_json};
 pub use profile_transfer::{

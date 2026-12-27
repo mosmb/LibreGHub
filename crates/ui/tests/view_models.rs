@@ -1495,3 +1495,87 @@ fn control_panel_handles_extended_dpi_lod_eq_auto_off_and_backup_history() {
         Err(DomainError::ReadOnlyMode { .. })
     ));
 }
+
+#[test]
+fn lot_d_control_panel_game_mode_fn_inversion_painter_and_macro_editor() {
+    let theme = DesignTheme::dark_default();
+    let mut kb_info = sample_keyboard();
+    kb_info.capabilities.push(DeviceCapability::PerKeyRgb);
+    kb_info.capabilities.push(DeviceCapability::GameMode);
+    kb_info.capabilities.push(DeviceCapability::FnInversion);
+
+    let mut panel =
+        ControlPanelState::from_device(&kb_info, keyboard_slots(), 0, None, None, &theme);
+    assert!(panel.supports_game_mode);
+    assert!(panel.supports_fn_inversion);
+    assert!(!panel.per_key_paint_mode);
+
+    let gm = panel.toggle_game_mode_usage(0xE3).expect("toggle win key");
+    assert!(gm.is_enabled());
+    assert!(gm.disabled_usages().contains(&0xE3));
+    assert_ne!(gm.disabled_mask(), 0);
+    let gm_off = panel.toggle_game_mode_usage(0xE3).expect("toggle back off");
+    assert!(!gm_off.is_enabled());
+
+    panel.hydrate_game_mode(domain::GameModeConfig::from_mask(0x10).expect("mask-only win"));
+    assert!(panel.is_game_mode_usage_disabled(0xE3));
+    let mask_off = panel
+        .toggle_game_mode_usage(0xE3)
+        .expect("toggle mask-only win off");
+    assert_eq!(mask_off.disabled_mask(), 0x00);
+    assert!(mask_off.disabled_usages().is_empty());
+    assert!(!panel.is_game_mode_usage_disabled(0xE3));
+
+    panel.hydrate_fn_inversion(domain::FnInversionState::multi_host(1, false, false, 0x01));
+    let next_fn = panel.set_fn_inversion(true).expect("enable fn lock");
+    assert!(next_fn.inverted);
+    assert_eq!(next_fn.host_index, Some(1));
+
+    panel.set_per_key_paint_mode(true).expect("paint mode on");
+    panel
+        .set_per_key_paint_color(RgbColor::new(52, 211, 153))
+        .expect("swatch");
+    let frame = panel.paint_key(0x1A).expect("paint W");
+    assert_eq!(frame.len(), 1);
+    assert!(panel.paint_key(0x00).is_err());
+
+    let saved = panel
+        .save_current_custom_theme("Emerald".into())
+        .expect("save theme");
+    assert_eq!(saved.name(), "Emerald");
+    assert_eq!(panel.selected_custom_theme.as_deref(), Some("Emerald"));
+
+    let reapplied = panel.apply_custom_theme("emerald").expect("apply theme");
+    assert_eq!(reapplied.len(), 1);
+
+    panel
+        .add_macro_step(domain::MacroStep::KeyDown(0x04))
+        .expect("add down");
+    panel
+        .add_macro_step(domain::MacroStep::DelayMs(50))
+        .expect("add delay");
+    panel
+        .add_macro_step(domain::MacroStep::KeyUp(0x04))
+        .expect("add up");
+    assert_eq!(panel.macro_steps.len(), 3);
+    panel.clear_macro_steps().expect("clear");
+    assert!(panel.macro_steps.is_empty());
+
+    panel.set_read_only("locked", &theme);
+    assert!(matches!(
+        panel.toggle_game_mode_usage(0xE3),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        panel.set_fn_inversion(false),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        panel.paint_key(0x1A),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        panel.add_macro_step(domain::MacroStep::DelayMs(25)),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+}

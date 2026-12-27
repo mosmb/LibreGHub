@@ -69,6 +69,12 @@ pub fn default_profiles_export_dir() -> PathBuf {
     default_libreghub_data_dir().join("profiles")
 }
 
+/// Returns the default path for saved custom per-key RGB themes (`per_key_themes.json`).
+#[must_use]
+pub fn default_per_key_themes_path() -> PathBuf {
+    default_libreghub_data_dir().join("per_key_themes.json")
+}
+
 fn non_empty(value: Option<&OsStr>) -> Option<&OsStr> {
     value.filter(|v| !v.is_empty())
 }

@@ -2,10 +2,12 @@
 
 use core_designsystem::DesignTheme;
 use domain::{
-    AutoPowerOffTimeout, ButtonMapping, DeviceCapability, DeviceInfo, DeviceKind, DomainError,
-    DpiConfig, DpiStage, HeadsetEqConfig, HeadsetEqPreset, LiftOffDistance, LightingConfig,
-    LightingEffect, OnboardProfile, PerKeyPreset, PollingRate, ProfileBackup, RgbColor,
-    SidetoneLevel,
+    AutoPowerOffTimeout, ButtonMapping, CustomPerKeyTheme, DeviceCapability, DeviceInfo,
+    DeviceKind, DomainError, DpiConfig, DpiStage, FnInversionState, GameModeConfig,
+    HeadsetEqConfig, HeadsetEqPreset, KeyLedColor, LiftOffDistance, LightingConfig, LightingEffect,
+    MacroStep, OnboardProfile, PerKeyLightingFrame, PerKeyPreset, PollingRate, ProfileBackup,
+    RgbColor, SidetoneLevel, GAME_MODE_CAPS_LOCK, GAME_MODE_INSERT, GAME_MODE_NUM_LOCK,
+    GAME_MODE_SCROLL_LOCK, GAME_MODE_WINDOWS,
 };
 
 use crate::{BackupHistoryViewState, BannerSeverity, CommitBarState, SafetyBanner, V2ScopeNotice};
@@ -53,6 +55,28 @@ pub struct ControlPanelState {
     pub supports_per_key_rgb: bool,
     /// Currently active `0x8081` per-key RGB layout preset.
     pub per_key_preset: PerKeyPreset,
+    /// Whether interactive per-key RGB paint mode is active on the schematic.
+    pub per_key_paint_mode: bool,
+    /// Active swatch color used when painting individual keycaps.
+    pub per_key_paint_color: RgbColor,
+    /// Painted per-key RGB color entries applied in paint mode or loaded from a custom theme.
+    pub per_key_painted: Vec<KeyLedColor>,
+    /// Loaded user-authored custom per-key RGB themes.
+    pub custom_themes: Vec<CustomPerKeyTheme>,
+    /// Currently selected custom per-key RGB theme name, if active.
+    pub selected_custom_theme: Option<String>,
+    /// Whether the device declares Game Mode (`0x4521` or `0x4522`) support.
+    pub supports_game_mode: bool,
+    /// Current Game Mode disabled key mask and/or HID usage set.
+    pub game_mode: GameModeConfig,
+    /// Whether the device declares Fn-key inversion (`0x40A0`, `0x40A2`, or `0x40A3`) support.
+    pub supports_fn_inversion: bool,
+    /// Current Fn-key inversion state when hydrated.
+    pub fn_inversion: Option<FnInversionState>,
+    /// Draft macro bytecode steps staged in the Workbench macro editor.
+    pub macro_steps: Vec<MacroStep>,
+    /// Target onboard macro sector index for `macro_format_id == 1` devices.
+    pub macro_sector: u16,
     /// Whether the device declares native USB HID headset sidetone support.
     pub supports_sidetone: bool,
     /// Whether the device declares hardware headset equalizer support (`0x8310`).
@@ -110,6 +134,8 @@ impl ControlPanelState {
         let high_speed_polling_supported = info.supports(DeviceCapability::HighSpeedPolling);
         let supports_rgb_lighting = info.supports(DeviceCapability::RgbLighting);
         let supports_per_key_rgb = info.supports(DeviceCapability::PerKeyRgb);
+        let supports_game_mode = info.supports(DeviceCapability::GameMode);
+        let supports_fn_inversion = info.supports(DeviceCapability::FnInversion);
         let supports_sidetone = info.supports(DeviceCapability::HeadsetSidetone);
         let supports_headset_eq = info.supports(DeviceCapability::HeadsetEqualizer);
         let supports_auto_power_off = info.supports(DeviceCapability::HeadsetAutoPowerOff);
@@ -174,6 +200,17 @@ impl ControlPanelState {
             supports_rgb_lighting,
             supports_per_key_rgb,
             per_key_preset: PerKeyPreset::Off,
+            per_key_paint_mode: false,
+            per_key_paint_color: RgbColor::new(56, 189, 248),
+            per_key_painted: Vec::new(),
+            custom_themes: Vec::new(),
+            selected_custom_theme: None,
+            supports_game_mode,
+            game_mode: GameModeConfig::off(),
+            supports_fn_inversion,
+            fn_inversion: None,
+            macro_steps: Vec::new(),
+            macro_sector: 6,
             supports_sidetone,
             supports_headset_eq,
             headset_eq: None,
@@ -557,6 +594,232 @@ impl ControlPanelState {
             ));
         }
         self.per_key_preset = preset;
+        self.per_key_painted.clear();
+        self.selected_custom_theme = None;
+        Ok(())
+    }
+
+    /// Enables or disables interactive TKL keycap paint mode (`0x8081`).
+    pub fn set_per_key_paint_mode(&mut self, enabled: bool) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_per_key_rgb {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support per-key RGB (0x8081)".to_string(),
+            ));
+        }
+        self.per_key_paint_mode = enabled;
+        Ok(())
+    }
+
+    /// Updates the active swatch color used by interactive per-key RGB painting.
+    pub fn set_per_key_paint_color(&mut self, color: RgbColor) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_per_key_rgb {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support per-key RGB (0x8081)".to_string(),
+            ));
+        }
+        self.per_key_paint_color = color;
+        Ok(())
+    }
+
+    /// Paints a single physical USB HID key usage with the active paint swatch color.
+    pub fn paint_key(&mut self, key_code: u8) -> Result<PerKeyLightingFrame, DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_per_key_rgb {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support per-key RGB (0x8081)".to_string(),
+            ));
+        }
+        let entry = KeyLedColor::new(key_code, self.per_key_paint_color)?;
+        if let Some(existing) = self
+            .per_key_painted
+            .iter_mut()
+            .find(|item| item.key_code == key_code)
+        {
+            *existing = entry;
+        } else {
+            if self.per_key_painted.len() >= CustomPerKeyTheme::MAX_KEYS {
+                return Err(DomainError::Validation(format!(
+                    "custom per-key theme key count {} exceeds maximum {}",
+                    self.per_key_painted.len() + 1,
+                    CustomPerKeyTheme::MAX_KEYS
+                )));
+            }
+            self.per_key_painted.push(entry);
+        }
+        self.selected_custom_theme = None;
+        self.per_key_preset = PerKeyPreset::Off;
+        let brightness = self
+            .lighting
+            .first()
+            .map(|zone| zone.brightness)
+            .filter(|&b| b > 0)
+            .unwrap_or(65);
+        PerKeyLightingFrame::new(self.per_key_painted.clone(), brightness)
+    }
+
+    /// Replaces the in-memory list of saved custom per-key RGB themes.
+    pub fn set_custom_themes(&mut self, themes: Vec<CustomPerKeyTheme>) {
+        self.custom_themes = themes;
+    }
+
+    /// Saves the currently painted key colors as a validated custom theme and selects it.
+    pub fn save_current_custom_theme(
+        &mut self,
+        name: String,
+    ) -> Result<CustomPerKeyTheme, DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_per_key_rgb {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support per-key RGB (0x8081)".to_string(),
+            ));
+        }
+        let theme = CustomPerKeyTheme::new(name, self.per_key_painted.clone())?;
+        if let Some(existing) = self
+            .custom_themes
+            .iter_mut()
+            .find(|item| item.name().eq_ignore_ascii_case(theme.name()))
+        {
+            *existing = theme.clone();
+        } else {
+            self.custom_themes.push(theme.clone());
+        }
+        self.selected_custom_theme = Some(theme.name().to_string());
+        Ok(theme)
+    }
+
+    /// Loads a saved custom theme into the painted preview state and returns its RAM-only frame.
+    pub fn apply_custom_theme(&mut self, name: &str) -> Result<PerKeyLightingFrame, DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_per_key_rgb {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support per-key RGB (0x8081)".to_string(),
+            ));
+        }
+        let theme = self
+            .custom_themes
+            .iter()
+            .find(|item| item.name().eq_ignore_ascii_case(name.trim()))
+            .cloned()
+            .ok_or_else(|| {
+                DomainError::Validation(format!("custom per-key theme '{}' not found", name.trim()))
+            })?;
+        let brightness = self
+            .lighting
+            .first()
+            .map(|zone| zone.brightness)
+            .filter(|&b| b > 0)
+            .unwrap_or(65);
+        let frame = theme.to_frame(brightness)?;
+        self.per_key_painted = theme.entries().to_vec();
+        self.per_key_preset = PerKeyPreset::Off;
+        self.selected_custom_theme = Some(theme.name().to_string());
+        Ok(frame)
+    }
+
+    /// Hydrates keyboard Game Mode state discovered from `0x4521`.
+    pub fn hydrate_game_mode(&mut self, config: GameModeConfig) {
+        self.supports_game_mode = true;
+        self.game_mode = config;
+    }
+
+    /// Updates keyboard Game Mode configuration when writable and supported.
+    pub fn set_game_mode(&mut self, config: GameModeConfig) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_game_mode {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support Game Mode (0x4521/0x4522)".to_string(),
+            ));
+        }
+        self.game_mode = config;
+        Ok(())
+    }
+
+    /// Returns whether `usage` is disabled via either `0x4522` usages or its `0x4521` mask bit.
+    #[must_use]
+    pub fn is_game_mode_usage_disabled(&self, usage: u8) -> bool {
+        if self.game_mode.disabled_usages().contains(&usage) {
+            return true;
+        }
+        game_mode_mask_bit(usage).is_some_and(|bit| (self.game_mode.disabled_mask() & bit) != 0)
+    }
+
+    /// Toggles a single USB HID usage in the Game Mode disable set and returns the next config.
+    pub fn toggle_game_mode_usage(&mut self, usage: u8) -> Result<GameModeConfig, DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_game_mode {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support Game Mode (0x4521/0x4522)".to_string(),
+            ));
+        }
+        if usage == 0x00 {
+            return Err(DomainError::Validation(
+                "game mode HID usage 0x00 is reserved and cannot be disabled".to_string(),
+            ));
+        }
+        let mut mask = self.game_mode.disabled_mask();
+        let mut usages = self.game_mode.disabled_usages().to_vec();
+        let mask_bit = game_mode_mask_bit(usage);
+        if self.is_game_mode_usage_disabled(usage) {
+            usages.retain(|&item| item != usage);
+            if let Some(bit) = mask_bit {
+                mask &= !bit;
+            }
+        } else {
+            if !usages.contains(&usage) {
+                usages.push(usage);
+            }
+            if let Some(bit) = mask_bit {
+                mask |= bit;
+            }
+        }
+        let next = GameModeConfig::new(mask, usages)?;
+        self.game_mode = next.clone();
+        Ok(next)
+    }
+
+    /// Hydrates keyboard Fn-key inversion state discovered from `0x40A0..=0x40A3`.
+    pub fn hydrate_fn_inversion(&mut self, state: FnInversionState) {
+        self.supports_fn_inversion = true;
+        self.fn_inversion = Some(state);
+    }
+
+    /// Updates keyboard Fn-key inversion toggle when writable and supported.
+    pub fn set_fn_inversion(&mut self, inverted: bool) -> Result<FnInversionState, DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_fn_inversion {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support Fn inversion (0x40A0/0x40A2/0x40A3)".to_string(),
+            ));
+        }
+        let next = match self.fn_inversion {
+            Some(mut current) => {
+                current.inverted = inverted;
+                current
+            }
+            None => FnInversionState::simple(inverted),
+        };
+        self.fn_inversion = Some(next);
+        Ok(next)
+    }
+
+    /// Appends a step to the Workbench macro editor draft list when writable.
+    pub fn add_macro_step(&mut self, step: MacroStep) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if self.macro_steps.len() >= 64 {
+            return Err(DomainError::Validation(
+                "macro editor draft reached 64-step limit".to_string(),
+            ));
+        }
+        self.macro_steps.push(step);
+        Ok(())
+    }
+
+    /// Clears all staged steps in the Workbench macro editor draft list when writable.
+    pub fn clear_macro_steps(&mut self) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        self.macro_steps.clear();
         Ok(())
     }
 
@@ -814,6 +1077,17 @@ impl Default for ControlPanelState {
             supports_rgb_lighting: false,
             supports_per_key_rgb: false,
             per_key_preset: PerKeyPreset::Off,
+            per_key_paint_mode: false,
+            per_key_paint_color: RgbColor::new(56, 189, 248),
+            per_key_painted: Vec::new(),
+            custom_themes: Vec::new(),
+            selected_custom_theme: None,
+            supports_game_mode: false,
+            game_mode: GameModeConfig::off(),
+            supports_fn_inversion: false,
+            fn_inversion: None,
+            macro_steps: Vec::new(),
+            macro_sector: 6,
             supports_sidetone: false,
             supports_headset_eq: false,
             headset_eq: None,
@@ -846,4 +1120,15 @@ fn detect_eq_preset(config: &HeadsetEqConfig) -> Option<HeadsetEqPreset> {
     HeadsetEqPreset::ALL
         .into_iter()
         .find(|preset| preset.gains_for(&config.info) == config.gains_db)
+}
+
+const fn game_mode_mask_bit(usage: u8) -> Option<u8> {
+    match usage {
+        0x39 => Some(GAME_MODE_CAPS_LOCK),
+        0x53 => Some(GAME_MODE_NUM_LOCK),
+        0x47 => Some(GAME_MODE_SCROLL_LOCK),
+        0x49 => Some(GAME_MODE_INSERT),
+        0xE3 | 0xE7 => Some(GAME_MODE_WINDOWS),
+        _ => None,
+    }
 }

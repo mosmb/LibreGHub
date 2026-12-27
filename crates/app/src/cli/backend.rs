@@ -4,13 +4,14 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use data::{
-    default_backups_dir, import_profile_from_file, validate_backup_for_restore, FileBackupStore,
-    InMemoryBackupStore,
+    default_backups_dir, default_per_key_themes_path, import_profile_from_file,
+    validate_backup_for_restore, FileBackupStore, FilePerKeyThemeStore, InMemoryBackupStore,
 };
 use domain::{
-    AutoPowerOffTimeout, BatteryStatus, ConnectionMode, DeviceCapability, DeviceKind, DomainError,
-    DpiStage, HeadsetEqConfig, LightingConfig, LightingEffect, OnboardBackupStore, OnboardProfile,
-    PerKeyLightingFrame, PollingRate, ProfileBackup, SidetoneLevel, UsbId,
+    AutoPowerOffTimeout, BatteryStatus, ButtonAction, ButtonMapping, ConnectionMode,
+    CustomPerKeyTheme, DeviceCapability, DeviceKind, DomainError, DpiStage, FnInversionState,
+    GameModeConfig, HeadsetEqConfig, LightingConfig, LightingEffect, MacroStep, OnboardBackupStore,
+    OnboardProfile, PerKeyLightingFrame, PollingRate, ProfileBackup, SidetoneLevel, UsbId,
 };
 use hid_windows::{redact_sensitive_text, sanitize_device_label, NativeHidTransport};
 use hidpp::{
@@ -46,6 +47,8 @@ pub struct CliDeviceSnapshot {
     pub profile_count: Option<u8>,
     /// Last read headset sidetone level, if available.
     pub sidetone: Option<SidetoneLevel>,
+    /// Last read keyboard Fn-key inversion state, if supported.
+    pub fn_inversion: Option<bool>,
     /// Whether this device is locked in fail-closed read-only mode.
     pub read_only: bool,
     /// Redacted reason describing why writes are blocked.
@@ -138,6 +141,40 @@ pub trait CliBackend {
         index: usize,
         path: &Path,
     ) -> Result<(ProfileBackup, OnboardProfile), DomainError>;
+
+    /// Lists saved custom per-key RGB themes.
+    fn list_themes(&self) -> Result<Vec<CustomPerKeyTheme>, DomainError>;
+
+    /// Saves (or replaces) a validated custom per-key RGB theme.
+    fn save_theme(&mut self, theme: CustomPerKeyTheme) -> Result<(), DomainError>;
+
+    /// Binds a button/key action and optional inline macro sector via `0x8100` / `0x1B04`.
+    fn set_button(
+        &mut self,
+        index: usize,
+        control_id: u16,
+        action: &ButtonAction,
+        macro_steps: Option<&[MacroStep]>,
+        macro_sector: Option<u16>,
+    ) -> Result<Option<(ProfileBackup, u16)>, DomainError>;
+
+    /// Replaces keyboard Game Mode disabled keys (`0x4522` or `0x4521`).
+    fn set_game_mode(&mut self, index: usize, config: &GameModeConfig) -> Result<(), DomainError>;
+
+    /// Reads keyboard Fn-key inversion state (`0x40A3`, `0x40A2`, or `0x40A0`).
+    fn get_fn_inversion(
+        &mut self,
+        index: usize,
+        host: Option<u8>,
+    ) -> Result<FnInversionState, DomainError>;
+
+    /// Sets keyboard Fn-key inversion state (`0x40A3`, `0x40A2`, or `0x40A0`).
+    fn set_fn_inversion(
+        &mut self,
+        index: usize,
+        inverted: bool,
+        host: Option<u8>,
+    ) -> Result<(), DomainError>;
 }
 
 struct ManagedSession<T: HidTransport> {
@@ -151,6 +188,8 @@ pub struct SessionCliBackend<T: HidTransport> {
     entries: Vec<ManagedSession<T>>,
     snapshots: Vec<CliDeviceSnapshot>,
     backup_store: Box<dyn OnboardBackupStore>,
+    theme_store: Option<FilePerKeyThemeStore>,
+    memory_themes: Vec<CustomPerKeyTheme>,
 }
 
 /// Deterministic mock CLI backend backed by the built-in Logitech G trio.
@@ -191,6 +230,11 @@ impl MockCliBackend {
         self.backup_store = store;
     }
 
+    /// Configures a file-backed custom per-key RGB theme store (for tests or explicit paths).
+    pub fn set_per_key_theme_store(&mut self, store: FilePerKeyThemeStore) {
+        self.theme_store = Some(store);
+    }
+
     /// Returns recorded HID++ request packets for the mock device at `index`.
     #[must_use]
     pub fn recorded_requests(&self, index: usize) -> Option<&[hidpp::HidppPacket]> {
@@ -222,11 +266,13 @@ impl LiveCliBackend {
                 }
             }
         }
-        Ok(Self::from_sessions_with_backup_store(
+        let mut backend = Self::from_sessions_with_backup_store(
             "live",
             sessions,
             Box::new(FileBackupStore::new(default_backups_dir())),
-        ))
+        );
+        backend.theme_store = Some(FilePerKeyThemeStore::new(default_per_key_themes_path()));
+        Ok(backend)
     }
 }
 
@@ -256,7 +302,14 @@ impl<T: HidTransport> SessionCliBackend<T> {
             entries,
             snapshots,
             backup_store,
+            theme_store: None,
+            memory_themes: Vec::new(),
         }
+    }
+
+    /// Configures a file-backed custom per-key RGB theme store on any session backend.
+    pub fn set_theme_store(&mut self, store: FilePerKeyThemeStore) {
+        self.theme_store = Some(store);
     }
 
     fn entry_mut(&mut self, index: usize) -> Result<&mut ManagedSession<T>, DomainError> {
@@ -574,10 +627,11 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
             }
             Some(slot) => Some(slot - 1),
         };
+        let profile_count = entry.snapshot.profile_count.unwrap_or(5);
         let candidate = backups
             .iter()
             .filter(|b| match slot_filter {
-                None => true,
+                None => b.slot < profile_count,
                 Some(slot) => b.slot == slot,
             })
             .max_by_key(|b| b.captured_at_epoch_secs)
@@ -639,6 +693,158 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
         safety_backup.device_id = device_id;
         Ok((safety_backup, profile))
     }
+
+    fn list_themes(&self) -> Result<Vec<CustomPerKeyTheme>, DomainError> {
+        match &self.theme_store {
+            Some(store) => store.load_themes().map_err(sanitize_domain_error),
+            None => Ok(self.memory_themes.clone()),
+        }
+    }
+
+    fn save_theme(&mut self, theme: CustomPerKeyTheme) -> Result<(), DomainError> {
+        if let Some(store) = &mut self.theme_store {
+            return store.upsert_theme(theme).map_err(sanitize_domain_error);
+        }
+        if let Some(existing) = self
+            .memory_themes
+            .iter_mut()
+            .find(|item| item.name().eq_ignore_ascii_case(theme.name()))
+        {
+            *existing = theme;
+        } else {
+            self.memory_themes.push(theme);
+        }
+        Ok(())
+    }
+
+    fn set_button(
+        &mut self,
+        index: usize,
+        control_id: u16,
+        action: &ButtonAction,
+        macro_steps: Option<&[MacroStep]>,
+        macro_sector: Option<u16>,
+    ) -> Result<Option<(ProfileBackup, u16)>, DomainError> {
+        let ts = now_epoch_secs();
+        let entry = self
+            .entries
+            .get_mut(index)
+            .ok_or_else(|| DomainError::Validation(format!("device index {index} out of range")))?;
+        Self::ensure_writable(entry)?;
+        let device_id = entry.snapshot.id.clone();
+
+        let macro_result = if let Some(steps) = macro_steps {
+            let desc = entry
+                .session
+                .read_onboard_description()
+                .map_err(sanitize_domain_error)?;
+            let target_sector = macro_sector.unwrap_or_else(|| u16::from(desc.profile_count) + 1);
+            let mut scoped = DeviceIdScopedBackupStore::new(self.backup_store.as_mut(), &device_id);
+            let mut backup = entry
+                .session
+                .write_onboard_macro_sector(target_sector, steps, &mut scoped, ts)
+                .map_err(sanitize_domain_error)?;
+            backup.device_id = device_id.clone();
+            Some((backup, target_sector))
+        } else {
+            None
+        };
+
+        let mapping = ButtonMapping::new(control_id, action.clone(), false);
+        let has_writable_onboard = entry
+            .session
+            .features()
+            .index_of(FeatureId::ONBOARD_PROFILES)
+            .is_some()
+            && entry
+                .session
+                .read_onboard_description()
+                .ok()
+                .is_some_and(|d| d.is_writable_format());
+
+        if has_writable_onboard && !matches!(action, ButtonAction::Default) {
+            let active_slot = entry
+                .snapshot
+                .active_profile_slot
+                .and_then(|s| s.checked_sub(1))
+                .unwrap_or(0);
+            let (_raw, mut profile) = entry
+                .session
+                .read_onboard_profile(active_slot)
+                .map_err(sanitize_domain_error)?;
+            if let Some(existing) = profile
+                .button_mappings
+                .iter_mut()
+                .find(|m| m.control_id == control_id)
+            {
+                *existing = mapping;
+            } else {
+                profile.button_mappings.push(mapping);
+            }
+            let mut scoped = DeviceIdScopedBackupStore::new(self.backup_store.as_mut(), &device_id);
+            entry
+                .session
+                .write_onboard_profile(&profile, &mut scoped, ts)
+                .map_err(sanitize_domain_error)?;
+        } else if entry
+            .session
+            .features()
+            .index_of(FeatureId::REPROG_CONTROLS_V4)
+            .is_some()
+        {
+            entry
+                .session
+                .set_button_mapping(&mapping)
+                .map_err(sanitize_domain_error)?;
+        } else if macro_result.is_none() {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not advertise programmable buttons (0x8100 or 0x1B04)".into(),
+            ));
+        }
+
+        Ok(macro_result)
+    }
+
+    fn set_game_mode(&mut self, index: usize, config: &GameModeConfig) -> Result<(), DomainError> {
+        let entry = self.entry_mut(index)?;
+        Self::ensure_writable(entry)?;
+        entry
+            .session
+            .set_game_mode(config)
+            .map_err(sanitize_domain_error)
+    }
+
+    fn get_fn_inversion(
+        &mut self,
+        index: usize,
+        host: Option<u8>,
+    ) -> Result<FnInversionState, DomainError> {
+        let entry = self.entry_mut(index)?;
+        let state = entry
+            .session
+            .read_fn_inversion(host)
+            .map_err(sanitize_domain_error)?;
+        entry.snapshot.fn_inversion = Some(state.inverted);
+        self.sync_snapshot(index);
+        Ok(state)
+    }
+
+    fn set_fn_inversion(
+        &mut self,
+        index: usize,
+        inverted: bool,
+        host: Option<u8>,
+    ) -> Result<(), DomainError> {
+        let entry = self.entry_mut(index)?;
+        Self::ensure_writable(entry)?;
+        entry
+            .session
+            .set_fn_inversion(inverted, host)
+            .map_err(sanitize_domain_error)?;
+        entry.snapshot.fn_inversion = Some(inverted);
+        self.sync_snapshot(index);
+        Ok(())
+    }
 }
 
 fn now_epoch_secs() -> u64 {
@@ -660,75 +866,97 @@ fn hydrate_session<T: HidTransport>(
     info.id = disambiguate_id(&info.id, existing);
     let name = sanitize_device_label(&info.name);
 
-    let (battery, dpi_stage, polling_rate, active_profile_slot, profile_count, sidetone) =
-        if discover_err.is_none() {
-            let battery = has_battery_feature(&session)
-                .then(|| session.read_battery().ok())
-                .flatten();
-            let dpi_stage = (session
-                .features()
-                .index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI)
-                .is_some()
-                || session
-                    .features()
-                    .index_of(FeatureId::ADJUSTABLE_DPI)
-                    .is_some())
-            .then(|| session.read_dpi().ok().and_then(|c| c.current()))
+    let (
+        battery,
+        dpi_stage,
+        polling_rate,
+        active_profile_slot,
+        profile_count,
+        sidetone,
+        fn_inversion,
+    ) = if discover_err.is_none() {
+        let battery = has_battery_feature(&session)
+            .then(|| session.read_battery().ok())
             .flatten();
-            let polling_rate = (session
+        let dpi_stage = (session
+            .features()
+            .index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI)
+            .is_some()
+            || session
                 .features()
-                .index_of(FeatureId::EXTENDED_REPORT_RATE)
-                .is_some()
-                || session
-                    .features()
-                    .index_of(FeatureId::REPORT_RATE)
-                    .is_some())
-            .then(|| session.read_polling_rate().ok())
+                .index_of(FeatureId::ADJUSTABLE_DPI)
+                .is_some())
+        .then(|| session.read_dpi().ok().and_then(|c| c.current()))
+        .flatten();
+        let polling_rate = (session
+            .features()
+            .index_of(FeatureId::EXTENDED_REPORT_RATE)
+            .is_some()
+            || session
+                .features()
+                .index_of(FeatureId::REPORT_RATE)
+                .is_some())
+        .then(|| session.read_polling_rate().ok())
+        .flatten();
+        let sidetone = session
+            .features()
+            .index_of(FeatureId::SIDETONE)
+            .is_some()
+            .then(|| session.read_sidetone().ok())
             .flatten();
-            let sidetone = session
+        let fn_inversion = (session
+            .features()
+            .index_of(FeatureId::FN_INVERSION_MULTI_HOST)
+            .is_some()
+            || session
                 .features()
-                .index_of(FeatureId::SIDETONE)
+                .index_of(FeatureId::NEW_FN_INVERSION)
                 .is_some()
-                .then(|| session.read_sidetone().ok())
-                .flatten();
-
-            let (active_slot, prof_count) = if session
+            || session
                 .features()
-                .index_of(FeatureId::ONBOARD_PROFILES)
-                .is_some()
-            {
-                let count = session
-                    .read_onboard_description()
-                    .ok()
-                    .map(|d| d.profile_count);
-                let active = session
-                    .get_current_profile_sector()
-                    .ok()
-                    .and_then(|sector| {
-                        let slot_zero = ((sector & 0x00FF) as u8).checked_sub(1)?;
-                        let slot_one = slot_zero.checked_add(1)?;
-                        match count {
-                            Some(c) if slot_one <= c => Some(slot_one),
-                            None => Some(slot_one),
-                            Some(_) => None,
-                        }
-                    });
-                (active, count)
-            } else {
-                (None, None)
-            };
+                .index_of(FeatureId::FN_INVERSION)
+                .is_some())
+        .then(|| session.read_fn_inversion(None).ok().map(|s| s.inverted))
+        .flatten();
 
-            (
-                battery,
-                dpi_stage,
-                polling_rate,
-                active_slot,
-                prof_count,
-                sidetone,
-            )
+        let (active_slot, prof_count) = if session
+            .features()
+            .index_of(FeatureId::ONBOARD_PROFILES)
+            .is_some()
+        {
+            let count = session
+                .read_onboard_description()
+                .ok()
+                .map(|d| d.profile_count);
+            let active = session
+                .get_current_profile_sector()
+                .ok()
+                .and_then(|sector| {
+                    let slot_zero = ((sector & 0x00FF) as u8).checked_sub(1)?;
+                    let slot_one = slot_zero.checked_add(1)?;
+                    match count {
+                        Some(c) if slot_one <= c => Some(slot_one),
+                        None => Some(slot_one),
+                        Some(_) => None,
+                    }
+                });
+            (active, count)
         } else {
-            (None, None, None, None, None, None)
+            (None, None)
         };
+
+        (
+            battery,
+            dpi_stage,
+            polling_rate,
+            active_slot,
+            prof_count,
+            sidetone,
+            fn_inversion,
+        )
+    } else {
+        (None, None, None, None, None, None, None)
+    };
 
     let read_only_reason = session
         .read_only_reason()
@@ -748,6 +976,7 @@ fn hydrate_session<T: HidTransport>(
         active_profile_slot,
         profile_count,
         sidetone,
+        fn_inversion,
         read_only,
         read_only_reason,
         capabilities: info.capabilities,
