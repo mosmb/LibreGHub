@@ -1,16 +1,17 @@
-//! End-to-end raw-wire self-validation suite across 16 Logitech G profiles and safety scenarios.
+//! End-to-end raw-wire self-validation suite across 18 Logitech G profiles and safety scenarios.
 
 use std::fs;
 
 use data::{
     export_profile_to_json, import_profile_from_json, validate_backup_for_restore,
-    FileAutoSwitchStore, InMemoryAutoSwitchStore, InMemoryBackupStore,
+    FileAutoSwitchStore, FilePerKeyThemeStore, InMemoryAutoSwitchStore, InMemoryBackupStore,
 };
 use domain::{
-    AppProfileRule, AutoPowerOffTimeout, AutoSwitchConfig, AutoSwitchStore, DeviceKind,
-    DomainError, DpiStage, HeadsetEqConfig, HeadsetEqPreset, KeyLedColor, LiftOffDistance,
-    LightingConfig, LightingEffect, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame,
-    PerKeyPreset, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UsbId,
+    AppProfileRule, AutoPowerOffTimeout, AutoSwitchConfig, AutoSwitchStore, ButtonAction,
+    ButtonMapping, CustomPerKeyTheme, DeviceKind, DomainError, DpiStage, GameModeConfig,
+    HeadsetEqConfig, HeadsetEqPreset, KeyLedColor, LiftOffDistance, LightingConfig, LightingEffect,
+    MacroStep, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame, PerKeyPreset, PollingRate,
+    ProfileBackup, RgbColor, SidetoneLevel, UsbId, GAME_MODE_CAPS_LOCK, GAME_MODE_WINDOWS,
 };
 use hid_windows::{
     build_iokit_path, classify_usb_device, filter_and_deduplicate_iokit_devices,
@@ -59,7 +60,7 @@ pub struct SelfTestScenarioResult {
 /// Aggregate result returned by [`run_wire_self_test`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfTestReport {
-    /// Ordered results for all 16 self-test scenarios.
+    /// Ordered results for all 18 self-test scenarios.
     pub scenarios: Vec<SelfTestScenarioResult>,
 }
 
@@ -215,6 +216,16 @@ pub fn run_wire_self_test() -> SelfTestReport {
             "cross-platform-hid-descriptors-and-x11-protocol",
             "Cross-platform: HID report descriptor parser, sysfs uevent, IOKit dedup, X11 wire, startup plists/.desktop",
             scenario_cross_platform_hid_descriptors_and_x11_protocol,
+        ),
+        (
+            "onboard-buttons-and-macro-bytecode-8100",
+            "Lot D: 0x8100 button bindings (32..96), macro sector 6 backup/write, RO 0 TX, CLI set-button",
+            scenario_onboard_buttons_and_macro_bytecode_8100,
+        ),
+        (
+            "gamemode-fn-inversion-and-custom-per-key-themes",
+            "Lot D: 0x4521/0x4522 Game Mode, 0x40A3 Fn inversion, custom per-key themes, RO 0 TX, CLI",
+            scenario_gamemode_fn_inversion_and_custom_per_key_themes,
         ),
     ];
 
@@ -2043,4 +2054,346 @@ fn scenario_cross_platform_hid_descriptors_and_x11_protocol(
     )?;
 
     Ok("HID descriptor parser, Linux sysfs uevent, macOS IOKit dedup, X11 wire/framing, VmRSS, and LaunchAgent/.desktop validators verified".into())
+}
+
+fn scenario_onboard_buttons_and_macro_bytecode_8100(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    use crate::cli::{execute_cli, parse_args, MockCliBackend, EXIT_OK};
+
+    let mut bus = VirtualHidBus::new();
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+        UsbId::logitech(0xC547),
+        0xD00D_0017,
+    ));
+    let iface = &bus.enumerate_interfaces()[0];
+
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(0x01, profiles::g_pro_x_superlight());
+    let mut session =
+        DeviceSession::new(VirtualHidTransport::open(iface, 0x01, rx).map_err(|e| e.to_string())?);
+    session.discover().map_err(|e| e.to_string())?;
+
+    let (before_raw, mut profile) = session.read_onboard_profile(0).map_err(|e| e.to_string())?;
+    ctx.check(
+        verify_sector_crc(&before_raw),
+        "initial sector 1 CRC must be valid",
+    )?;
+
+    profile.button_mappings = vec![
+        ButtonMapping::new(0x0050, ButtonAction::MouseButton(1), false),
+        ButtonMapping::new(0x0053, ButtonAction::ConsumerControl(0x00CD), false),
+        ButtonMapping::new(0x0056, ButtonAction::DpiShift, false),
+        ButtonMapping::new(
+            0x0052,
+            ButtonAction::KeyCombo {
+                modifiers: 0x01,
+                usage: 0x06,
+            },
+            false,
+        ),
+        ButtonMapping::new(0x0051, ButtonAction::Disabled, false),
+    ];
+
+    let mut backups = InMemoryBackupStore::new();
+    session
+        .write_onboard_profile(&profile, &mut backups, 1_735_231_000)
+        .map_err(|e| e.to_string())?;
+    let (after_raw, decoded) = session.read_onboard_profile(0).map_err(|e| e.to_string())?;
+    ctx.check(
+        verify_sector_crc(&after_raw),
+        "patched sector 1 CRC must be valid",
+    )?;
+    ctx.check(
+        after_raw[96..after_raw.len() - 2] == before_raw[96..before_raw.len() - 2],
+        "untouched sector bytes past offset 96 must be preserved verbatim",
+    )?;
+    ctx.check(
+        decoded
+            .button_mappings
+            .iter()
+            .any(|m| m.control_id == 0x0056 && m.action == ButtonAction::DpiShift),
+        "decoded slot 1 must preserve G5 DPI Shift binding",
+    )?;
+    ctx.check(
+        decoded
+            .button_mappings
+            .iter()
+            .any(|m| m.control_id == 0x0053 && m.action == ButtonAction::ConsumerControl(0x00CD)),
+        "decoded slot 1 must preserve G4 Play/Pause binding",
+    )?;
+    ctx.check(
+        decoded
+            .button_mappings
+            .iter()
+            .any(|m| m.control_id == 0x0051 && m.action == ButtonAction::Disabled),
+        "decoded slot 1 must preserve RMB Disabled binding",
+    )?;
+
+    let macro_steps = vec![
+        MacroStep::KeyDown(0x04),
+        MacroStep::DelayMs(50),
+        MacroStep::KeyUp(0x04),
+    ];
+    let backups_before_macro = backups
+        .list_backups(&session.device_info().id)
+        .map_err(|e| e.to_string())?
+        .len();
+    session
+        .write_onboard_macro_sector(6, &macro_steps, &mut backups, 1_735_231_010)
+        .map_err(|e| e.to_string())?;
+    let backups_after_macro = backups
+        .list_backups(&session.device_info().id)
+        .map_err(|e| e.to_string())?
+        .len();
+    ctx.check(
+        backups_after_macro == backups_before_macro + 1,
+        "macro sector write must save pre-write backup",
+    )?;
+    let read_macro = session.read_onboard_macro(6).map_err(|e| e.to_string())?;
+    ctx.check(
+        read_macro == macro_steps,
+        "macro sector 6 bytecode roundtrip mismatch",
+    )?;
+
+    let writes_before_oob = session.transport().responder().total_write_commands;
+    let oob_res = session.write_onboard_macro_sector(99, &macro_steps, &mut backups, 1_735_231_020);
+    ctx.check(
+        matches!(oob_res, Err(DomainError::ReadOnlyMode { .. })),
+        "out-of-bounds macro sector must fail closed with ReadOnlyMode",
+    )?;
+    ctx.check(
+        session.transport().responder().total_write_commands == writes_before_oob,
+        "rejected out-of-bounds macro write must emit 0 TX",
+    )?;
+
+    let mut ro_rx = VirtualReceiverFirmware::lightspeed_20b();
+    let mut ro_fw = profiles::g_pro_x_superlight();
+    ro_fw.corrupt_onboard_crc = true;
+    ro_rx.attach_slot(0x01, ro_fw);
+    let mut ro_session = DeviceSession::new(
+        VirtualHidTransport::open(iface, 0x01, ro_rx).map_err(|e| e.to_string())?,
+    );
+    ro_session.discover().map_err(|e| e.to_string())?;
+    let ro_res =
+        ro_session.write_onboard_macro_sector(6, &macro_steps, &mut backups, 1_735_231_030);
+    ctx.check(
+        ro_res.is_ok(),
+        "erased sector 6 should remain writable independently",
+    )?;
+    let ro_prof_res = ro_session.write_onboard_profile(&profile, &mut backups, 1_735_231_031);
+    ctx.check(
+        matches!(ro_prof_res, Err(DomainError::ReadOnlyMode { .. })),
+        "corrupt sector 1 CRC must fail closed on profile write",
+    )?;
+    ctx.count_frames(session.transport());
+    ctx.count_frames(ro_session.transport());
+
+    let mut cli_backend = MockCliBackend::new_mock();
+    let cli_out = execute_cli(
+        &parse_args(&[
+            "--device",
+            "g-pro-x-lightspeed",
+            "set-button",
+            "g5",
+            "dpi-shift",
+            "--macro",
+            "key:0x04,delay:50,key-up:0x04",
+            "--json",
+        ])
+        .map_err(|e| e.message)?,
+        &mut cli_backend,
+    );
+    ctx.check(
+        cli_out.exit_code == EXIT_OK,
+        &format!("CLI set-button failed: {}", cli_out.stdout),
+    )?;
+    ctx.check(
+        cli_out.stdout.contains("\"macro_sector\": 6"),
+        "CLI set-button JSON missing macro_sector 6",
+    )?;
+
+    Ok("0x8100 buttons (32..96), untouched bytes & CRC-16, macro sector 6 backup/write, OOB/CRC fail-closed 0 TX, CLI set-button".into())
+}
+
+fn scenario_gamemode_fn_inversion_and_custom_per_key_themes(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    use crate::cli::{execute_cli, parse_args, MockCliBackend, EXIT_OK};
+
+    let mut bus = VirtualHidBus::new();
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+        UsbId::logitech(0xC547),
+        0xD00D_0018,
+    ));
+    let iface = &bus.enumerate_interfaces()[0];
+
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(0x01, profiles::g915_x_lightspeed_tkl());
+    let mut session =
+        DeviceSession::new(VirtualHidTransport::open(iface, 0x01, rx).map_err(|e| e.to_string())?);
+    session.discover().map_err(|e| e.to_string())?;
+
+    let gm_win_caps = GameModeConfig::new(0, vec![0xE3, 0x39]).map_err(|e| e.to_string())?;
+    session
+        .set_game_mode(&gm_win_caps)
+        .map_err(|e| e.to_string())?;
+    let disabled_after_first = session
+        .transport()
+        .responder()
+        .slot(0x01)
+        .expect("slot 1")
+        .disabled_key_usages
+        .clone();
+    ctx.check(
+        disabled_after_first == vec![0xE3, 0x39],
+        "0x4522 disableKeys must record [0xE3, 0x39]",
+    )?;
+
+    let gm_menu = GameModeConfig::from_usages(vec![0x65]).map_err(|e| e.to_string())?;
+    session.set_game_mode(&gm_menu).map_err(|e| e.to_string())?;
+    let disabled_after_replace = session
+        .transport()
+        .responder()
+        .slot(0x01)
+        .expect("slot 1")
+        .disabled_key_usages
+        .clone();
+    ctx.check(
+        disabled_after_replace == vec![0x65],
+        "0x4522 set_game_mode must call enableAllKeys before disabling replacement set",
+    )?;
+
+    let mut mask_fw = profiles::g915_x_lightspeed_tkl();
+    mask_fw
+        .features
+        .retain(|(fid, _, _)| *fid != FeatureId::DISABLE_KEYS_BY_USAGE);
+    mask_fw.features.push((FeatureId::DISABLE_KEYS, 0, 0));
+    mask_fw.disable_keys_mask_caps = GAME_MODE_WINDOWS;
+    let mut mask_rx = VirtualReceiverFirmware::lightspeed_20b();
+    mask_rx.attach_slot(0x01, mask_fw);
+    let mut mask_session = DeviceSession::new(
+        VirtualHidTransport::open(iface, 0x01, mask_rx).map_err(|e| e.to_string())?,
+    );
+    mask_session.discover().map_err(|e| e.to_string())?;
+    let writes_before_bad_mask = mask_session.transport().responder().total_write_commands;
+    let bad_mask = GameModeConfig::from_mask(GAME_MODE_CAPS_LOCK).map_err(|e| e.to_string())?;
+    ctx.check(
+        matches!(
+            mask_session.set_game_mode(&bad_mask),
+            Err(DomainError::UnsupportedFeature(_))
+        ),
+        "0x4521 unsupported capability bit must fail closed",
+    )?;
+    ctx.check(
+        mask_session.transport().responder().total_write_commands == writes_before_bad_mask,
+        "0x4521 rejected capability bit must emit 0 TX",
+    )?;
+
+    session
+        .set_fn_inversion(true, Some(1))
+        .map_err(|e| e.to_string())?;
+    let fn_state = session
+        .read_fn_inversion(Some(1))
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        fn_state.inverted && fn_state.host_index == Some(1),
+        "0x40A3 multi-host Fn inversion roundtrip mismatch",
+    )?;
+
+    let theme = CustomPerKeyTheme::new(
+        "Cobalt".into(),
+        vec![
+            KeyLedColor::new(0x1A, RgbColor::new(56, 189, 248)).map_err(|e| e.to_string())?,
+            KeyLedColor::new(0x04, RgbColor::new(52, 211, 153)).map_err(|e| e.to_string())?,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    let tmp_path = std::env::temp_dir().join(format!(
+        "libreghub-selftest-themes-{}.json",
+        std::process::id()
+    ));
+    let mut store = FilePerKeyThemeStore::new(&tmp_path);
+    store
+        .upsert_theme(theme.clone())
+        .map_err(|e| e.to_string())?;
+    let loaded = store.find_theme("cobalt").map_err(|e| e.to_string())?;
+    ctx.check(
+        loaded.as_ref() == Some(&theme),
+        "custom per-key theme JSON roundtrip mismatch",
+    )?;
+    let frame = loaded
+        .expect("theme")
+        .to_frame(80)
+        .map_err(|e| e.to_string())?;
+    let flash_before = session.transport().responder().total_onboard_flash_writes;
+    session
+        .set_per_key_lighting(&frame)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        session.transport().responder().total_onboard_flash_writes == flash_before,
+        "0x8081 custom per-key theme must perform 0 onboard flash writes",
+    )?;
+    ctx.count_frames(session.transport());
+    ctx.count_frames(mask_session.transport());
+
+    let mut cli_backend = MockCliBackend::new_mock();
+    cli_backend.set_per_key_theme_store(FilePerKeyThemeStore::new(&tmp_path));
+    let gm_cli = execute_cli(
+        &parse_args(&[
+            "--device",
+            "keyboard",
+            "set-gamemode",
+            "--disable",
+            "win,menu",
+            "--json",
+        ])
+        .map_err(|e| e.message)?,
+        &mut cli_backend,
+    );
+    ctx.check(
+        gm_cli.exit_code == EXIT_OK,
+        &format!("CLI set-gamemode failed: {}", gm_cli.stdout),
+    )?;
+    let fn_cli = execute_cli(
+        &parse_args(&["--device", "keyboard", "set-fn-inversion", "on", "--json"])
+            .map_err(|e| e.message)?,
+        &mut cli_backend,
+    );
+    ctx.check(
+        fn_cli.exit_code == EXIT_OK,
+        &format!("CLI set-fn-inversion failed: {}", fn_cli.stdout),
+    )?;
+    let save_cli = execute_cli(
+        &parse_args(&[
+            "--device",
+            "keyboard",
+            "set-keys",
+            "W=#38BDF8",
+            "A=#34D399",
+            "--save-theme",
+            "Arena",
+            "--json",
+        ])
+        .map_err(|e| e.message)?,
+        &mut cli_backend,
+    );
+    ctx.check(
+        save_cli.exit_code == EXIT_OK,
+        &format!("CLI set-keys --save-theme failed: {}", save_cli.stdout),
+    )?;
+    let load_cli = execute_cli(
+        &parse_args(&[
+            "--device", "keyboard", "set-keys", "--theme", "Arena", "--json",
+        ])
+        .map_err(|e| e.message)?,
+        &mut cli_backend,
+    );
+    ctx.check(
+        load_cli.exit_code == EXIT_OK,
+        &format!("CLI set-keys --theme failed: {}", load_cli.stdout),
+    )?;
+    let _ = fs::remove_file(&tmp_path);
+
+    Ok("0x4522 cumulative replace, 0x4521 caps 0 TX guard, 0x40A3 multi-host R/W, custom per-key JSON + 0-flash 0x8081, and CLI verified".into())
 }

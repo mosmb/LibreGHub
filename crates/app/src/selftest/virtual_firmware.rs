@@ -203,6 +203,22 @@ pub struct VirtualDeviceFirmware {
     pub equalizer: Option<VirtualEqSpec>,
     /// Optional headset auto-power-off timeout in minutes (`0x1F20` v2+, `0` = Never).
     pub auto_power_off_minutes: Option<u8>,
+    /// Supported `0x4521` Game Mode disable bitmask.
+    pub disable_keys_mask_caps: u8,
+    /// Active `0x4521` disabled key bitmask.
+    pub disable_keys_mask: u8,
+    /// Maximum simultaneously disabled usages reported by `0x4522` fn `0x00`.
+    pub disable_keys_max_usages: u8,
+    /// Currently disabled 8-bit USB HID usages tracked by `0x4522`.
+    pub disabled_key_usages: Vec<u8>,
+    /// Active Fn-key inversion state (`0x40A0`, `0x40A2`, `0x40A3`).
+    pub fn_inversion: bool,
+    /// Power-on default Fn-key inversion state (`0x40A3`).
+    pub fn_inversion_default: bool,
+    /// Capability flags byte reported by `0x40A3`.
+    pub fn_inversion_caps: u8,
+    /// Active host slot echoed by `0x40A3` when queried with `0xFF`.
+    pub fn_inversion_host_index: u8,
     /// Recorded `0x1B04` button remapping payloads.
     pub button_mappings: Vec<Vec<u8>>,
     /// Number of state-mutating wire commands received.
@@ -435,6 +451,18 @@ impl VirtualReceiverFirmware {
                 handle_equalizer_8310(dev, fn_id, params, &mut wrote, &mut malformed)
             }
             FeatureId::REPROG_CONTROLS_V4 => handle_controls_1b04(dev, fn_id, params, &mut wrote),
+            FeatureId::DISABLE_KEYS => {
+                handle_disable_keys_4521(dev, fn_id, params, &mut wrote, &mut malformed)
+            }
+            FeatureId::DISABLE_KEYS_BY_USAGE => {
+                handle_disable_keys_4522(dev, fn_id, params, &mut wrote, &mut malformed)
+            }
+            FeatureId::FN_INVERSION | FeatureId::NEW_FN_INVERSION => {
+                handle_fn_inversion_simple(dev, fn_id, params, &mut wrote, &mut malformed)
+            }
+            FeatureId::FN_INVERSION_MULTI_HOST => {
+                handle_fn_inversion_40a3(dev, fn_id, params, &mut wrote, &mut malformed)
+            }
             _ => Err(0x06),
         };
 
@@ -1364,5 +1392,155 @@ fn handle_controls_1b04(
         Ok(params.to_vec())
     } else {
         Err(0x07)
+    }
+}
+
+fn handle_disable_keys_4521(
+    dev: &mut VirtualDeviceFirmware,
+    fn_id: u8,
+    params: &[u8],
+    wrote: &mut bool,
+    malformed: &mut bool,
+) -> Result<Vec<u8>, u8> {
+    match fn_id {
+        0x00 => Ok(vec![dev.disable_keys_mask_caps]),
+        0x01 => Ok(vec![dev.disable_keys_mask]),
+        0x02 => {
+            let Some(&mask) = params.first() else {
+                *malformed = true;
+                return Err(0x02);
+            };
+            if (mask & !dev.disable_keys_mask_caps) != 0 {
+                *malformed = true;
+                return Err(0x02);
+            }
+            dev.disable_keys_mask = mask;
+            *wrote = true;
+            Ok(vec![mask])
+        }
+        _ => Err(0x07),
+    }
+}
+
+fn handle_disable_keys_4522(
+    dev: &mut VirtualDeviceFirmware,
+    fn_id: u8,
+    params: &[u8],
+    wrote: &mut bool,
+    malformed: &mut bool,
+) -> Result<Vec<u8>, u8> {
+    match fn_id {
+        0x00 => Ok(vec![dev.disable_keys_max_usages]),
+        0x01 => {
+            if params.len() < 16 {
+                *malformed = true;
+                return Err(0x02);
+            }
+            let incoming: Vec<u8> = params[..16].iter().copied().filter(|&u| u != 0).collect();
+            if incoming.is_empty() {
+                *malformed = true;
+                return Err(0x02);
+            }
+            for usage in incoming {
+                if !dev.disabled_key_usages.contains(&usage) {
+                    if dev.disabled_key_usages.len() >= usize::from(dev.disable_keys_max_usages) {
+                        *malformed = true;
+                        return Err(0x02);
+                    }
+                    dev.disabled_key_usages.push(usage);
+                }
+            }
+            *wrote = true;
+            Ok(Vec::new())
+        }
+        0x02 => {
+            if params.len() < 16 {
+                *malformed = true;
+                return Err(0x02);
+            }
+            let to_enable: Vec<u8> = params[..16].iter().copied().filter(|&u| u != 0).collect();
+            dev.disabled_key_usages
+                .retain(|usage| !to_enable.contains(usage));
+            *wrote = true;
+            Ok(Vec::new())
+        }
+        0x03 => {
+            dev.disabled_key_usages.clear();
+            *wrote = true;
+            Ok(Vec::new())
+        }
+        _ => Err(0x07),
+    }
+}
+
+fn handle_fn_inversion_simple(
+    dev: &mut VirtualDeviceFirmware,
+    fn_id: u8,
+    params: &[u8],
+    wrote: &mut bool,
+    malformed: &mut bool,
+) -> Result<Vec<u8>, u8> {
+    match fn_id {
+        0x00 => Ok(vec![u8::from(dev.fn_inversion)]),
+        0x01 => {
+            let Some(&raw) = params.first() else {
+                *malformed = true;
+                return Err(0x02);
+            };
+            if raw > 1 {
+                *malformed = true;
+                return Err(0x02);
+            }
+            dev.fn_inversion = raw != 0;
+            *wrote = true;
+            Ok(vec![raw])
+        }
+        _ => Err(0x07),
+    }
+}
+
+fn handle_fn_inversion_40a3(
+    dev: &mut VirtualDeviceFirmware,
+    fn_id: u8,
+    params: &[u8],
+    wrote: &mut bool,
+    malformed: &mut bool,
+) -> Result<Vec<u8>, u8> {
+    match fn_id {
+        0x00 => {
+            let req_host = params.first().copied().unwrap_or(0xFF);
+            let host = if req_host == 0xFF {
+                dev.fn_inversion_host_index
+            } else {
+                req_host
+            };
+            Ok(vec![
+                host,
+                u8::from(dev.fn_inversion),
+                u8::from(dev.fn_inversion_default),
+                dev.fn_inversion_caps,
+            ])
+        }
+        0x01 => {
+            if params.len() < 2 || params[1] > 1 {
+                *malformed = true;
+                return Err(0x02);
+            }
+            let host = if params[0] == 0xFF {
+                dev.fn_inversion_host_index
+            } else {
+                params[0]
+            };
+            dev.fn_inversion_host_index = host;
+            dev.fn_inversion = params[1] != 0;
+            *wrote = true;
+            Ok(vec![
+                host,
+                u8::from(dev.fn_inversion),
+                u8::from(dev.fn_inversion_default),
+                dev.fn_inversion_caps,
+            ])
+        }
+        _ => Err(0x07),
     }
 }
