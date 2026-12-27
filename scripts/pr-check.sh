@@ -30,6 +30,19 @@ required_files=(
   ".github/ISSUE_TEMPLATE/feature_request.yml"
   ".github/ISSUE_TEMPLATE/config.yml"
   ".github/PULL_REQUEST_TEMPLATE.md"
+  "packaging/winget/mosmb.LibreGHub.yaml"
+  "packaging/winget/mosmb.LibreGHub.installer.yaml"
+  "packaging/winget/mosmb.LibreGHub.locale.en-US.yaml"
+  "packaging/scoop/libreghub.json"
+  "packaging/windows/install.ps1"
+  "packaging/macos/Info.plist"
+  "packaging/homebrew/libreghub.rb"
+  "packaging/linux/99-libreghub.rules"
+  "packaging/linux/libreghub.desktop"
+  "packaging/linux/install.sh"
+  "scripts/package-macos-app.sh"
+  "scripts/package-linux-deb.sh"
+  "scripts/package-linux-appdir.sh"
   "scripts/pr-check.sh"
 )
 
@@ -341,7 +354,130 @@ for path in yaml_files:
 
 parser_mode = "PyYAML" if has_pyyaml else "stdlib YAML validator"
 print(f"OK: {len(yaml_files)} issue template YAML files validated ({parser_mode}).")
+
+print("==> Validating packaging manifests")
+cargo_toml_text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+ver_match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml_text)
+if not ver_match:
+    sys.exit("FAIL: Could not read workspace version from Cargo.toml")
+workspace_version = ver_match.group(1)
+
+import json
+import plistlib
+
+winget_dir = pathlib.Path("packaging/winget")
+winget_files = sorted(winget_dir.glob("*.yaml"))
+if len(winget_files) != 3:
+    sys.exit(f"FAIL: Expected 3 Winget YAML manifests in {winget_dir}, found {len(winget_files)}")
+for path in winget_files:
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) if has_pyyaml else fallback_parse_yaml(path)
+    except Exception as exc:
+        sys.exit(f"FAIL: Invalid Winget YAML in {path}: {exc}")
+    if not isinstance(data, dict):
+        sys.exit(f"FAIL: {path} must be a YAML mapping")
+    if data.get("PackageIdentifier") != "mosmb.LibreGHub":
+        sys.exit(f"FAIL: {path}: unexpected PackageIdentifier {data.get('PackageIdentifier')!r}")
+    if data.get("PackageVersion") != workspace_version:
+        sys.exit(f"FAIL: {path}: PackageVersion {data.get('PackageVersion')!r} != {workspace_version!r}")
+    if str(data.get("ManifestVersion")) != "1.6.0":
+        sys.exit(f"FAIL: {path}: ManifestVersion {data.get('ManifestVersion')!r} != '1.6.0'")
+    if path.name.endswith(".installer.yaml"):
+        if data.get("InstallerType") != "portable":
+            sys.exit(f"FAIL: {path}: InstallerType must be 'portable'")
+        installers = data.get("Installers")
+        if not isinstance(installers, list) or not installers:
+            sys.exit(f"FAIL: {path}: Installers must be a non-empty list")
+        for idx, entry in enumerate(installers):
+            sha = str(entry.get("InstallerSha256", ""))
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+                sys.exit(f"FAIL: {path}: Installers[{idx}].InstallerSha256 must be 64 hex chars")
+
+scoop_path = pathlib.Path("packaging/scoop/libreghub.json")
+try:
+    scoop = json.loads(scoop_path.read_text(encoding="utf-8"))
+except json.JSONDecodeError as exc:
+    sys.exit(f"FAIL: Invalid JSON in {scoop_path}: {exc}")
+for req in ("version", "description", "homepage", "license", "architecture", "bin", "autoupdate"):
+    if req not in scoop:
+        sys.exit(f"FAIL: {scoop_path}: missing required key '{req}'")
+if scoop["version"] != workspace_version:
+    sys.exit(f"FAIL: {scoop_path}: version {scoop['version']!r} != {workspace_version!r}")
+arch_64 = scoop["architecture"].get("64bit", {})
+if len(arch_64.get("url", [])) != len(arch_64.get("hash", [])) or not arch_64.get("url"):
+    sys.exit(f"FAIL: {scoop_path}: architecture.64bit url/hash arrays must match and be non-empty")
+for idx, h in enumerate(arch_64["hash"]):
+    if not re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", str(h)):
+        sys.exit(f"FAIL: {scoop_path}: architecture.64bit.hash[{idx}] must be 64 hex chars")
+
+plist_path = pathlib.Path("packaging/macos/Info.plist")
+try:
+    plist = plistlib.loads(plist_path.read_bytes())
+except Exception as exc:
+    sys.exit(f"FAIL: Invalid XML plist in {plist_path}: {exc}")
+if plist.get("CFBundleIdentifier") != "org.libreghub.LibreGHub":
+    sys.exit(f"FAIL: {plist_path}: unexpected CFBundleIdentifier {plist.get('CFBundleIdentifier')!r}")
+if plist.get("CFBundleShortVersionString") != workspace_version:
+    sys.exit(f"FAIL: {plist_path}: CFBundleShortVersionString {plist.get('CFBundleShortVersionString')!r} != {workspace_version!r}")
+if plist.get("LSMinimumSystemVersion") != "13.0":
+    sys.exit(f"FAIL: {plist_path}: LSMinimumSystemVersion must be '13.0'")
+if plist.get("NSHighResolutionCapable") is not True:
+    sys.exit(f"FAIL: {plist_path}: NSHighResolutionCapable must be true")
+
+desktop_path = pathlib.Path("packaging/linux/libreghub.desktop")
+desktop_lines = [l.strip() for l in desktop_path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.strip().startswith("#")]
+if not desktop_lines or desktop_lines[0] != "[Desktop Entry]":
+    sys.exit(f"FAIL: {desktop_path}: must start with [Desktop Entry]")
+desktop_kv = {}
+for line in desktop_lines[1:]:
+    if "=" not in line:
+        sys.exit(f"FAIL: {desktop_path}: malformed entry '{line}'")
+    k, v = line.split("=", 1)
+    desktop_kv[k.strip()] = v.strip()
+for req in ("Type", "Name", "Exec", "Categories", "Terminal"):
+    if not desktop_kv.get(req):
+        sys.exit(f"FAIL: {desktop_path}: missing required key '{req}'")
+if desktop_kv["Type"] != "Application":
+    sys.exit(f"FAIL: {desktop_path}: Type must be 'Application'")
+
+ps1_path = pathlib.Path("packaging/windows/install.ps1")
+ps1_text = ps1_path.read_text(encoding="utf-8")
+if re.search(r"\b(?:Invoke-Expression|iex)\b", ps1_text):
+    sys.exit(f"FAIL: {ps1_path}: forbidden Invoke-Expression/iex usage")
+for req_param in ("-LocalDir", "-Uninstall"):
+    if req_param.lstrip("-") not in ps1_text:
+        sys.exit(f"FAIL: {ps1_path}: missing parameter {req_param}")
+
+print(f"OK: Winget (3), Scoop (1), Info.plist (1), .desktop (1), and install.ps1 (1) validated against v{workspace_version}.")
 PY
+
+echo "==> Validating packaging scripts"
+packaging_scripts=(
+  "packaging/linux/install.sh"
+  "scripts/package-macos-app.sh"
+  "scripts/package-linux-deb.sh"
+  "scripts/package-linux-appdir.sh"
+)
+for script in "${packaging_scripts[@]}"; do
+  bash -n "$script"
+  if [[ ! -x "$script" ]]; then
+    fail "Packaging script must be executable: $script"
+  fi
+  if ! grep -q "set -euo pipefail" "$script"; then
+    fail "Packaging script must enable 'set -euo pipefail': $script"
+  fi
+  if grep -Eq '(^|[^[:alnum:]_])eval[[:space:]]' "$script"; then
+    fail "Packaging script must not use eval: $script"
+  fi
+done
+if command -v plutil >/dev/null 2>&1; then
+  plutil -lint "packaging/macos/Info.plist"
+fi
+if command -v ruby >/dev/null 2>&1; then
+  ruby -c "packaging/homebrew/libreghub.rb" >/dev/null
+  echo "OK: ruby -c passed for packaging/homebrew/libreghub.rb."
+fi
+echo "OK: ${#packaging_scripts[@]} packaging shell scripts validated."
 
 echo "==> Checking internal relative markdown links"
 python3 - <<'PY'
@@ -938,8 +1074,8 @@ PY
   cargo run --quiet --bin libreghub-probe -- --self-test
   cargo run --quiet --bin libreghub-cli -- --mock list --json >/dev/null
   cli_version="$(cargo run --quiet --bin libreghub-cli -- --version)"
-  if [[ "$cli_version" != *"0.5.0"* ]]; then
-    fail "Expected libreghub-cli --version to report 0.5.0, got: $cli_version"
+  if [[ "$cli_version" != *"0.6.0"* ]]; then
+    fail "Expected libreghub-cli --version to report 0.6.0, got: $cli_version"
   fi
   if rustup target list --installed 2>/dev/null | grep -qx "x86_64-pc-windows-gnu"; then
     echo "Checking Windows cross-compile target (x86_64-pc-windows-gnu)."

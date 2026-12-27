@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=LibreGHub
+GenericName=Logitech G Peripheral Configurator
+Comment=Native Rust open-source alternative to Logitech G HUB over USB HID++ 2.0
+Exec=libreghub
+Icon=libreghub
+Terminal=false
+Categories=Settings;HardwareSettings;Utility;
+Keywords=logitech;gaming;mouse;keyboard;headset;hid;rgb;dpi;
+StartupNotify=false
+StartupWMClass=libreghub
