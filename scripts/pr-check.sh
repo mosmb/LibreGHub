@@ -854,6 +854,7 @@ unsafe_allowed_files = {
     pathlib.Path("crates/hid-windows/src/linux_hidraw.rs"),
     pathlib.Path("crates/hid-windows/src/macos_iokit.rs"),
     pathlib.Path("crates/win32-shell/src/win32_gui.rs"),
+    pathlib.Path("crates/win32-shell/src/macos_cocoa.rs"),
 }
 forbidden_dfu_patterns = [
     (re.compile(r"\b0x[0_]*(?:c[0-3]|d[01])\b", re.IGNORECASE), "DFU/firmware HID++ feature ID"),
