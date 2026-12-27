@@ -1,6 +1,8 @@
 //! Strict opt-in manual update checker with injectable transport and pinned GitHub origin validation.
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::thread;
 
 use data::{parse_json, JsonValue};
 use domain::{
@@ -14,6 +16,7 @@ pub const GITHUB_LATEST_RELEASE_API_URL: &str =
 pub const MAX_UPDATE_RESPONSE_BYTES: usize = 262_144;
 /// Maximum curl execution time in seconds.
 pub const UPDATE_CHECK_TIMEOUT_SECS: u32 = 5;
+const MAX_UPDATE_STDERR_BYTES: usize = 8192;
 
 /// Injectable manual update checker port (never called automatically or in the background).
 pub trait UpdateChecker {
@@ -149,8 +152,12 @@ impl UpdateChecker for CurlUpdateChecker {
     fn check_latest(&self, current: &SemVer) -> UpdateStatus {
         let max_time = UPDATE_CHECK_TIMEOUT_SECS.to_string();
         let max_size = MAX_UPDATE_RESPONSE_BYTES.to_string();
-        let output = match Command::new("curl")
+        let child = match Command::new("curl")
             .args([
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
                 "--fail",
                 "--silent",
                 "--show-error",
@@ -165,9 +172,12 @@ impl UpdateChecker for CurlUpdateChecker {
                 "User-Agent: LibreGHub",
                 GITHUB_LATEST_RELEASE_API_URL,
             ])
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
         {
-            Ok(out) => out,
+            Ok(child) => child,
             Err(err) => {
                 return UpdateStatus::CheckFailed {
                     reason: redact_report_text(&format!("failed to execute curl: {err}"), &[]),
@@ -175,11 +185,17 @@ impl UpdateChecker for CurlUpdateChecker {
             }
         };
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = stderr.trim();
+        let (stdout, stderr, status) =
+            match read_bounded_child(child, MAX_UPDATE_RESPONSE_BYTES, MAX_UPDATE_STDERR_BYTES) {
+                Ok(output) => output,
+                Err(reason) => return UpdateStatus::CheckFailed { reason },
+            };
+
+        if !status.success() {
+            let stderr_text = String::from_utf8_lossy(&stderr);
+            let detail = stderr_text.trim();
             let reason = if detail.is_empty() {
-                format!("curl exited with status {}", output.status)
+                format!("curl exited with status {status}")
             } else {
                 detail.to_string()
             };
@@ -188,13 +204,7 @@ impl UpdateChecker for CurlUpdateChecker {
             };
         }
 
-        if output.stdout.len() > MAX_UPDATE_RESPONSE_BYTES {
-            return UpdateStatus::CheckFailed {
-                reason: format!("update response exceeds {MAX_UPDATE_RESPONSE_BYTES} bytes"),
-            };
-        }
-
-        let body = match std::str::from_utf8(&output.stdout) {
+        let body = match std::str::from_utf8(&stdout) {
             Ok(text) => text,
             Err(err) => {
                 return UpdateStatus::CheckFailed {
@@ -205,6 +215,64 @@ impl UpdateChecker for CurlUpdateChecker {
 
         parse_github_release_response(current, body)
     }
+}
+
+fn read_bounded_child(
+    mut child: Child,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus), String> {
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("failed to capture curl stdout".into());
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("failed to capture curl stderr".into());
+    };
+
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.take(max_stderr as u64).read_to_end(&mut buf);
+        buf
+    });
+
+    let mut stdout_buf = Vec::new();
+    let stdout_res = stdout
+        .take((max_stdout + 1) as u64)
+        .read_to_end(&mut stdout_buf);
+    if let Err(err) = stdout_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_handle.join();
+        return Err(redact_report_text(
+            &format!("failed to read curl stdout: {err}"),
+            &[],
+        ));
+    }
+
+    if stdout_buf.len() > max_stdout {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_handle.join();
+        return Err(format!("update response exceeds {max_stdout} bytes"));
+    }
+
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(err) => {
+            let _ = stderr_handle.join();
+            return Err(redact_report_text(
+                &format!("failed waiting for curl: {err}"),
+                &[],
+            ));
+        }
+    };
+
+    let stderr_buf = stderr_handle.join().unwrap_or_default();
+    Ok((stdout_buf, stderr_buf, status))
 }
 
 /// Parses `env!("CARGO_PKG_VERSION")` into a [`SemVer`].
