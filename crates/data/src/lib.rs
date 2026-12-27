@@ -12,7 +12,7 @@ pub mod in_memory_backup_store;
 pub mod json_parser;
 pub mod json_serializer;
 pub mod json_value;
-pub(crate) mod path_safety;
+pub mod path_safety;
 pub mod per_key_theme_json;
 pub mod per_key_theme_store;
 pub mod platform_paths;
@@ -32,6 +32,7 @@ pub use in_memory_backup_store::InMemoryBackupStore;
 pub use json_parser::parse_json;
 pub use json_serializer::serialize_json;
 pub use json_value::JsonValue;
+pub use path_safety::write_file_atomic;
 pub use per_key_theme_json::{deserialize_per_key_themes, serialize_per_key_themes};
 pub use per_key_theme_store::{FilePerKeyThemeStore, MAX_PER_KEY_THEMES_BYTES};
 pub use platform_paths::{

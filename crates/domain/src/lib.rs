@@ -6,6 +6,7 @@ pub mod auto_switch_config;
 pub mod auto_switch_store;
 pub mod battery_alert;
 pub mod battery_status;
+pub mod bug_report;
 pub mod button_action;
 pub mod button_mapping;
 pub mod charging_state;
@@ -38,6 +39,7 @@ pub mod polling_rate;
 pub mod profile_backup;
 pub mod profile_repository;
 pub mod rgb_color;
+pub mod semver;
 pub mod sidetone_level;
 pub mod usb_id;
 
@@ -47,6 +49,10 @@ pub use auto_switch_config::AutoSwitchConfig;
 pub use auto_switch_store::AutoSwitchStore;
 pub use battery_alert::{BatteryAlertConfig, BatteryAlertEvent, BatteryAlertTracker};
 pub use battery_status::BatteryStatus;
+pub use bug_report::{
+    redact_report_text, BugReport, BugReportCapabilities, BugReportDevice, BugReportFeature,
+    BugReportOnboardDescription, REDACTED_TOKEN,
+};
 pub use button_action::ButtonAction;
 pub use button_mapping::ButtonMapping;
 pub use charging_state::ChargingState;
@@ -85,5 +91,8 @@ pub use polling_rate::PollingRate;
 pub use profile_backup::ProfileBackup;
 pub use profile_repository::ProfileRepository;
 pub use rgb_color::RgbColor;
+pub use semver::{
+    validate_release_url, PreReleaseId, SemVer, UpdateStatus, PINNED_RELEASES_TAG_PREFIX,
+};
 pub use sidetone_level::SidetoneLevel;
 pub use usb_id::UsbId;
