@@ -3,12 +3,15 @@
 use std::collections::BTreeMap;
 
 use domain::{
-    BatteryStatus, ButtonAction, ButtonMapping, ChargingState, DeviceInfo, DomainError, DpiStage,
-    LightingConfig, PollingRate, RgbColor, SidetoneLevel,
+    AutoPowerOffTimeout, BatteryStatus, ButtonAction, ButtonMapping, ChargingState, DeviceInfo,
+    DomainError, DpiStage, HeadsetEqConfig, HeadsetEqInfo, LightingConfig, PollingRate, RgbColor,
+    SidetoneLevel,
 };
 
+use crate::codec::auto_power_off::MIN_AUTO_POWER_OFF_VERSION;
 use crate::codec::device_info::{TRANSPORT_BLE, TRANSPORT_EQUAD, TRANSPORT_USB};
 use crate::codec::device_name::HidppDeviceType;
+use crate::codec::equalizer::EQ_WRITE_PREFIX;
 use crate::codec::lighting::{
     LightingEffectInfo, LightingZoneInfo, EFFECT_ID_BREATHING, EFFECT_ID_CYCLE, EFFECT_ID_FIXED,
     EFFECT_ID_OFF,
@@ -45,6 +48,8 @@ pub struct MockDeviceState {
     pub protocol_version: ProtocolVersion,
     /// Advertised features in deterministic order.
     pub features: Vec<FeatureId>,
+    /// Optional per-feature version overrides returned by `IFeatureSet::getFeatureId` (default `1`).
+    pub feature_versions: BTreeMap<FeatureId, u8>,
     /// Battery readout (used by `0x1000` / `0x1004`).
     pub battery: Option<BatteryStatus>,
     /// Raw battery voltage in millivolts (used by `0x1001` / `0x1F20`).
@@ -105,6 +110,10 @@ pub struct MockDeviceState {
     pub per_key_commits: usize,
     /// Headset sidetone level (`0..=100`).
     pub sidetone: Option<SidetoneLevel>,
+    /// Headset hardware equalizer state (`0x8310`).
+    pub headset_eq: Option<HeadsetEqConfig>,
+    /// Headset auto-power-off timeout (`0x1F20` v2+).
+    pub auto_power_off: Option<AutoPowerOffTimeout>,
     /// Optional forced raw response error code.
     pub inject_protocol_error: Option<u8>,
 }
@@ -221,6 +230,7 @@ impl MockTransport {
                 FeatureId::REPROG_CONTROLS_V4,
                 FeatureId::ONBOARD_PROFILES,
             ],
+            feature_versions: BTreeMap::new(),
             battery: Some(BatteryStatus {
                 percentage: 87,
                 next_percentage: None,
@@ -259,8 +269,27 @@ impl MockTransport {
             per_key_leds: BTreeMap::new(),
             per_key_commits: 0,
             sidetone: None,
+            headset_eq: None,
+            auto_power_off: None,
             inject_protocol_error: None,
         })
+    }
+
+    /// Returns a pre-configured mock **Logitech G PRO X SUPERLIGHT 2** mouse (`0x2202` X/Y + LOD).
+    #[must_use]
+    pub fn g_pro_x_superlight_2() -> Self {
+        let mut mock = Self::g_pro_x_lightspeed();
+        mock.state.info = DeviceCatalog::g_pro_x_superlight_2();
+        mock.state.hw_model_id = [0x40, 0xA9, 0x00, 0x00, 0x00, 0x00];
+        mock.state.dpi_stage = Some(DpiStage {
+            index: 0,
+            x: 1600,
+            y: 1200,
+        });
+        mock.state.dpi_lod = 2;
+        mock.state.dpi_independent_y = true;
+        mock.state.dpi_supports_lod = true;
+        mock
     }
 
     /// Returns a pre-configured mock **Logitech G915 X LIGHTSPEED TKL** keyboard.
@@ -298,6 +327,7 @@ impl MockTransport {
                 FeatureId::ONBOARD_PROFILES,
                 FeatureId::PER_KEY_LIGHTING,
             ],
+            feature_versions: BTreeMap::new(),
             battery: Some(BatteryStatus {
                 percentage: 62,
                 next_percentage: None,
@@ -332,6 +362,8 @@ impl MockTransport {
             per_key_leds: BTreeMap::new(),
             per_key_commits: 0,
             sidetone: None,
+            headset_eq: None,
+            auto_power_off: None,
             inject_protocol_error: None,
         })
     }
@@ -339,6 +371,11 @@ impl MockTransport {
     /// Returns a pre-configured mock **Logitech G PRO X** headset.
     #[must_use]
     pub fn g_pro_x_headset() -> Self {
+        let mut feature_versions = BTreeMap::new();
+        feature_versions.insert(FeatureId::ADC_MEASUREMENT, MIN_AUTO_POWER_OFF_VERSION);
+        let eq_info = HeadsetEqInfo::new(5, -12, 12, vec![64, 250, 1000, 4000, 16000])
+            .expect("valid default 5-band headset EQ descriptor");
+
         Self::new(MockDeviceState {
             info: DeviceCatalog::g_pro_x_headset(),
             device_index: 0xFF,
@@ -349,7 +386,9 @@ impl MockTransport {
                 FeatureId::ADC_MEASUREMENT,
                 FeatureId::DEVICE_FW_VERSION,
                 FeatureId::SIDETONE,
+                FeatureId::EQUALIZER,
             ],
+            feature_versions,
             battery: Some(BatteryStatus {
                 percentage: 100,
                 next_percentage: None,
@@ -384,6 +423,8 @@ impl MockTransport {
             per_key_leds: BTreeMap::new(),
             per_key_commits: 0,
             sidetone: SidetoneLevel::new(40).ok(),
+            headset_eq: Some(HeadsetEqConfig::flat(eq_info)),
+            auto_power_off: Some(AutoPowerOffTimeout::new(15)),
             inject_protocol_error: None,
         })
     }
@@ -499,7 +540,13 @@ impl MockTransport {
                 let id_bytes = fid.raw().to_be_bytes();
                 let mut resp_payload = vec![id_bytes[0], id_bytes[1], 0x00];
                 if req.report_id() != ReportId::Short {
-                    resp_payload.push(0x01);
+                    let version = self
+                        .state
+                        .feature_versions
+                        .get(&fid)
+                        .copied()
+                        .unwrap_or(0x01);
+                    resp_payload.push(version);
                 }
                 HidppPacket::new(
                     req.report_id(),
@@ -1175,6 +1222,113 @@ impl MockTransport {
         }
     }
 
+    fn handle_adc_measurement(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        let version = self
+            .state
+            .feature_versions
+            .get(&FeatureId::ADC_MEASUREMENT)
+            .copied()
+            .unwrap_or(0x01);
+        match req.function_id() {
+            0x00 => self.handle_battery(FeatureId::ADC_MEASUREMENT, req),
+            0x01 if version >= MIN_AUTO_POWER_OFF_VERSION => {
+                let mins = self
+                    .state
+                    .auto_power_off
+                    .map_or(AutoPowerOffTimeout::NEVER, AutoPowerOffTimeout::as_minutes);
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x01,
+                    req.software_id(),
+                    &[mins],
+                )
+            }
+            0x02 if version >= MIN_AUTO_POWER_OFF_VERSION => {
+                let mins = req.payload()[0];
+                self.state.auto_power_off = Some(AutoPowerOffTimeout::new(mins));
+                Ok(req.clone())
+            }
+            _ => self.error_packet(req, 0x07),
+        }
+    }
+
+    fn handle_equalizer(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        let Some(eq) = self.state.headset_eq.as_mut() else {
+            return self.error_packet(req, 0x09);
+        };
+        let p = req.payload();
+        match req.function_id() {
+            0x00 => {
+                let db_range = eq.info.db_max.max(eq.info.db_min.saturating_neg()) as u8;
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x00,
+                    req.software_id(),
+                    &[
+                        eq.info.band_count,
+                        db_range,
+                        0x00,
+                        eq.info.db_min as u8,
+                        eq.info.db_max as u8,
+                    ],
+                )
+            }
+            0x01 => {
+                let start = usize::from(p[0]);
+                if start >= eq.info.frequencies_hz.len() {
+                    return self.error_packet(req, 0x02);
+                }
+                let mut payload = Vec::with_capacity(15);
+                payload.push(p[0]);
+                for &freq in eq.info.frequencies_hz.iter().skip(start).take(7) {
+                    let be = freq.to_be_bytes();
+                    payload.push(be[0]);
+                    payload.push(be[1]);
+                }
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x01,
+                    req.software_id(),
+                    &payload,
+                )
+            }
+            0x02 => {
+                let payload: Vec<u8> = eq.gains_db.iter().map(|&g| g as u8).collect();
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x02,
+                    req.software_id(),
+                    &payload,
+                )
+            }
+            0x03 => {
+                if p[0] != EQ_WRITE_PREFIX {
+                    return self.error_packet(req, 0x02);
+                }
+                let count = usize::from(eq.info.band_count);
+                let mut new_gains = Vec::with_capacity(count);
+                for &raw in &p[1..1 + count] {
+                    let gain = raw as i8;
+                    if eq.info.validate_gain(gain).is_err() {
+                        return self.error_packet(req, 0x02);
+                    }
+                    new_gains.push(gain);
+                }
+                eq.gains_db = new_gains;
+                Ok(req.clone())
+            }
+            _ => self.error_packet(req, 0x07),
+        }
+    }
+
     fn handle_sidetone(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
         match req.function_id() {
             0x00 => {
@@ -1223,10 +1377,10 @@ impl HidTransport for MockTransport {
             FeatureId::FEATURE_SET => self.handle_feature_set(request),
             FeatureId::DEVICE_FW_VERSION => self.handle_device_fw_version(request),
             FeatureId::DEVICE_NAME => self.handle_device_name(request),
-            FeatureId::BATTERY_STATUS
-            | FeatureId::BATTERY_VOLTAGE
-            | FeatureId::UNIFIED_BATTERY
-            | FeatureId::ADC_MEASUREMENT => self.handle_battery(feature_id, request),
+            FeatureId::BATTERY_STATUS | FeatureId::BATTERY_VOLTAGE | FeatureId::UNIFIED_BATTERY => {
+                self.handle_battery(feature_id, request)
+            }
+            FeatureId::ADC_MEASUREMENT => self.handle_adc_measurement(request),
             FeatureId::ADJUSTABLE_DPI | FeatureId::EXTENDED_ADJUSTABLE_DPI => {
                 self.handle_dpi(feature_id, request)
             }
@@ -1261,6 +1415,7 @@ impl HidTransport for MockTransport {
             FeatureId::RGB_EFFECTS => self.handle_rgb_effects(request),
             FeatureId::PER_KEY_LIGHTING => self.handle_per_key_lighting(request),
             FeatureId::SIDETONE => self.handle_sidetone(request),
+            FeatureId::EQUALIZER => self.handle_equalizer(request),
             _ => self.error_packet(request, 0x09),
         }
     }

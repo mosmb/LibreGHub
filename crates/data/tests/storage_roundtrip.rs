@@ -1,12 +1,17 @@
 //! Integration tests for pure-Rust JSON codecs and local profile/backup stores.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use data::ghub_import::importer::resolve_ghub_settings_db_path;
 use data::{
-    backup_from_json, backup_to_json, parse_json, profile_from_json, profile_to_json,
-    serialize_json, FileBackupStore, FileProfileRepository, InMemoryBackupStore,
+    backup_from_json, backup_to_json, export_profile_to_file, export_profile_to_json,
+    import_profile_from_file, import_profile_from_json, parse_json, profile_from_json,
+    profile_to_json, resolve_data_dir, serialize_json, validate_backup_for_restore,
+    FileBackupStore, FileProfileRepository, InMemoryBackupStore, MAX_PROFILE_TRANSFER_BYTES,
+    PROFILE_TRANSFER_SCHEMA,
 };
 use domain::{
     ButtonAction, ButtonMapping, DomainError, DpiConfig, DpiStage, LightingConfig, LightingEffect,
@@ -209,4 +214,131 @@ fn parse_json_rejects_corrupt_input_and_memory_store_injects_failures() {
     ));
     mem.save_backup(&backup).expect("subsequent save succeeds");
     assert_eq!(mem.all_backups().len(), 1);
+}
+
+#[test]
+fn platform_paths_resolve_windows_macos_and_linux() {
+    assert_eq!(
+        resolve_data_dir(
+            "windows",
+            Some(OsStr::new(r"C:\Users\demo\AppData\Local")),
+            None,
+            Some(OsStr::new(r"C:\Users\demo")),
+        ),
+        PathBuf::from(r"C:\Users\demo\AppData\Local").join("LibreGHub")
+    );
+    assert_eq!(
+        resolve_data_dir("windows", Some(OsStr::new("")), None, None),
+        PathBuf::from(".libreghub")
+    );
+    assert_eq!(
+        resolve_data_dir("macos", None, None, Some(OsStr::new("/Users/demo")),),
+        PathBuf::from("/Users/demo")
+            .join("Library")
+            .join("Application Support")
+            .join("LibreGHub")
+    );
+    assert_eq!(
+        resolve_data_dir(
+            "linux",
+            None,
+            Some(OsStr::new("/custom/xdg")),
+            Some(OsStr::new("/home/demo")),
+        ),
+        PathBuf::from("/custom/xdg").join("libreghub")
+    );
+    assert_eq!(
+        resolve_data_dir(
+            "linux",
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("/home/demo")),
+        ),
+        PathBuf::from("/home/demo")
+            .join(".local")
+            .join("share")
+            .join("libreghub")
+    );
+
+    assert_eq!(
+        resolve_ghub_settings_db_path(
+            "windows",
+            Some(OsStr::new(r"C:\Users\demo\AppData\Local")),
+            None,
+        ),
+        Some(
+            PathBuf::from(r"C:\Users\demo\AppData\Local")
+                .join("LGHUB")
+                .join("settings.db")
+        )
+    );
+    assert_eq!(
+        resolve_ghub_settings_db_path("macos", None, Some(OsStr::new("/Users/demo"))),
+        Some(
+            PathBuf::from("/Users/demo")
+                .join("Library")
+                .join("Application Support")
+                .join("LGHUB")
+                .join("settings.db")
+        )
+    );
+    assert_eq!(
+        resolve_ghub_settings_db_path("linux", None, Some(OsStr::new("/home/demo"))),
+        None
+    );
+}
+
+#[test]
+fn profile_transfer_round_trip_backup_import_and_guards() {
+    let profile = sample_profile();
+    let exported = export_profile_to_json("g-pro-x-lightspeed", &profile);
+    assert!(exported.contains(PROFILE_TRANSFER_SCHEMA));
+    let (dev_id, imported) = import_profile_from_json(&exported).expect("import envelope");
+    assert_eq!(dev_id, "g-pro-x-lightspeed");
+    assert_eq!(imported, profile);
+
+    // Raw ProfileBackup JSON is also accepted for import.
+    let backup = ProfileBackup {
+        device_id: "g-pro-x-lightspeed".into(),
+        slot: 0,
+        captured_at_epoch_secs: 1_700_000_123,
+        profile: profile.clone(),
+        raw_payload_hex: "001122".into(),
+    };
+    let backup_json = serialize_json(&backup_to_json(&backup));
+    let (backup_dev, backup_profile) =
+        import_profile_from_json(&backup_json).expect("import backup");
+    assert_eq!(backup_dev, "g-pro-x-lightspeed");
+    assert_eq!(backup_profile, profile);
+
+    // Reject unknown schema, oversized payload, and corrupt JSON.
+    assert!(
+        import_profile_from_json(r#"{"schema":"other-v9","device_id":"x","profile":{}}"#).is_err()
+    );
+    let oversized = " ".repeat(MAX_PROFILE_TRANSFER_BYTES + 1);
+    assert!(import_profile_from_json(&oversized).is_err());
+    assert!(import_profile_from_json("{bad").is_err());
+
+    // File export/import round-trip and restore validation.
+    let root = unique_temp_dir("profile-transfer");
+    let file_path = root.join("nested").join("fps.json");
+    export_profile_to_file(&file_path, "g-pro-x-lightspeed", &profile).expect("export file");
+    let (file_dev, file_profile) = import_profile_from_file(&file_path).expect("import file");
+    assert_eq!(file_dev, "g-pro-x-lightspeed");
+    assert_eq!(file_profile, profile);
+
+    let big_file = root.join("huge.json");
+    fs::write(&big_file, vec![b' '; MAX_PROFILE_TRANSFER_BYTES + 1]).expect("write huge");
+    assert!(import_profile_from_file(&big_file).is_err());
+
+    assert_eq!(
+        validate_backup_for_restore(&backup, "g-pro-x-lightspeed").expect("valid restore"),
+        profile
+    );
+    assert!(validate_backup_for_restore(&backup, "g915-x-lightspeed-tkl").is_err());
+    let mut bad_slot = backup.clone();
+    bad_slot.slot = 2;
+    assert!(validate_backup_for_restore(&bad_slot, "g-pro-x-lightspeed").is_err());
+
+    let _ = fs::remove_dir_all(&root);
 }

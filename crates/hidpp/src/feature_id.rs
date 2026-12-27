@@ -44,9 +44,9 @@ impl FeatureId {
     /// `OnboardProfiles` — hardware onboard memory profiles.
     pub const ONBOARD_PROFILES: Self = Self(0x8100);
     /// `Sidetone` — headset microphone monitoring level.
-    ///
-    /// Note: `0x8310` is hardware Equalizer in HID++ 2.0 and is deferred to V2.
     pub const SIDETONE: Self = Self(0x8300);
+    /// `Equalizer` — hardware headset multi-band equalizer.
+    pub const EQUALIZER: Self = Self(0x8310);
 
     /// Returns the raw 16-bit identifier.
     #[must_use]
