@@ -1,6 +1,6 @@
 //! High-level read-only entrypoints for importing Logitech G HUB settings.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use domain::{DomainError, ImportReport, ImportWarning};
@@ -9,17 +9,37 @@ use crate::ghub_import::ghub_mapper::map_ghub_json;
 use crate::ghub_import::sqlite_reader::read_data_rows;
 use crate::parse_json;
 
-/// Returns the default Logitech G HUB `settings.db` path on Windows when `LOCALAPPDATA` is set.
+/// Resolves Logitech G HUB's default `settings.db` location for the given OS and environment.
+#[must_use]
+pub fn resolve_ghub_settings_db_path(
+    os: &str,
+    local_app_data: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    match os {
+        "windows" => local_app_data
+            .filter(|v| !v.is_empty())
+            .map(|dir| PathBuf::from(dir).join("LGHUB").join("settings.db")),
+        "macos" => home.filter(|v| !v.is_empty()).map(|dir| {
+            PathBuf::from(dir)
+                .join("Library")
+                .join("Application Support")
+                .join("LGHUB")
+                .join("settings.db")
+        }),
+        _ => None,
+    }
+}
+
+/// Returns the default Logitech G HUB `settings.db` path on Windows and macOS when available.
 #[must_use]
 pub fn default_ghub_settings_db_path() -> Option<PathBuf> {
-    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
-    if local_app_data.is_empty() {
-        return None;
-    }
-    Some(
-        PathBuf::from(local_app_data)
-            .join("LGHUB")
-            .join("settings.db"),
+    let local_app_data = std::env::var_os("LOCALAPPDATA");
+    let home = std::env::var_os("HOME");
+    resolve_ghub_settings_db_path(
+        std::env::consts::OS,
+        local_app_data.as_deref(),
+        home.as_deref(),
     )
 }
 

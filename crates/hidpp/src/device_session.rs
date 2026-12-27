@@ -1,19 +1,20 @@
 //! High-level hardware-safe HID++ 2.0 device session controller.
 
 use domain::{
-    BatteryStatus, ButtonMapping, ConnectionMode, DeviceCapability, DeviceInfo, DeviceKind,
-    DomainError, DpiConfig, DpiStage, LightingConfig, OnboardBackupStore, OnboardProfile,
-    PerKeyLightingFrame, PollingRate, ProfileBackup, SidetoneLevel,
+    AutoPowerOffTimeout, BatteryStatus, ButtonMapping, ConnectionMode, DeviceCapability,
+    DeviceInfo, DeviceKind, DomainError, DpiConfig, DpiStage, HeadsetEqConfig, HeadsetEqInfo,
+    LiftOffDistance, LightingConfig, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame,
+    PollingRate, ProfileBackup, SidetoneLevel,
 };
 
 use crate::codec::device_info::DeviceHardwareIdentity;
 use crate::codec::device_name::HidppDeviceType;
-use crate::codec::dpi::ExtendedDpiCapabilities;
+use crate::codec::dpi::{ExtendedDpiCapabilities, ExtendedDpiState};
 use crate::codec::lighting::{LightingEffectInfo, LightingZoneInfo};
 use crate::codec::onboard_profiles::{OnboardMode, OnboardProfilesDescription};
 use crate::codec::{
-    battery, controls, device_info, device_name, dpi, lighting, onboard_profiles, per_key_lighting,
-    polling_rate, root, sidetone,
+    auto_power_off, battery, controls, device_info, device_name, dpi, equalizer, lighting,
+    onboard_profiles, per_key_lighting, polling_rate, root, sidetone,
 };
 use crate::packet::DEFAULT_SOFTWARE_ID;
 use crate::{
@@ -217,6 +218,7 @@ impl<T: HidTransport> DeviceSession<T> {
                 .index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI)
                 .is_some();
         let has_headset_feature = self.features.index_of(FeatureId::SIDETONE).is_some()
+            || self.features.index_of(FeatureId::EQUALIZER).is_some()
             || self.features.index_of(FeatureId::ADC_MEASUREMENT).is_some();
         let lower_name = name.to_ascii_lowercase();
         let kind = self
@@ -391,6 +393,67 @@ impl<T: HidTransport> DeviceSession<T> {
         ))
     }
 
+    /// Reads full extended sensor state (X/Y DPI, defaults, and LOD) via `0x2202` fn `5`.
+    pub fn read_dpi_state(&mut self) -> Result<ExtendedDpiState, DomainError> {
+        let idx = self.require_feature_index(FeatureId::EXTENDED_ADJUSTABLE_DPI)?;
+        let dev_idx = self.transport.device_index();
+        let resp = self.exchange_checked(&dpi::encode_get_dpi_2202(dev_idx, idx, 0)?)?;
+        dpi::decode_dpi_state_2202(&resp)
+    }
+
+    /// Sets mouse DPI and optional lift-off distance via `0x2202`.
+    ///
+    /// Rejects independent X/Y DPI when unsupported, rejects explicit `lod` when unsupported,
+    /// and preserves the current device LOD when `lod` is `None`.
+    pub fn set_dpi_with_lod(
+        &mut self,
+        stage: DpiStage,
+        lod: Option<LiftOffDistance>,
+    ) -> Result<(), DomainError> {
+        self.ensure_writable_session()?;
+        let dev_idx = self.transport.device_index();
+        let idx = self.require_writable_feature_index(FeatureId::EXTENDED_ADJUSTABLE_DPI)?;
+        let caps = self.read_dpi_capabilities()?;
+        if stage.x != stage.y && !caps.supports_independent_y {
+            return Err(DomainError::UnsupportedFeature(
+                "sensor does not advertise independent X/Y DPI".into(),
+            ));
+        }
+        if lod.is_some() && !caps.supports_lod {
+            return Err(DomainError::UnsupportedFeature(
+                "sensor does not advertise lift-off distance (LOD) control".into(),
+            ));
+        }
+        let lod_byte = if caps.supports_lod {
+            match lod {
+                Some(explicit) => Some(explicit.as_wire_byte()),
+                None => {
+                    let state = self.read_dpi_state()?;
+                    if state.lod == 0 {
+                        return Err(DomainError::Validation(
+                            "device reported zero LOD while advertising LOD support; refusing unsafe write"
+                                .into(),
+                        ));
+                    }
+                    Some(state.lod)
+                }
+            }
+        } else {
+            None
+        };
+        let req = dpi::encode_set_dpi_2202(
+            dev_idx,
+            idx,
+            0,
+            stage,
+            caps.supports_independent_y,
+            lod_byte,
+        )?;
+        let resp = self.exchange_checked(&req)?;
+        resp.check_error()?;
+        Ok(())
+    }
+
     /// Sets mouse DPI via `0x2202` (preserving current LOD byte when supported) or `0x2201`.
     pub fn set_dpi(&mut self, stage: DpiStage) -> Result<(), DomainError> {
         self.ensure_writable_session()?;
@@ -400,32 +463,7 @@ impl<T: HidTransport> DeviceSession<T> {
             .index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI)
             .is_some()
         {
-            let idx = self.require_writable_feature_index(FeatureId::EXTENDED_ADJUSTABLE_DPI)?;
-            let caps = self.read_dpi_capabilities()?;
-            if stage.x != stage.y && !caps.supports_independent_y {
-                return Err(DomainError::UnsupportedFeature(
-                    "sensor does not advertise independent X/Y DPI".into(),
-                ));
-            }
-            let lod = if caps.supports_lod {
-                let state_resp =
-                    self.exchange_checked(&dpi::encode_get_dpi_2202(dev_idx, idx, 0)?)?;
-                let state = dpi::decode_dpi_state_2202(&state_resp)?;
-                if state.lod == 0 {
-                    return Err(DomainError::Validation(
-                        "device reported zero LOD while advertising LOD support; refusing unsafe write"
-                            .into(),
-                    ));
-                }
-                Some(state.lod)
-            } else {
-                None
-            };
-            let req =
-                dpi::encode_set_dpi_2202(dev_idx, idx, 0, stage, caps.supports_independent_y, lod)?;
-            let resp = self.exchange_checked(&req)?;
-            resp.check_error()?;
-            return Ok(());
+            return self.set_dpi_with_lod(stage, None);
         }
         if self.features.index_of(FeatureId::ADJUSTABLE_DPI).is_some() {
             let idx = self.require_writable_feature_index(FeatureId::ADJUSTABLE_DPI)?;
@@ -933,6 +971,121 @@ impl<T: HidTransport> DeviceSession<T> {
         Ok(())
     }
 
+    /// Reads hardware headset equalizer info, center frequencies, and gains via `0x8310`.
+    pub fn read_equalizer(&mut self) -> Result<HeadsetEqConfig, DomainError> {
+        let idx = self.require_feature_index(FeatureId::EQUALIZER)?;
+        let dev_idx = self.transport.device_index();
+        let info_resp = self.exchange_checked(&equalizer::encode_get_eq_info(dev_idx, idx)?)?;
+        let header = equalizer::decode_eq_info(&info_resp)?;
+
+        let total_bands = usize::from(header.band_count);
+        let mut frequencies_hz = Vec::with_capacity(total_bands);
+        let mut start_band = 0usize;
+        while start_band < total_bands {
+            let start_u8 = u8::try_from(start_band)
+                .map_err(|_| DomainError::InvalidPacket("0x8310 start_band overflow".into()))?;
+            let freq_resp = self.exchange_checked(&equalizer::encode_get_eq_frequencies(
+                dev_idx, idx, start_u8,
+            )?)?;
+            freq_resp.check_error()?;
+            let echoed_start = freq_resp.payload().first().copied().ok_or_else(|| {
+                DomainError::InvalidPacket("empty 0x8310 frequency response".into())
+            })?;
+            if echoed_start != start_u8 {
+                return Err(DomainError::InvalidPacket(format!(
+                    "0x8310 frequency page start mismatch: expected {start_u8}, got {echoed_start}"
+                )));
+            }
+            let page = equalizer::decode_eq_frequencies(&freq_resp, total_bands - start_band)?;
+            start_band += page.len();
+            frequencies_hz.extend(page);
+        }
+
+        let info = HeadsetEqInfo::new(
+            header.band_count,
+            header.db_min,
+            header.db_max,
+            frequencies_hz,
+        )?;
+        let levels_resp = self.exchange_checked(&equalizer::encode_get_eq_levels(dev_idx, idx)?)?;
+        let gains_db = equalizer::decode_eq_levels(&levels_resp, &info)?;
+        HeadsetEqConfig::new(info, gains_db)
+    }
+
+    /// Writes validated hardware equalizer band gains via `0x8310` fn `0x03`.
+    ///
+    /// Verifies band count and per-band dB bounds against the device descriptor before
+    /// emitting any write frame.
+    pub fn set_equalizer(&mut self, config: &HeadsetEqConfig) -> Result<(), DomainError> {
+        let idx = self.require_writable_feature_index(FeatureId::EQUALIZER)?;
+        let dev_idx = self.transport.device_index();
+        let info_resp = self.exchange_checked(&equalizer::encode_get_eq_info(dev_idx, idx)?)?;
+        let header = equalizer::decode_eq_info(&info_resp)?;
+        if config.info.band_count != header.band_count
+            || config.gains_db.len() != usize::from(header.band_count)
+        {
+            return Err(DomainError::Validation(format!(
+                "headset EQ band count mismatch: config has {}, device reports {}",
+                config.gains_db.len(),
+                header.band_count
+            )));
+        }
+        for &gain in &config.gains_db {
+            if !(header.db_min..=header.db_max).contains(&gain) {
+                return Err(DomainError::Validation(format!(
+                    "headset EQ gain {gain} dB outside device range {}..={} dB",
+                    header.db_min, header.db_max
+                )));
+            }
+        }
+        let req = equalizer::encode_set_eq_levels(dev_idx, idx, config)?;
+        let resp = self.exchange_checked(&req)?;
+        resp.check_error()?;
+        Ok(())
+    }
+
+    /// Reads headset auto-power-off timeout via `0x1F20` v2+ fn `0x01`.
+    pub fn read_auto_power_off(&mut self) -> Result<AutoPowerOffTimeout, DomainError> {
+        let entry = self.require_auto_power_off_entry()?;
+        let dev_idx = self.transport.device_index();
+        let resp = self.exchange_checked(&auto_power_off::encode_get_auto_power_off(
+            dev_idx,
+            entry.index,
+        )?)?;
+        auto_power_off::decode_auto_power_off(&resp)
+    }
+
+    /// Writes headset auto-power-off timeout via `0x1F20` v2+ fn `0x02`.
+    ///
+    /// Fails closed with [`DomainError::UnsupportedFeature`] and zero TX if the device
+    /// advertises `0x1F20` version `< 2`.
+    pub fn set_auto_power_off(&mut self, timeout: AutoPowerOffTimeout) -> Result<(), DomainError> {
+        self.ensure_writable_session()?;
+        let idx = self.require_writable_feature_index(FeatureId::ADC_MEASUREMENT)?;
+        let entry = self.require_auto_power_off_entry()?;
+        debug_assert_eq!(idx, entry.index);
+        let dev_idx = self.transport.device_index();
+        let req = auto_power_off::encode_set_auto_power_off(dev_idx, entry.index, timeout)?;
+        let resp = self.exchange_checked(&req)?;
+        resp.check_error()?;
+        Ok(())
+    }
+
+    fn require_auto_power_off_entry(&self) -> Result<crate::FeatureEntry, DomainError> {
+        let entry = self
+            .features
+            .get(FeatureId::ADC_MEASUREMENT)
+            .ok_or_else(|| DomainError::UnsupportedFeature("feature 0x1F20 absent".into()))?;
+        if entry.version < auto_power_off::MIN_AUTO_POWER_OFF_VERSION {
+            return Err(DomainError::UnsupportedFeature(format!(
+                "0x1F20 auto-power-off requires feature version >= {}, device reported v{}",
+                auto_power_off::MIN_AUTO_POWER_OFF_VERSION,
+                entry.version
+            )));
+        }
+        Ok(entry)
+    }
+
     /// Safety-gated write entrypoint for validating arbitrary feature IDs.
     ///
     /// Unrecognized or non-allow-listed feature IDs always fail closed, latch the
@@ -949,6 +1102,11 @@ impl<T: HidTransport> DeviceSession<T> {
         if feature_id == FeatureId::ONBOARD_PROFILES {
             return Err(DomainError::ReadOnlyMode {
                 reason: "ONBOARD_PROFILES (0x8100) writes must use write_onboard_profile to enforce pre-write backup".into(),
+            });
+        }
+        if feature_id == FeatureId::ADC_MEASUREMENT {
+            return Err(DomainError::ReadOnlyMode {
+                reason: "ADC_MEASUREMENT (0x1F20) writes must use set_auto_power_off to enforce v2+ version gating".into(),
             });
         }
         let idx = self.require_writable_feature_index(feature_id)?;
@@ -997,6 +1155,9 @@ impl<T: HidTransport> DeviceSession<T> {
                 "blocked write to unrecognized feature {feature_id}"
             ));
             return Err(err);
+        }
+        if feature_id == FeatureId::ADC_MEASUREMENT {
+            return Ok(self.require_auto_power_off_entry()?.index);
         }
         self.features.index_of(feature_id).ok_or_else(|| {
             DomainError::UnsupportedFeature(format!("feature {feature_id} not discovered"))
@@ -1063,6 +1224,15 @@ fn derive_capabilities(features: &FeatureTable) -> Vec<DeviceCapability> {
     }
     if features.index_of(FeatureId::SIDETONE).is_some() {
         push_unique(DeviceCapability::HeadsetSidetone);
+    }
+    if features.index_of(FeatureId::EQUALIZER).is_some() {
+        push_unique(DeviceCapability::HeadsetEqualizer);
+    }
+    if features
+        .get(FeatureId::ADC_MEASUREMENT)
+        .is_some_and(|entry| entry.version >= auto_power_off::MIN_AUTO_POWER_OFF_VERSION)
+    {
+        push_unique(DeviceCapability::HeadsetAutoPowerOff);
     }
     caps
 }

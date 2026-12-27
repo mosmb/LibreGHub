@@ -1,7 +1,8 @@
 //! Integration tests covering HID++ 2.0 protocol codecs, priority devices, and safety invariants.
 
 use domain::{
-    ButtonAction, ButtonMapping, DeviceCapability, DomainError, DpiConfig, DpiStage, KeyLedColor,
+    AutoPowerOffTimeout, ButtonAction, ButtonMapping, DeviceCapability, DomainError, DpiConfig,
+    DpiStage, HeadsetEqConfig, HeadsetEqInfo, HeadsetEqPreset, KeyLedColor, LiftOffDistance,
     LightingConfig, LightingEffect, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame,
     PerKeyPreset, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UsbId,
 };
@@ -391,7 +392,7 @@ fn safety_onboard_write_aborts_with_zero_writes_if_backup_fails() {
 
 #[test]
 fn safety_unrecognized_and_update_feature_ids_fail_closed_read_only() {
-    let blocked_ids = [0x00C2u16, 0x00C3, 0x00D0, 0x00D1, 0x8310, 0xBEEF];
+    let blocked_ids = [0x00C2u16, 0x00C3, 0x00D0, 0x00D1, 0xBEEF];
     for raw in blocked_ids {
         let mut session = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
         session.discover().expect("discover");
@@ -770,4 +771,207 @@ fn per_key_lighting_8081_session_preflight_zero_8100_and_safety() {
         })
     );
     assert!(staging_mock.state().per_key_staging.is_empty());
+}
+
+#[test]
+fn headset_eq_8310_multi_page_and_safety_guards() {
+    let mut session = DeviceSession::new(MockTransport::g_pro_x_headset());
+    session.discover().unwrap();
+    let info = session.identify_device();
+    assert!(info
+        .capabilities
+        .contains(&DeviceCapability::HeadsetEqualizer));
+    assert!(info
+        .capabilities
+        .contains(&DeviceCapability::HeadsetAutoPowerOff));
+
+    // Default 5-band EQ round-trip with negative dB gains.
+    let mut eq = session.read_equalizer().unwrap();
+    assert_eq!(eq.info.band_count, 5);
+    assert_eq!(eq.info.frequencies_hz, vec![64, 250, 1000, 4000, 16000]);
+    assert_eq!(eq.gains_db, vec![0, 0, 0, 0, 0]);
+
+    eq.apply_preset(HeadsetEqPreset::FpsFootsteps);
+    session.set_equalizer(&eq).unwrap();
+    assert_eq!(session.read_equalizer().unwrap().gains_db, eq.gains_db);
+
+    // Out-of-range gain against tighter device descriptor fails before any write frame.
+    let eq_idx = session.features().index_of(FeatureId::EQUALIZER).unwrap();
+    let wide_info = HeadsetEqInfo::new(5, -20, 20, eq.info.frequencies_hz.clone()).unwrap();
+    let wide_cfg = HeadsetEqConfig::new(wide_info, vec![-15, 0, 0, 0, 0]).unwrap();
+    session.transport_mut().clear_recorded_requests();
+    assert!(matches!(
+        session.set_equalizer(&wide_cfg),
+        Err(DomainError::Validation(_))
+    ));
+    assert!(session
+        .transport()
+        .recorded_requests()
+        .iter()
+        .all(|r| !(r.feature_index() == eq_idx && r.function_id() == 0x03)));
+
+    // 10-band multi-page frequency discovery via mock.
+    let mut mock_10 = MockTransport::g_pro_x_headset();
+    let eq10_info = HeadsetEqInfo::new(
+        10,
+        -12,
+        12,
+        vec![32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
+    )
+    .unwrap();
+    mock_10.state_mut().headset_eq =
+        Some(HeadsetEqConfig::new(eq10_info, vec![-3, -2, -1, 0, 1, 2, 3, 4, 5, 6]).unwrap());
+    let mut s10 = DeviceSession::new(mock_10);
+    s10.discover().unwrap();
+    let read_10 = s10.read_equalizer().unwrap();
+    assert_eq!(read_10.info.band_count, 10);
+    assert_eq!(read_10.info.frequencies_hz[7..], [4000, 8000, 16000]);
+    assert_eq!(read_10.gains_db, vec![-3, -2, -1, 0, 1, 2, 3, 4, 5, 6]);
+
+    // Read-only session emits 0 TX on set_equalizer.
+    let mut ro_mock = MockTransport::g_pro_x_headset();
+    ro_mock.state_mut().info.read_only_reason = Some("locked".into());
+    let mut ro = DeviceSession::new(ro_mock);
+    ro.discover().unwrap();
+    ro.transport_mut().clear_recorded_requests();
+    assert!(matches!(
+        ro.set_equalizer(&eq),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(ro.transport().recorded_requests().is_empty());
+}
+
+#[test]
+fn auto_power_off_1f20_version_gate_and_read_only_zero_tx() {
+    // v2 device reads and writes auto-power-off timeout.
+    let mut session = DeviceSession::new(MockTransport::g_pro_x_headset());
+    session.discover().unwrap();
+    assert_eq!(session.read_auto_power_off().unwrap().as_minutes(), 15);
+    session
+        .set_auto_power_off(AutoPowerOffTimeout::new(30))
+        .unwrap();
+    assert_eq!(session.read_auto_power_off().unwrap().as_minutes(), 30);
+
+    // v1 device omits HeadsetAutoPowerOff capability and fails closed with 0 TX.
+    let mut v1_mock = MockTransport::g_pro_x_headset();
+    v1_mock
+        .state_mut()
+        .feature_versions
+        .insert(FeatureId::ADC_MEASUREMENT, 1);
+    let mut v1 = DeviceSession::new(v1_mock);
+    v1.discover().unwrap();
+    assert!(!v1
+        .identify_device()
+        .capabilities
+        .contains(&DeviceCapability::HeadsetAutoPowerOff));
+    v1.transport_mut().clear_recorded_requests();
+    assert!(matches!(
+        v1.read_auto_power_off(),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    assert!(matches!(
+        v1.set_auto_power_off(AutoPowerOffTimeout::new(5)),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    assert!(v1.transport().recorded_requests().is_empty());
+
+    // Read-only v2 session emits 0 TX.
+    let mut ro_mock = MockTransport::g_pro_x_headset();
+    ro_mock.state_mut().info.read_only_reason = Some("locked".into());
+    let mut ro = DeviceSession::new(ro_mock);
+    ro.discover().unwrap();
+    ro.transport_mut().clear_recorded_requests();
+    assert!(matches!(
+        ro.set_auto_power_off(AutoPowerOffTimeout::disabled()),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(ro.transport().recorded_requests().is_empty());
+
+    // Raw write_feature_checked(ADC_MEASUREMENT) fails closed with 0 TX on both v1 and v2.
+    for version in [1u8, 2u8] {
+        let mut mock = MockTransport::g_pro_x_headset();
+        mock.state_mut()
+            .feature_versions
+            .insert(FeatureId::ADC_MEASUREMENT, version);
+        let mut s = DeviceSession::new(mock);
+        s.discover().unwrap();
+        s.transport_mut().clear_recorded_requests();
+        assert!(matches!(
+            s.write_feature_checked(FeatureId::ADC_MEASUREMENT, ReportId::Long, 0x02, &[5]),
+            Err(DomainError::ReadOnlyMode { .. })
+        ));
+        assert!(
+            s.transport().recorded_requests().is_empty(),
+            "raw 0x1F20 write emitted TX on v{version}"
+        );
+    }
+}
+
+#[test]
+fn extended_dpi_2202_lod_and_independent_xy_session_flow() {
+    let mut session = DeviceSession::new(MockTransport::g_pro_x_superlight_2());
+    session.discover().unwrap();
+
+    let state = session.read_dpi_state().unwrap();
+    assert_eq!(state.x, 1600);
+    assert_eq!(state.y, 1200);
+    assert_eq!(state.lod, 2);
+
+    // Explicit LOD + independent X/Y write.
+    session
+        .set_dpi_with_lod(
+            DpiStage::new(0, 2400, 1800).unwrap(),
+            Some(LiftOffDistance::High),
+        )
+        .unwrap();
+    let after = session.read_dpi_state().unwrap();
+    assert_eq!(after.x, 2400);
+    assert_eq!(after.y, 1800);
+    assert_eq!(after.lod, LiftOffDistance::High.as_wire_byte());
+
+    // None LOD preserves current device LOD (High = 3).
+    session
+        .set_dpi_with_lod(DpiStage::symmetric(0, 800).unwrap(), None)
+        .unwrap();
+    assert_eq!(
+        session.read_dpi_state().unwrap().lod,
+        LiftOffDistance::High.as_wire_byte()
+    );
+
+    // Rejects independent X/Y and explicit LOD when device does not advertise them.
+    let mut limited_mock = MockTransport::g_pro_x_superlight_2();
+    limited_mock.state_mut().dpi_independent_y = false;
+    limited_mock.state_mut().dpi_supports_lod = false;
+    let mut limited = DeviceSession::new(limited_mock);
+    limited.discover().unwrap();
+    assert!(matches!(
+        limited.set_dpi_with_lod(DpiStage::new(0, 1600, 800).unwrap(), None),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    assert!(matches!(
+        limited.set_dpi_with_lod(
+            DpiStage::symmetric(0, 1600).unwrap(),
+            Some(LiftOffDistance::Low)
+        ),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+
+    // Headset catalog entries advertise EQ and auto-off capabilities.
+    for hs_id in [
+        "g-pro-x-headset",
+        "g733-lightspeed",
+        "g535-lightspeed",
+        "g935-wireless",
+    ] {
+        let dev = DeviceCatalog::all_supported_devices()
+            .into_iter()
+            .find(|d| d.id == hs_id)
+            .unwrap();
+        assert!(dev
+            .capabilities
+            .contains(&DeviceCapability::HeadsetEqualizer));
+        assert!(dev
+            .capabilities
+            .contains(&DeviceCapability::HeadsetAutoPowerOff));
+    }
 }

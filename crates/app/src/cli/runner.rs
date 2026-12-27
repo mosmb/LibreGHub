@@ -821,5 +821,7 @@ fn capability_label(cap: DeviceCapability) -> &'static str {
         DeviceCapability::PerKeyRgb => "per_key_rgb",
         DeviceCapability::BatteryStatus => "battery_status",
         DeviceCapability::HeadsetSidetone => "headset_sidetone",
+        DeviceCapability::HeadsetEqualizer => "headset_equalizer",
+        DeviceCapability::HeadsetAutoPowerOff => "headset_auto_power_off",
     }
 }
