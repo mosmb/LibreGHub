@@ -361,14 +361,18 @@ mod ffi {
         pub(crate) fn open(path: &str) -> Result<Self, DomainError> {
             let c_path = CString::new(path)
                 .map_err(|_| DomainError::Transport("hidraw path contains interior NUL".into()))?;
-            // SAFETY: `c_path` is a valid NUL-terminated string living across the call.
-            let fd = unsafe { open(c_path.as_ptr(), O_RDWR | O_NONBLOCK | O_CLOEXEC) };
-            if fd < 0 {
-                return Err(DomainError::Transport(linux_open_error_message(
-                    last_errno(),
-                )));
+            loop {
+                // SAFETY: `c_path` is a valid NUL-terminated string living across the call.
+                let fd = unsafe { open(c_path.as_ptr(), O_RDWR | O_NONBLOCK | O_CLOEXEC) };
+                if fd >= 0 {
+                    return Ok(Self { fd });
+                }
+                let err = last_errno();
+                if err == EINTR {
+                    continue;
+                }
+                return Err(DomainError::Transport(linux_open_error_message(err)));
             }
-            Ok(Self { fd })
         }
 
         pub(crate) fn drain_pending_input_reports(&self, max_reports: usize) {
@@ -402,8 +406,13 @@ mod ffi {
                     written += n as usize;
                     continue;
                 }
+                if n == 0 {
+                    return Err(DomainError::Transport(
+                        "Linux hidraw write returned 0 bytes".into(),
+                    ));
+                }
                 let err = last_errno();
-                if n < 0 && err == EINTR {
+                if err == EINTR {
                     continue;
                 }
                 return Err(DomainError::Transport(format!(

@@ -192,7 +192,9 @@ mod ffi {
         filter_and_deduplicate_iokit_devices, macos_open_error_message, parse_iokit_path,
         MacOsDeviceProperties,
     };
-    use crate::collection_filter::{HidCollectionInfo, HidReportCaps, LOGITECH_VID};
+    use crate::collection_filter::{
+        collection_matches_hidpp, HidCollectionInfo, HidReportCaps, LOGITECH_VID,
+    };
 
     type CFIndex = isize;
     type CFTypeRef = *const c_void;
@@ -211,10 +213,12 @@ mod ffi {
 
     const K_IO_RETURN_SUCCESS: IOReturn = 0;
     const K_IOHID_OPTIONS_TYPE_NONE: IOOptionBits = 0;
+    const K_IOHID_MANAGER_OPTION_INDEPENDENT_DEVICES: IOOptionBits = 0x8;
     const K_IOHID_REPORT_TYPE_OUTPUT: IOHIDReportType = 1;
     const K_CF_NUMBER_SINT32_TYPE: CFIndex = 3;
     const K_CF_NUMBER_SINT64_TYPE: CFIndex = 4;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_RUN_LOOP_RUN_FINISHED: CFRunLoopRunResult = 1;
     const K_CF_RUN_LOOP_RUN_TIMED_OUT: CFRunLoopRunResult = 3;
 
     const PRIVATE_RUN_LOOP_MODE: &str = "io.libreghub.hidpp";
@@ -239,6 +243,8 @@ mod ffi {
 
         fn CFRelease(cf: CFTypeRef);
         fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFNumberGetTypeID() -> usize;
         fn CFStringCreateWithBytes(
             alloc: CFAllocatorRef,
             bytes: *const u8,
@@ -341,21 +347,28 @@ mod ffi {
 
     impl OwnedHidManager {
         fn create_for_logitech() -> Result<Self, DomainError> {
-            // SAFETY: Uses CoreFoundation default allocator and zero options.
-            let raw = unsafe { IOHIDManagerCreate(kCFAllocatorDefault, K_IOHID_OPTIONS_TYPE_NONE) };
+            // SAFETY: Uses CoreFoundation default allocator and `kIOHIDManagerOptionIndependentDevices`
+            // so enumerating/closing the manager never opens 0x01 keyboards/mice or closes
+            // independently opened `IOHIDDeviceRef` handles.
+            let raw = unsafe {
+                IOHIDManagerCreate(
+                    kCFAllocatorDefault,
+                    K_IOHID_MANAGER_OPTION_INDEPENDENT_DEVICES,
+                )
+            };
             if raw.is_null() {
                 return Err(DomainError::Transport(
                     "IOHIDManagerCreate returned null".into(),
                 ));
             }
-            let matching = create_vendor_matching_dict(LOGITECH_VID)?;
-            // SAFETY: `raw` and `matching` are valid CF objects.
-            unsafe {
-                IOHIDManagerSetDeviceMatching(raw, matching.as_ptr());
-            }
             let mut manager = Self { raw, opened: false };
+            let matching = create_vendor_matching_dict(LOGITECH_VID)?;
+            // SAFETY: `manager.raw` and `matching` are valid CF objects.
+            unsafe {
+                IOHIDManagerSetDeviceMatching(manager.raw, matching.as_ptr());
+            }
             // SAFETY: Opens manager with non-seizing options.
-            let rc = unsafe { IOHIDManagerOpen(raw, K_IOHID_OPTIONS_TYPE_NONE) };
+            let rc = unsafe { IOHIDManagerOpen(manager.raw, K_IOHID_OPTIONS_TYPE_NONE) };
             if rc != K_IO_RETURN_SUCCESS {
                 return Err(DomainError::Transport(macos_open_error_message(rc)));
             }
@@ -435,14 +448,15 @@ mod ffi {
         let keys = [key.as_ptr()];
         let values = [val.as_ptr()];
         // SAFETY: `keys` and `values` each hold 1 valid CFTypeRef; standard CF callbacks retain them.
+        // Use `addr_of!` on opaque `c_void` statics to avoid forming references to uninitialized data.
         let dict_ptr = unsafe {
             CFDictionaryCreate(
                 kCFAllocatorDefault,
                 keys.as_ptr(),
                 values.as_ptr(),
                 1,
-                &kCFTypeDictionaryKeyCallBacks,
-                &kCFTypeDictionaryValueCallBacks,
+                std::ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
+                std::ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
             )
         };
         OwnedCf::new(dict_ptr)
@@ -456,8 +470,12 @@ mod ffi {
         if val.is_null() {
             return None;
         }
+        // SAFETY: `val` is a non-null CFTypeRef returned by `IOHIDDeviceGetProperty`.
+        if unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
+            return None;
+        }
         let mut out: i64 = 0;
-        // SAFETY: Writes into `out` if `val` is a CFNumber.
+        // SAFETY: `val` was verified to be a CFNumber and `out` is valid for writes.
         let ok = unsafe {
             CFNumberGetValue(
                 val,
@@ -549,7 +567,7 @@ mod ffi {
         device: IOHIDDeviceRef,
         mode: OwnedCf,
         run_loop: CFRunLoopRef,
-        report_buf: Box<[u8; 64]>,
+        report_buf: *mut [u8; 64],
         queue: *mut VecDeque<Vec<u8>>,
         opened: bool,
         scheduled: bool,
@@ -569,7 +587,8 @@ mod ffi {
             for dev in devices {
                 if matched.is_none() {
                     if let Some(meta) = read_device_properties(dev) {
-                        if meta.usb_id == target_usb_id
+                        if collection_matches_hidpp(meta.usb_id, meta.caps)
+                            && meta.usb_id == target_usb_id
                             && meta.location_id == target_loc
                             && meta.caps.usage_page == target_up
                             && meta.caps.usage == target_usage
@@ -589,6 +608,18 @@ mod ffi {
                 DomainError::Transport("Logitech HID++ device no longer connected".into())
             })?;
 
+            // Create run-loop mode string before opening `device` so failure cannot leak an open handle.
+            let mode = match cf_string(PRIVATE_RUN_LOOP_MODE) {
+                Ok(m) => m,
+                Err(err) => {
+                    // SAFETY: Release retained device handle before returning error.
+                    unsafe {
+                        CFRelease(device.cast::<c_void>());
+                    }
+                    return Err(err);
+                }
+            };
+
             // SAFETY: Opens the retained device handle without seizing exclusive system access.
             let rc = unsafe { IOHIDDeviceOpen(device, K_IOHID_OPTIONS_TYPE_NONE) };
             if rc != K_IO_RETURN_SUCCESS {
@@ -599,20 +630,20 @@ mod ffi {
                 return Err(DomainError::Transport(macos_open_error_message(rc)));
             }
 
-            let mode = cf_string(PRIVATE_RUN_LOOP_MODE)?;
             // SAFETY: Returns the current thread's CFRunLoop.
             let run_loop = unsafe { CFRunLoopGetCurrent() };
-            let mut report_buf = Box::new([0u8; 64]);
+            let report_buf = Box::into_raw(Box::new([0u8; 64]));
             let queue = Box::into_raw(Box::new(VecDeque::<Vec<u8>>::new()));
 
-            // SAFETY: `report_buf` and `queue` stay heap-allocated at stable addresses until after
-            // callback unregistration, unscheduling, and device close inside `Drop`.
+            // SAFETY: `report_buf` and `queue` stay heap-allocated as raw pointers (never aliased
+            // by a live Rust `Box` or `&mut`) until after callback unregistration, unscheduling,
+            // device close, and `CFRelease` inside `Drop`.
             unsafe {
                 IOHIDDeviceScheduleWithRunLoop(device, run_loop, mode.as_ptr());
                 IOHIDDeviceRegisterInputReportCallback(
                     device,
-                    report_buf.as_mut_ptr(),
-                    report_buf.len() as CFIndex,
+                    report_buf.cast::<u8>(),
+                    64,
                     Some(input_report_callback),
                     queue.cast::<c_void>(),
                 );
@@ -627,6 +658,11 @@ mod ffi {
                 opened: true,
                 scheduled: true,
             })
+        }
+
+        pub(crate) fn pop_buffered_report(&self) -> Option<Vec<u8>> {
+            // SAFETY: `self.queue` is exclusively owned by this handle while not inside callback.
+            unsafe { (*self.queue).pop_front() }
         }
 
         pub(crate) fn drain_pending_reports(&self) {
@@ -667,16 +703,19 @@ mod ffi {
             &self,
             timeout_ms: u32,
         ) -> Result<Option<Vec<u8>>, DomainError> {
-            // SAFETY: Check buffered reports before entering CFRunLoopRunInMode.
-            if let Some(front) = unsafe { (*self.queue).pop_front() } {
+            if let Some(front) = self.pop_buffered_report() {
                 return Ok(Some(front));
             }
             let seconds = f64::from(timeout_ms) / 1000.0;
             // SAFETY: Pumps private run loop mode until one source fires or timeout elapses.
             let res = unsafe { CFRunLoopRunInMode(self.mode.as_ptr(), seconds, 1) };
-            // SAFETY: Pop any report appended by the callback during CFRunLoopRunInMode.
-            if let Some(front) = unsafe { (*self.queue).pop_front() } {
+            if let Some(front) = self.pop_buffered_report() {
                 return Ok(Some(front));
+            }
+            if res == K_CF_RUN_LOOP_RUN_FINISHED {
+                return Err(DomainError::Transport(
+                    "macOS IOKit device disconnected (run loop finished)".into(),
+                ));
             }
             if res == K_CF_RUN_LOOP_RUN_TIMED_OUT {
                 return Ok(None);
@@ -688,14 +727,14 @@ mod ffi {
     impl Drop for MacOsHidHandle {
         fn drop(&mut self) {
             // CRITICAL ORDER: unregister callback -> unschedule from run loop -> close device ->
-            // release device -> free `queue` box. Guarantees zero dangling callback pointers.
-            // SAFETY: All pointers remain valid through unregistration and close.
+            // release device -> free `report_buf` and `queue` boxes. Zero dangling/aliased pointers.
+            // SAFETY: All pointers remain valid through unregistration, close, and release.
             unsafe {
                 if self.scheduled {
                     IOHIDDeviceRegisterInputReportCallback(
                         self.device,
-                        self.report_buf.as_mut_ptr(),
-                        self.report_buf.len() as CFIndex,
+                        self.report_buf.cast::<u8>(),
+                        64,
                         None,
                         null_mut(),
                     );
@@ -711,6 +750,10 @@ mod ffi {
                     self.opened = false;
                 }
                 CFRelease(self.device.cast::<c_void>());
+                if !self.report_buf.is_null() {
+                    drop(Box::from_raw(self.report_buf));
+                    self.report_buf = null_mut();
+                }
                 if !self.queue.is_null() {
                     drop(Box::from_raw(self.queue));
                     self.queue = null_mut();
