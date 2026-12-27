@@ -4,9 +4,9 @@ use std::path::Path;
 
 use data::{export_profile_to_file, serialize_json, JsonValue};
 use domain::{
-    tkl_matrix_keys, AutoPowerOffTimeout, DeviceCapability, DeviceKind, DpiStage, HeadsetEqConfig,
-    HeadsetEqPreset, KeyLedColor, LightingConfig, LightingEffect, PerKeyLightingFrame,
-    PerKeyPreset, RgbColor,
+    tkl_matrix_keys, AutoPowerOffTimeout, ButtonAction, CustomPerKeyTheme, DeviceCapability,
+    DeviceKind, DpiStage, GameModeConfig, HeadsetEqConfig, HeadsetEqPreset, KeyLedColor,
+    LightingConfig, LightingEffect, MacroStep, PerKeyLightingFrame, PerKeyPreset, RgbColor,
 };
 use hid_windows::redact_sensitive_text;
 
@@ -111,6 +111,8 @@ pub fn execute_cli<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliO
             accent,
             brightness,
             overrides,
+            theme,
+            save_theme,
         } => run_set_keys(
             options,
             backend,
@@ -119,7 +121,38 @@ pub fn execute_cli<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliO
             *accent,
             *brightness,
             overrides,
+            theme.as_deref(),
+            save_theme.as_deref(),
         ),
+        CliCommand::ListThemes => run_list_themes(options, backend),
+        CliCommand::SetButton {
+            control_id,
+            action,
+            macro_steps,
+            macro_sector,
+        } => run_set_button(
+            options,
+            backend,
+            *control_id,
+            action,
+            macro_steps.as_deref(),
+            *macro_sector,
+        ),
+        CliCommand::SetGameMode {
+            disabled_mask,
+            disabled_usages,
+            enable_all,
+        } => run_set_gamemode(
+            options,
+            backend,
+            *disabled_mask,
+            disabled_usages,
+            *enable_all,
+        ),
+        CliCommand::SetFnInversion { inverted, host } => {
+            run_set_fn_inversion(options, backend, *inverted, *host)
+        }
+        CliCommand::GetFnInversion { host } => run_get_fn_inversion(options, backend, *host),
         CliCommand::GetEq => run_get_eq(options, backend),
         CliCommand::SetEq { preset, gains_db } => {
             run_set_eq(options, backend, *preset, gains_db.as_deref())
@@ -644,6 +677,8 @@ fn run_set_keys<B: CliBackend>(
     accent: Option<RgbColor>,
     brightness: Option<u8>,
     overrides: &[KeyLedColor],
+    theme_name: Option<&str>,
+    save_theme_name: Option<&str>,
 ) -> CliOutput {
     let idx = match resolve_target_device(
         backend.list_devices(),
@@ -656,15 +691,43 @@ fn run_set_keys<B: CliBackend>(
     };
 
     let resolved_brightness = brightness.unwrap_or(
-        if preset == Some(PerKeyPreset::Off) && overrides.is_empty() {
+        if preset == Some(PerKeyPreset::Off) && overrides.is_empty() && theme_name.is_none() {
             0
         } else {
             DEFAULT_RGB_BRIGHTNESS
         },
     );
 
-    let frame = match preset {
-        Some(active_preset) => {
+    let loaded_theme_entries = if let Some(name) = theme_name {
+        let themes = match backend.list_themes() {
+            Ok(list) => list,
+            Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+        };
+        let Some(found) = themes
+            .into_iter()
+            .find(|item| item.name().eq_ignore_ascii_case(name))
+        else {
+            return CliOutput::error(
+                EXIT_RUNTIME,
+                options.json,
+                &format!("custom per-key theme '{name}' not found"),
+            );
+        };
+        Some(found.entries().to_vec())
+    } else {
+        None
+    };
+
+    let frame = match (loaded_theme_entries, preset) {
+        (Some(theme_entries), _) => {
+            let mut entries = theme_entries;
+            entries.extend_from_slice(overrides);
+            match PerKeyLightingFrame::new(entries, resolved_brightness) {
+                Ok(f) => f,
+                Err(err) => return CliOutput::error(EXIT_USAGE, options.json, &err.to_string()),
+            }
+        }
+        (None, Some(active_preset)) => {
             let base_color = base.unwrap_or(DEFAULT_PER_KEY_BASE);
             let accent_color = accent.unwrap_or(DEFAULT_PER_KEY_ACCENT);
             let built = match PerKeyLightingFrame::from_preset(
@@ -689,7 +752,7 @@ fn run_set_keys<B: CliBackend>(
                 }
             }
         }
-        None => {
+        (None, None) => {
             let mut entries = Vec::new();
             if let Some(base_color) = base {
                 for &key_code in tkl_matrix_keys() {
@@ -711,6 +774,16 @@ fn run_set_keys<B: CliBackend>(
         return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string());
     }
 
+    if let Some(save_name) = save_theme_name {
+        let custom = match CustomPerKeyTheme::new(save_name.to_string(), frame.entries.clone()) {
+            Ok(t) => t,
+            Err(err) => return CliOutput::error(EXIT_USAGE, options.json, &err.to_string()),
+        };
+        if let Err(err) = backend.save_theme(custom) {
+            return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string());
+        }
+    }
+
     let dev = &backend.list_devices()[idx];
     if options.json {
         let root = JsonValue::Object(vec![
@@ -720,6 +793,14 @@ fn run_set_keys<B: CliBackend>(
             (
                 "preset".into(),
                 preset.map_or(JsonValue::Null, |p| JsonValue::String(p.slug().to_string())),
+            ),
+            (
+                "theme".into(),
+                theme_name.map_or(JsonValue::Null, |t| JsonValue::String(t.to_string())),
+            ),
+            (
+                "saved_theme".into(),
+                save_theme_name.map_or(JsonValue::Null, |t| JsonValue::String(t.to_string())),
             ),
             ("key_count".into(), JsonValue::Int(frame.len() as i64)),
             (
@@ -732,12 +813,258 @@ fn run_set_keys<B: CliBackend>(
     }
 
     let preset_part = preset.map_or_else(String::new, |p| format!("preset={}, ", p.slug()));
+    let theme_part = theme_name.map_or_else(String::new, |t| format!("theme={t}, "));
+    let save_part = save_theme_name.map_or_else(String::new, |t| format!(", saved={t}"));
     CliOutput::ok_stdout(format!(
-        "{} ({}): per-key RGB applied ({preset_part}keys={}, brightness={}%)\n",
+        "{} ({}): per-key RGB applied ({preset_part}{theme_part}keys={}, brightness={}%{save_part})\n",
         dev.name,
         dev.id,
         frame.len(),
         frame.brightness
+    ))
+}
+
+fn run_list_themes<B: CliBackend>(options: &CliOptions, backend: &B) -> CliOutput {
+    let themes = match backend.list_themes() {
+        Ok(list) => list,
+        Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    };
+    if options.json {
+        let items = themes
+            .iter()
+            .map(|t| {
+                JsonValue::Object(vec![
+                    ("name".into(), JsonValue::String(t.name().to_string())),
+                    ("key_count".into(), JsonValue::Int(t.len() as i64)),
+                ])
+            })
+            .collect();
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("list-themes".into())),
+            ("themes".into(), JsonValue::Array(items)),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    if themes.is_empty() {
+        return CliOutput::ok_stdout("No custom per-key RGB themes saved.\n".to_string());
+    }
+    let mut out = String::new();
+    for theme in themes {
+        out.push_str(&format!("{} ({} keys)\n", theme.name(), theme.len()));
+    }
+    CliOutput::ok_stdout(out)
+}
+
+fn run_set_button<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    control_id: u16,
+    action: &ButtonAction,
+    macro_steps: Option<&[MacroStep]>,
+    macro_sector: Option<u16>,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::ProgrammableControls,
+        "set-button",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    let macro_written = match backend.set_button(idx, control_id, action, macro_steps, macro_sector)
+    {
+        Ok(info) => info,
+        Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    };
+    let dev = &backend.list_devices()[idx];
+    let action_label = format!("{action:?}");
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("set-button".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            ("control_id".into(), JsonValue::Int(i64::from(control_id))),
+            ("action".into(), JsonValue::String(action_label)),
+            (
+                "macro_sector".into(),
+                macro_written
+                    .as_ref()
+                    .map_or(JsonValue::Null, |(_, s)| JsonValue::Int(i64::from(*s))),
+            ),
+            (
+                "macro_backup_epoch_secs".into(),
+                macro_written.as_ref().map_or(JsonValue::Null, |(b, _)| {
+                    JsonValue::Int(b.captured_at_epoch_secs as i64)
+                }),
+            ),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    let macro_part = macro_written
+        .as_ref()
+        .map_or_else(String::new, |(_, s)| format!(" (macro sector {s})"));
+    CliOutput::ok_stdout(format!(
+        "{} ({}): control 0x{control_id:04X} set to {action_label}{macro_part}\n",
+        dev.name, dev.id
+    ))
+}
+
+fn run_set_gamemode<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    disabled_mask: u8,
+    disabled_usages: &[u8],
+    enable_all: bool,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::GameMode,
+        "set-gamemode",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    let config = if enable_all {
+        GameModeConfig::off()
+    } else {
+        match GameModeConfig::new(disabled_mask, disabled_usages.to_vec()) {
+            Ok(cfg) => cfg,
+            Err(err) => return CliOutput::error(EXIT_USAGE, options.json, &err.to_string()),
+        }
+    };
+    if let Err(err) = backend.set_game_mode(idx, &config) {
+        return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string());
+    }
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let usages_json = config
+            .disabled_usages()
+            .iter()
+            .map(|&u| JsonValue::Int(i64::from(u)))
+            .collect();
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("set-gamemode".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            ("enabled".into(), JsonValue::Bool(config.is_enabled())),
+            (
+                "disabled_mask".into(),
+                JsonValue::Int(i64::from(config.disabled_mask())),
+            ),
+            ("disabled_usages".into(), JsonValue::Array(usages_json)),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    if enable_all {
+        CliOutput::ok_stdout(format!(
+            "{} ({}): Game Mode disabled (all keys enabled)\n",
+            dev.name, dev.id
+        ))
+    } else {
+        CliOutput::ok_stdout(format!(
+            "{} ({}): Game Mode updated (mask=0x{:02X}, usages={})\n",
+            dev.name,
+            dev.id,
+            config.disabled_mask(),
+            config.disabled_usages().len()
+        ))
+    }
+}
+
+fn run_set_fn_inversion<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    inverted: bool,
+    host: Option<u8>,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::FnInversion,
+        "set-fn-inversion",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    if let Err(err) = backend.set_fn_inversion(idx, inverted, host) {
+        return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string());
+    }
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            (
+                "command".into(),
+                JsonValue::String("set-fn-inversion".into()),
+            ),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            ("inverted".into(), JsonValue::Bool(inverted)),
+            (
+                "host_index".into(),
+                host.map_or(JsonValue::Null, |h| JsonValue::Int(i64::from(h))),
+            ),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    CliOutput::ok_stdout(format!(
+        "{} ({}): Fn inversion set to {}\n",
+        dev.name,
+        dev.id,
+        if inverted { "on" } else { "off" }
+    ))
+}
+
+fn run_get_fn_inversion<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    host: Option<u8>,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::FnInversion,
+        "get-fn-inversion",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    let state = match backend.get_fn_inversion(idx, host) {
+        Ok(s) => s,
+        Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    };
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            (
+                "command".into(),
+                JsonValue::String("get-fn-inversion".into()),
+            ),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            ("inverted".into(), JsonValue::Bool(state.inverted)),
+            (
+                "default_inverted".into(),
+                state
+                    .default_inverted
+                    .map_or(JsonValue::Null, JsonValue::Bool),
+            ),
+            (
+                "host_index".into(),
+                state
+                    .host_index
+                    .map_or(JsonValue::Null, |h| JsonValue::Int(i64::from(h))),
+            ),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    CliOutput::ok_stdout(format!(
+        "{} ({}): Fn inversion is {}\n",
+        dev.name,
+        dev.id,
+        if state.inverted { "on" } else { "off" }
     ))
 }
 
@@ -1175,6 +1502,10 @@ fn device_to_json(index: usize, dev: &CliDeviceSnapshot) -> JsonValue {
             dev.sidetone.map_or(JsonValue::Null, |s| {
                 JsonValue::Int(i64::from(s.as_percent()))
             }),
+        ),
+        (
+            "fn_inversion".into(),
+            dev.fn_inversion.map_or(JsonValue::Null, JsonValue::Bool),
         ),
         ("read_only".into(), JsonValue::Bool(dev.read_only)),
         (

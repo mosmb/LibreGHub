@@ -1,8 +1,9 @@
 //! Zero-dependency CLI argument parser and command model for `libreghub-cli`.
 
 use domain::{
-    AutoPowerOffTimeout, DpiStage, HeadsetEqPreset, KeyLedColor, LightingEffect, PerKeyPreset,
-    PollingRate, RgbColor, SidetoneLevel,
+    AutoPowerOffTimeout, ButtonAction, DpiStage, HeadsetEqPreset, KeyLedColor, LightingEffect,
+    MacroStep, PerKeyPreset, PollingRate, RgbColor, SidetoneLevel, GAME_MODE_CAPS_LOCK,
+    GAME_MODE_INSERT, GAME_MODE_NUM_LOCK, GAME_MODE_SCROLL_LOCK, GAME_MODE_WINDOWS,
 };
 
 /// Exit code for successful command execution.
@@ -149,6 +150,44 @@ pub enum CliCommand {
         brightness: Option<u8>,
         /// Explicit `KEY=#RRGGBB` overrides applied on top of preset/base.
         overrides: Vec<KeyLedColor>,
+        /// Optional saved custom theme name to load from `per_key_themes.json`.
+        theme: Option<String>,
+        /// Optional custom theme name to save the resolved frame under.
+        save_theme: Option<String>,
+    },
+    /// List saved custom per-key RGB themes from `per_key_themes.json`.
+    ListThemes,
+    /// Bind an onboard mouse/keyboard button or control (`0x8100` / `0x1B04`).
+    SetButton {
+        /// Target control ID or 0-based button slot index.
+        control_id: u16,
+        /// Validated action to assign.
+        action: ButtonAction,
+        /// Optional inline macro steps written to an onboard macro sector (`macro_format_id == 1`).
+        macro_steps: Option<Vec<MacroStep>>,
+        /// Optional explicit macro sector index.
+        macro_sector: Option<u16>,
+    },
+    /// Configure keyboard Game Mode key disabling (`0x4521` / `0x4522`).
+    SetGameMode {
+        /// Fixed `0x4521` disable bitmask bits selected by named flags.
+        disabled_mask: u8,
+        /// USB HID usages selected for `0x4522` disabling.
+        disabled_usages: Vec<u8>,
+        /// Re-enable all disabled keys when `true`.
+        enable_all: bool,
+    },
+    /// Set keyboard Fn-key inversion (`0x40A0` / `0x40A2` / `0x40A3`).
+    SetFnInversion {
+        /// Desired Fn-key inversion state.
+        inverted: bool,
+        /// Optional target host slot for `0x40A3`.
+        host: Option<u8>,
+    },
+    /// Read keyboard Fn-key inversion state (`0x40A0` / `0x40A2` / `0x40A3`).
+    GetFnInversion {
+        /// Optional target host slot for `0x40A3`.
+        host: Option<u8>,
     },
     /// Read hardware headset equalizer capabilities and active band gains (`0x8310`).
     GetEq,
@@ -225,9 +264,20 @@ COMMANDS:
   set-sidetone <0..=100>                Set headset microphone sidetone percentage
   set-keys [options] [KEY=#RRGGBB ...]  Apply live RAM-only per-key RGB (0x8081):
                                         Options: --preset <off|fps|moba|arrows>
+                                                 --theme <name> --save-theme <name>
                                                  --base <#RRGGBB> --accent <#RRGGBB>
                                                  --brightness <0..=100>
                                         Groups: WASD, ZQSD, ARROWS, FKEYS, MODIFIERS
+  list-themes (or themes)               List saved custom per-key RGB themes
+  set-button <index|cid> <action> [--macro <steps>] [--sector <n>]
+                                        Bind button/key (default, disabled, mouse:1..5,
+                                        dpi-cycle, dpi-shift, dpi-up, dpi-down, profile-cycle,
+                                        media:play|mute|vol-up|vol-down|next|prev,
+                                        key:<mods>+<key>, macro:<page>:<offset>)
+  set-gamemode (--disable <list> | --enable-all)
+                                        Disable Game Mode keys (win,menu,caps,insert,scroll,num,tab,0xE3)
+  set-fn-inversion <on|off> [--host n]  Toggle F1-F12 vs media inversion (0x40A0..0x40A3)
+  get-fn-inversion [--host n]           Read F1-F12 vs media inversion state (0x40A0..0x40A3)
   get-eq                                Read hardware headset EQ bands and gains (0x8310)
   set-eq (--preset <p> | <b0,b1,...>)   Set hardware headset EQ (0x8310):
                                         Presets: flat, bass, fps, voice
@@ -284,6 +334,13 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
     let mut slot_flag: Option<u8> = None;
     let mut base: Option<RgbColor> = None;
     let mut accent: Option<RgbColor> = None;
+    let mut theme_name: Option<String> = None;
+    let mut save_theme_name: Option<String> = None;
+    let mut macro_raw: Option<&str> = None;
+    let mut sector_flag: Option<u16> = None;
+    let mut disable_raw: Option<&str> = None;
+    let mut enable_all = false;
+    let mut host_flag: Option<u8> = None;
     let mut positionals: Vec<&str> = Vec::new();
 
     let mut idx = 0usize;
@@ -368,6 +425,50 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                 return Err(err("--accent may only be specified once".to_string()));
             }
             accent = Some(RgbColor::parse_hex(val).map_err(|e| err(e.to_string()))?);
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--theme").map_err(err)? {
+            if theme_name.is_some() {
+                return Err(err("--theme may only be specified once".to_string()));
+            }
+            if val.trim().is_empty() {
+                return Err(err("--theme must not be empty".to_string()));
+            }
+            theme_name = Some(val.trim().to_string());
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--save-theme").map_err(err)? {
+            if save_theme_name.is_some() {
+                return Err(err("--save-theme may only be specified once".to_string()));
+            }
+            if val.trim().is_empty() {
+                return Err(err("--save-theme must not be empty".to_string()));
+            }
+            save_theme_name = Some(val.trim().to_string());
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--macro").map_err(err)? {
+            if macro_raw.is_some() {
+                return Err(err("--macro may only be specified once".to_string()));
+            }
+            macro_raw = Some(val);
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--sector").map_err(err)? {
+            if sector_flag.is_some() {
+                return Err(err("--sector may only be specified once".to_string()));
+            }
+            let parsed = val
+                .parse::<u16>()
+                .map_err(|_| err(format!("invalid --sector value '{val}'")))?;
+            sector_flag = Some(parsed);
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--disable").map_err(err)? {
+            if disable_raw.is_some() {
+                return Err(err("--disable may only be specified once".to_string()));
+            }
+            disable_raw = Some(val);
+        } else if token == "--enable-all" {
+            enable_all = true;
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--host").map_err(err)? {
+            if host_flag.is_some() {
+                return Err(err("--host may only be specified once".to_string()));
+            }
+            let parsed = val
+                .parse::<u8>()
+                .map_err(|_| err(format!("invalid --host value '{val}' (expected 0..=255)")))?;
+            host_flag = Some(parsed);
         } else if is_signed_gain_list(token) {
             positionals.push(token);
         } else if token.starts_with('-') {
@@ -404,6 +505,22 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
 
     let has_per_key_flags = preset_raw.is_some() || base.is_some() || accent.is_some();
     let has_lot_b_flags = gains_raw.is_some() || slot_flag.is_some();
+    let has_lot_d_flags = theme_name.is_some()
+        || save_theme_name.is_some()
+        || macro_raw.is_some()
+        || sector_flag.is_some()
+        || disable_raw.is_some()
+        || enable_all
+        || host_flag.is_some();
+
+    if has_lot_d_flags
+        && !matches!(
+            subcmd,
+            "set-keys" | "set-button" | "set-gamemode" | "set-fn-inversion" | "get-fn-inversion"
+        )
+    {
+        return Err(err(format!("Lot D flags are not valid with `{subcmd}`")));
+    }
 
     let command = match subcmd {
         "list" => {
@@ -552,10 +669,18 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                 None => None,
             };
             let overrides = parse_key_overrides(rest).map_err(err)?;
-            if preset.is_none() && overrides.is_empty() {
+            if preset.is_none() && overrides.is_empty() && theme_name.is_none() {
                 return Err(err(
-                    "usage: set-keys [--preset off|fps|moba|arrows] [--base <#RRGGBB>] [--accent <#RRGGBB>] [--brightness <0..=100>] [KEY=#RRGGBB ...]".to_string(),
+                    "usage: set-keys [--preset off|fps|moba|arrows] [--theme <name>] [--save-theme <name>] [--base <#RRGGBB>] [--accent <#RRGGBB>] [--brightness <0..=100>] [KEY=#RRGGBB ...]".to_string(),
                 ));
+            }
+            if macro_raw.is_some()
+                || sector_flag.is_some()
+                || disable_raw.is_some()
+                || enable_all
+                || host_flag.is_some()
+            {
+                return Err(err("unexpected flag for `set-keys`".to_string()));
             }
             CliCommand::SetKeys {
                 preset,
@@ -563,7 +688,184 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                 accent,
                 brightness,
                 overrides,
+                theme: theme_name,
+                save_theme: save_theme_name,
             }
+        }
+        "list-themes" | "themes" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if !rest.is_empty() {
+                return Err(err(format!(
+                    "unexpected argument '{}' for `{subcmd}`",
+                    rest[0]
+                )));
+            }
+            CliCommand::ListThemes
+        }
+        "set-button" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if theme_name.is_some()
+                || save_theme_name.is_some()
+                || disable_raw.is_some()
+                || enable_all
+                || host_flag.is_some()
+            {
+                return Err(err("unexpected flag for `set-button`".to_string()));
+            }
+            if rest.len() != 2 {
+                return Err(err(
+                    "usage: set-button <index|cid> <action> [--macro \"key:0x04,delay:50,key-up:0x04\"] [--sector <n>]"
+                        .to_string(),
+                ));
+            }
+            let control_id = parse_control_target(rest[0]).map_err(err)?;
+            let action = parse_button_action(rest[1]).map_err(err)?;
+            let macro_steps = match macro_raw {
+                Some(raw_steps) => Some(parse_macro_steps(raw_steps).map_err(err)?),
+                None => None,
+            };
+            CliCommand::SetButton {
+                control_id,
+                action,
+                macro_steps,
+                macro_sector: sector_flag,
+            }
+        }
+        "set-gamemode" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if theme_name.is_some()
+                || save_theme_name.is_some()
+                || macro_raw.is_some()
+                || sector_flag.is_some()
+                || host_flag.is_some()
+            {
+                return Err(err("unexpected flag for `set-gamemode`".to_string()));
+            }
+            if !rest.is_empty() {
+                return Err(err(format!(
+                    "unexpected argument '{}' for `set-gamemode`",
+                    rest[0]
+                )));
+            }
+            if enable_all && disable_raw.is_some() {
+                return Err(err(
+                    "specify either `--disable <keys>` or `--enable-all`, not both".to_string(),
+                ));
+            }
+            if enable_all {
+                CliCommand::SetGameMode {
+                    disabled_mask: 0,
+                    disabled_usages: Vec::new(),
+                    enable_all: true,
+                }
+            } else if let Some(list) = disable_raw {
+                let (disabled_mask, disabled_usages) =
+                    parse_game_mode_disable_list(list).map_err(err)?;
+                CliCommand::SetGameMode {
+                    disabled_mask,
+                    disabled_usages,
+                    enable_all: false,
+                }
+            } else {
+                return Err(err(
+                    "usage: set-gamemode (--disable <win,menu,caps,insert,scroll,num,tab|0xE3,...> | --enable-all)"
+                        .to_string(),
+                ));
+            }
+        }
+        "set-fn-inversion" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if theme_name.is_some()
+                || save_theme_name.is_some()
+                || macro_raw.is_some()
+                || sector_flag.is_some()
+                || disable_raw.is_some()
+                || enable_all
+            {
+                return Err(err("unexpected flag for `set-fn-inversion`".to_string()));
+            }
+            if rest.len() != 1 {
+                return Err(err(
+                    "usage: set-fn-inversion <on|off> [--host <0..=255>]".to_string()
+                ));
+            }
+            let inverted = match rest[0].to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                other => {
+                    return Err(err(format!(
+                        "invalid Fn inversion value '{other}' (expected on or off)"
+                    )));
+                }
+            };
+            CliCommand::SetFnInversion {
+                inverted,
+                host: host_flag,
+            }
+        }
+        "get-fn-inversion" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if theme_name.is_some()
+                || save_theme_name.is_some()
+                || macro_raw.is_some()
+                || sector_flag.is_some()
+                || disable_raw.is_some()
+                || enable_all
+            {
+                return Err(err("unexpected flag for `get-fn-inversion`".to_string()));
+            }
+            if !rest.is_empty() {
+                return Err(err(format!(
+                    "unexpected argument '{}' for `get-fn-inversion`",
+                    rest[0]
+                )));
+            }
+            CliCommand::GetFnInversion { host: host_flag }
         }
         "get-eq" => {
             reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
@@ -982,5 +1284,245 @@ fn parse_rgb_args(rest: &[&str], period_ms: Option<u16>) -> Result<LightingEffec
                 "invalid RGB effect '{mode}' (expected: off, static, breathing, cycle, or #RRGGBB)"
             ))
         }
+    }
+}
+
+fn parse_control_target(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "lmb" | "left" => return Ok(0x0050),
+        "rmb" | "right" => return Ok(0x0051),
+        "mid" | "middle" => return Ok(0x0052),
+        "g4" | "back" => return Ok(0x0053),
+        "g5" | "forward" => return Ok(0x0056),
+        "dpi" => return Ok(0x00FD),
+        _ => {}
+    }
+    if let Some(hex) = lower.strip_prefix("0x") {
+        return u16::from_str_radix(hex, 16).map_err(|_| format!("invalid control ID '{trimmed}'"));
+    }
+    trimmed
+        .parse::<u16>()
+        .map_err(|_| format!("invalid button index or CID '{trimmed}'"))
+}
+
+fn parse_button_action(raw: &str) -> Result<ButtonAction, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "default" | "def" => Ok(ButtonAction::Default),
+        "disabled" | "disable" | "none" | "off" => Ok(ButtonAction::Disabled),
+        "dpi-cycle" => Ok(ButtonAction::DpiCycle),
+        "dpi-shift" => Ok(ButtonAction::DpiShift),
+        "dpi-up" => Ok(ButtonAction::DpiUp),
+        "dpi-down" => Ok(ButtonAction::DpiDown),
+        "profile-cycle" => Ok(ButtonAction::ProfileCycle),
+        _ if lower.starts_with("mouse:") => {
+            let btn = lower["mouse:".len()..]
+                .parse::<u8>()
+                .map_err(|_| format!("invalid mouse button action '{raw}' (expected mouse:1..5)"))?;
+            if !(1..=5).contains(&btn) {
+                return Err(format!("mouse button {btn} outside allowed range 1..=5"));
+            }
+            Ok(ButtonAction::MouseButton(btn))
+        }
+        _ if lower.starts_with("media:") => {
+            let usage = match &lower["media:".len()..] {
+                "play" | "play-pause" => 0x00CD,
+                "mute" => 0x00E2,
+                "vol-up" | "volume-up" => 0x00E9,
+                "vol-down" | "volume-down" => 0x00EA,
+                "next" => 0x00B5,
+                "prev" | "previous" => 0x00B6,
+                other => {
+                    if let Some(hex) = other.strip_prefix("0x") {
+                        u16::from_str_radix(hex, 16)
+                            .map_err(|_| format!("invalid media usage '{other}'"))?
+                    } else {
+                        return Err(format!(
+                            "unknown media action '{other}' (expected play, mute, vol-up, vol-down, next, prev, or 0xNNNN)"
+                        ));
+                    }
+                }
+            };
+            Ok(ButtonAction::ConsumerControl(usage))
+        }
+        _ if lower.starts_with("key:") => parse_key_combo_action(&lower["key:".len()..]),
+        _ if lower.starts_with("macro:") => {
+            let rest = &lower["macro:".len()..];
+            let Some((page_raw, offset_raw)) = rest.split_once(':') else {
+                return Err(format!(
+                    "invalid macro action '{raw}' (expected macro:<page>:<offset>)"
+                ));
+            };
+            let page = parse_u8_auto(page_raw)?;
+            let offset = parse_u8_auto(offset_raw)?;
+            Ok(ButtonAction::MacroRef(format!("page{page}:off{offset}")))
+        }
+        _ => Err(format!(
+            "invalid button action '{raw}' (expected default, disabled, mouse:1..5, dpi-cycle, dpi-shift, dpi-up, dpi-down, profile-cycle, media:<...>, key:<mods>+<key>, or macro:<page>:<offset>)"
+        )),
+    }
+}
+
+fn parse_key_combo_action(spec: &str) -> Result<ButtonAction, String> {
+    let parts: Vec<&str> = spec
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err("key combo must not be empty".to_string());
+    }
+    let mut modifiers = 0u8;
+    let key_part = parts[parts.len() - 1];
+    for &mod_tok in &parts[..parts.len() - 1] {
+        match mod_tok {
+            "ctrl" | "control" => modifiers |= 0x01,
+            "shift" => modifiers |= 0x02,
+            "alt" => modifiers |= 0x04,
+            "meta" | "win" | "super" | "cmd" | "gui" => modifiers |= 0x08,
+            _ => {
+                if let Ok(raw_mod) = parse_u8_auto(mod_tok) {
+                    modifiers |= raw_mod;
+                } else {
+                    return Err(format!("unknown key modifier '{mod_tok}'"));
+                }
+            }
+        }
+    }
+    let usage = if let Ok(code) = parse_u8_auto(key_part) {
+        code
+    } else {
+        domain::parse_key_code(key_part).map_err(|e| e.to_string())?
+    };
+    Ok(ButtonAction::KeyCombo { modifiers, usage })
+}
+
+fn parse_macro_steps(raw: &str) -> Result<Vec<MacroStep>, String> {
+    let mut steps = Vec::new();
+    for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((op, val)) = token.split_once(':') else {
+            return Err(format!("invalid macro step '{token}' (expected op:value)"));
+        };
+        let step = match op.trim().to_ascii_lowercase().as_str() {
+            "key" | "key-down" | "down" => MacroStep::KeyDown(parse_u8_auto(val.trim())?),
+            "key-up" | "up" => MacroStep::KeyUp(parse_u8_auto(val.trim())?),
+            "delay" | "wait" => {
+                let ms = val
+                    .trim()
+                    .strip_suffix("ms")
+                    .unwrap_or(val.trim())
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid macro delay '{val}'"))?;
+                MacroStep::DelayMs(ms)
+            }
+            "mouse-down" => MacroStep::MouseDown(parse_u8_auto(val.trim())?),
+            "mouse-up" => MacroStep::MouseUp(parse_u8_auto(val.trim())?),
+            "consumer-down" => MacroStep::ConsumerDown(parse_u16_auto(val.trim())?),
+            "consumer-up" => MacroStep::ConsumerUp(parse_u16_auto(val.trim())?),
+            other => {
+                return Err(format!(
+                    "unknown macro step op '{other}' (expected key, key-up, delay, mouse-down, mouse-up, consumer-down, consumer-up)"
+                ));
+            }
+        };
+        steps.push(step);
+    }
+    if steps.is_empty() {
+        return Err("inline --macro must contain at least one step".to_string());
+    }
+    Ok(steps)
+}
+
+fn parse_game_mode_disable_list(raw: &str) -> Result<(u8, Vec<u8>), String> {
+    let mut mask = 0u8;
+    let mut usages = Vec::new();
+    for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match token.to_ascii_lowercase().as_str() {
+            "win" | "windows" | "super" | "meta" | "gui" => {
+                mask |= GAME_MODE_WINDOWS;
+                for u in [0xE3u8, 0xE7u8] {
+                    if !usages.contains(&u) {
+                        usages.push(u);
+                    }
+                }
+            }
+            "menu" | "app" | "application" => {
+                if !usages.contains(&0x65) {
+                    usages.push(0x65);
+                }
+            }
+            "caps" | "capslock" => {
+                mask |= GAME_MODE_CAPS_LOCK;
+                if !usages.contains(&0x39) {
+                    usages.push(0x39);
+                }
+            }
+            "insert" | "ins" => {
+                mask |= GAME_MODE_INSERT;
+                if !usages.contains(&0x49) {
+                    usages.push(0x49);
+                }
+            }
+            "scroll" | "scrolllock" => {
+                mask |= GAME_MODE_SCROLL_LOCK;
+                if !usages.contains(&0x47) {
+                    usages.push(0x47);
+                }
+            }
+            "num" | "numlock" => {
+                mask |= GAME_MODE_NUM_LOCK;
+                if !usages.contains(&0x53) {
+                    usages.push(0x53);
+                }
+            }
+            "tab" | "alt+tab" => {
+                if !usages.contains(&0x2B) {
+                    usages.push(0x2B);
+                }
+            }
+            _ => {
+                let code = parse_u8_auto(token)?;
+                if code == 0x00 {
+                    return Err("Game Mode HID usage 0x00 is reserved".to_string());
+                }
+                if !usages.contains(&code) {
+                    usages.push(code);
+                }
+            }
+        }
+    }
+    if mask == 0 && usages.is_empty() {
+        return Err("--disable list must not be empty".to_string());
+    }
+    Ok((mask, usages))
+}
+
+fn parse_u8_auto(raw: &str) -> Result<u8, String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u8::from_str_radix(hex, 16).map_err(|_| format!("invalid hex byte '{trimmed}'"))
+    } else {
+        trimmed
+            .parse::<u8>()
+            .map_err(|_| format!("invalid byte value '{trimmed}'"))
+    }
+}
+
+fn parse_u16_auto(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u16::from_str_radix(hex, 16).map_err(|_| format!("invalid hex u16 '{trimmed}'"))
+    } else {
+        trimmed
+            .parse::<u16>()
+            .map_err(|_| format!("invalid u16 value '{trimmed}'"))
     }
 }
