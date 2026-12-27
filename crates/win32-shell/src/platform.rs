@@ -1,19 +1,28 @@
-//! Safe cross-platform entrypoints delegating to `win32_gui` on Windows.
+//! Safe cross-platform entrypoints delegating to Win32, macOS AppKit, or Linux X11 backends.
 
 use crate::types::{ShellCallbacks, ShellConfig};
 
-/// Runs the native desktop window and System Tray event loop until exit.
-///
-/// Returns an error on non-Windows platforms where the Win32 GUI is unavailable.
+/// Runs the native desktop window and tray/menu-bar event loop until exit.
 pub fn run_shell(config: ShellConfig, callbacks: &mut dyn ShellCallbacks) -> Result<(), String> {
     #[cfg(windows)]
     {
         crate::win32_gui::run_win32_shell(config, callbacks)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_cocoa::run_macos_shell(config, callbacks)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_x11::run_linux_x11_shell(config, callbacks)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (config, callbacks);
-        Err("Native Win32 desktop shell is only available on Windows. Use --render-preview <dir> on macOS/Linux.".to_string())
+        Err(
+            "Native desktop shell is unavailable on this platform. Use --render-preview <dir>."
+                .to_string(),
+        )
     }
 }
 
@@ -24,21 +33,37 @@ pub fn pick_open_file(title: &str) -> Option<String> {
     {
         crate::win32_gui::open_settings_db_dialog(0, title)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_cocoa::pick_macos_open_file(title)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_x11::pick_linux_open_file(title)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = title;
         None
     }
 }
 
-/// Queries the current process working-set memory in MiB when supported by the OS.
+/// Queries the current process working-set / resident memory in MiB when supported by the OS.
 #[must_use]
 pub fn query_process_memory_mb() -> Option<f32> {
     #[cfg(windows)]
     {
         crate::win32_gui::query_working_set_mb()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_cocoa::query_macos_memory_mb()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_x11::query_linux_memory_mb()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         None
     }
@@ -51,34 +76,73 @@ pub fn query_reduced_motion() -> bool {
     {
         crate::win32_gui::is_reduced_motion_enabled()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_cocoa::query_macos_reduced_motion()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_x11::query_linux_reduced_motion()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         false
     }
 }
 
-/// Queries whether LibreGHub is configured to launch automatically at Windows sign-in.
+/// Queries whether LibreGHub is configured to launch automatically at user sign-in.
 #[must_use]
-pub fn query_start_with_windows() -> bool {
+pub fn query_start_at_login() -> bool {
     #[cfg(windows)]
     {
         crate::win32_gui::query_start_with_windows()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::login_startup::query_macos_login_startup()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::login_startup::query_linux_login_startup()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         false
     }
 }
 
-/// Enables or disables automatic minimized launch at Windows sign-in.
-pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
+/// Enables or disables automatic minimized launch at user sign-in.
+pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
         crate::win32_gui::set_start_with_windows(enabled)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::login_startup::set_macos_login_startup(enabled)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::login_startup::set_linux_login_startup(enabled)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = enabled;
-        Err("Start with Windows is only available on Windows.".to_string())
+        Err("Launch at login is unavailable on this platform.".to_string())
     }
+}
+
+/// Queries whether LibreGHub is configured to launch automatically at sign-in.
+///
+/// Backwards-compatible alias forwarding to [`query_start_at_login`].
+#[must_use]
+pub fn query_start_with_windows() -> bool {
+    query_start_at_login()
+}
+
+/// Enables or disables automatic minimized launch at sign-in.
+///
+/// Backwards-compatible alias forwarding to [`set_start_at_login`].
+pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
+    set_start_at_login(enabled)
 }
