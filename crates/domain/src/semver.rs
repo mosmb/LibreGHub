@@ -179,18 +179,12 @@ pub fn validate_release_url(url: &str) -> Result<String, DomainError> {
             "untrusted release URL origin: expected prefix '{PINNED_RELEASES_TAG_PREFIX}'"
         )));
     };
-    if suffix.is_empty() {
-        return Err(DomainError::Validation(
-            "release URL is missing a tag name".into(),
-        ));
-    }
-    if suffix.contains("..")
-        || suffix.contains('/')
-        || suffix.contains('\\')
-        || suffix.contains('?')
-        || suffix.contains('#')
-        || suffix.contains('@')
-        || suffix.chars().any(|c| c.is_control() || c.is_whitespace())
+    if suffix.is_empty()
+        || suffix == "."
+        || suffix.contains("..")
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
     {
         return Err(DomainError::Validation(
             "release URL tag suffix contains forbidden characters".into(),
@@ -349,7 +343,10 @@ mod tests {
             "https://evil.example/mosmb/LibreGHub/releases/tag/v0.6.0",
             "https://github.com/other/LibreGHub/releases/tag/v0.6.0",
             "https://github.com/mosmb/LibreGHub/releases/tag/",
+            "https://github.com/mosmb/LibreGHub/releases/tag/.",
             "https://github.com/mosmb/LibreGHub/releases/tag/../main",
+            "https://github.com/mosmb/LibreGHub/releases/tag/%2e%2e%2fother",
+            "https://github.com/mosmb/LibreGHub/releases/tag/%2f",
             "https://github.com/mosmb/LibreGHub/releases/tag/v0.6.0/extra",
             "https://github.com/mosmb/LibreGHub/releases/tag/v0.6.0?redirect=1",
             "https://github.com/mosmb/LibreGHub/releases/tag/v0.6.0#frag",

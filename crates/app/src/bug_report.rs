@@ -661,12 +661,12 @@ pub fn format_bug_report_markdown(report: &BugReport) -> String {
             };
             out.push_str(&format!(
                 "| {} | {} | `{}` | `{}` | `{}` | `{}` | {} |\n",
-                dev.name.replace('|', "/"),
-                dev.device_kind,
-                dev.usb_id,
-                wpid,
-                proto,
-                safety,
+                escape_markdown_table_cell(&dev.name),
+                escape_markdown_table_cell(&dev.device_kind),
+                escape_markdown_table_cell(&dev.usb_id),
+                escape_markdown_table_cell(wpid),
+                escape_markdown_table_cell(proto),
+                escape_markdown_table_cell(safety),
                 dev.features.len()
             ));
         }
@@ -681,17 +681,18 @@ pub fn format_bug_report_markdown(report: &BugReport) -> String {
         out.push('\n');
     }
 
+    let fence = markdown_code_fence(&json_block);
     out.push_str("### Diagnostic JSON\n\n");
-    out.push_str("```json\n");
+    out.push_str(&format!("{fence}json\n"));
     out.push_str(&json_block);
     if !json_block.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str("```\n");
+    out.push_str(&format!("{fence}\n"));
     out
 }
 
-/// Validates `--out <file>` against empty paths, `..` traversal, and directory targets, then writes atomically.
+/// Validates `--out <file>` against empty paths, `..` traversal, directory targets, and symlinks, then writes atomically.
 pub fn write_bug_report_atomic(path: &Path, content: &str) -> Result<(), DomainError> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() {
@@ -712,7 +713,50 @@ pub fn write_bug_report_atomic(path: &Path, content: &str) -> Result<(), DomainE
             "bug report output path must not contain '..' traversal".into(),
         ));
     }
+    if path.file_name().is_none() {
+        return Err(DomainError::Validation(
+            "bug report output path must name a file".into(),
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(DomainError::Validation(
+                    "bug report output path must not be a symlink".into(),
+                ));
+            }
+            if meta.file_type().is_dir() {
+                return Err(DomainError::Validation(
+                    "bug report output path must name a file, not a directory".into(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(DomainError::Storage(format!(
+                "inspect bug report output path failed: {err}"
+            )));
+        }
+    }
     write_file_atomic(path, content.as_bytes(), DomainError::Storage)
+}
+
+fn markdown_code_fence(content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current_run = 0usize;
+    for ch in content.chars() {
+        if ch == '`' {
+            current_run += 1;
+            max_run = max_run.max(current_run);
+        } else {
+            current_run = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
+fn escape_markdown_table_cell(value: &str) -> String {
+    value.replace('|', "\\|").replace('`', "\\`")
 }
 
 fn derive_wpid(model_id_hex: &str) -> Option<String> {
@@ -727,4 +771,88 @@ fn opt_str(value: &Option<String>) -> JsonValue {
     value
         .as_ref()
         .map_or(JsonValue::Null, |s| JsonValue::String(s.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_escapes_table_cells_and_uses_dynamic_code_fence() {
+        let report = BugReport {
+            libreghub_version: env!("CARGO_PKG_VERSION").into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            mode: "mock".into(),
+            read_only: true,
+            interfaces_found: 1,
+            devices: vec![BugReportDevice {
+                name: "Mouse | ```injected```".into(),
+                device_kind: "Mouse".into(),
+                usb_id: "046D:C547".into(),
+                wpid: None,
+                model_id_hex: None,
+                transport_flags_hex: None,
+                interface_label: "mock".into(),
+                device_index_hex: "0x01".into(),
+                protocol_version: Some("4.5".into()),
+                read_only_mode: true,
+                read_only_reason: None,
+                features: Vec::new(),
+                onboard_description: None,
+                capabilities: BugReportCapabilities::default(),
+                error: Some("boom ```` | break".into()),
+            }],
+            notes: Vec::new(),
+        };
+
+        let md = format_bug_report_markdown(&report);
+        assert!(md.contains(r"| Mouse \| \`\`\`injected\`\`\` | Mouse |"));
+        assert!(md.contains("### Diagnostic JSON\n\n`````json\n"));
+        assert!(md.ends_with("\n`````\n"));
+    }
+
+    #[test]
+    fn write_bug_report_rejects_dot_and_existing_directory_without_trailing_slash() {
+        assert!(matches!(
+            write_bug_report_atomic(Path::new("."), "x"),
+            Err(DomainError::Validation(_))
+        ));
+        assert!(matches!(
+            write_bug_report_atomic(Path::new("/"), "x"),
+            Err(DomainError::Validation(_))
+        ));
+
+        let dir = env::temp_dir().join(format!(
+            "libreghub-bug-report-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let res = write_bug_report_atomic(&dir, "x");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(res, Err(DomainError::Validation(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_bug_report_rejects_symlink_target() {
+        let dir = env::temp_dir().join(format!(
+            "libreghub-bug-report-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let real = dir.join("real.md");
+        let link = dir.join("link.md");
+        std::fs::write(&real, "original").expect("write real");
+        std::os::unix::fs::symlink(&real, &link).expect("create symlink");
+
+        let res = write_bug_report_atomic(&link, "overwrite");
+        let real_content = std::fs::read_to_string(&real).expect("read real");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(matches!(res, Err(DomainError::Validation(_))));
+        assert_eq!(real_content, "original");
+    }
 }

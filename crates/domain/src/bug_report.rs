@@ -249,6 +249,14 @@ pub fn redact_report_text(input: &str, extra_secrets: &[&str]) -> String {
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
 
+    for secret in expand_and_sort_secrets(extra_secrets) {
+        if secret.len() >= 4 {
+            out = replace_ascii_ci(&out, &secret, REDACTED_TOKEN);
+        } else if secret.len() == 3 {
+            out = replace_word_ci(&out, &secret, REDACTED_TOKEN);
+        }
+    }
+
     out = redact_windows_user_path(&out);
     out = redact_path_segment_ci(&out, "/Users/", '/');
     out = redact_path_segment_ci(&out, "/home/", '/');
@@ -257,40 +265,45 @@ pub fn redact_report_text(input: &str, extra_secrets: &[&str]) -> String {
     out = redact_device_path_ci(&out, "IOService:/");
     out = redact_unc_path(&out);
 
-    for marker in [
-        "unit_id:",
-        "unit_id=",
-        "unitid:",
-        "unitid=",
-        "unit-id:",
-        "unit-id=",
-        "serial_number:",
-        "serial_number=",
-        "serial:",
-        "serial=",
-        "sn:",
-        "sn=",
-        "hostname:",
-        "hostname=",
-        "username:",
-        "username=",
+    for key in [
+        "unit_id",
+        "unitid",
+        "unit-id",
+        "serial_number",
+        "serial",
+        "sn",
+        "hostname",
+        "username",
+        "user",
     ] {
-        out = redact_key_value_token_ci(&out, marker);
-    }
-
-    for secret in extra_secrets {
-        let needle = secret.trim();
-        if needle.is_empty() {
-            continue;
-        }
-        if needle.len() >= 4 {
-            out = replace_ascii_ci(&out, needle, REDACTED_TOKEN);
-        } else if needle.len() == 3 {
-            out = replace_word_ci(&out, needle, REDACTED_TOKEN);
-        }
+        out = redact_key_value_token_ci(&out, key);
     }
 
     out.trim().to_string()
+}
+
+fn expand_and_sort_secrets(extra_secrets: &[&str]) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for raw in extra_secrets {
+        let trimmed = raw.trim();
+        if trimmed.len() < 3 {
+            continue;
+        }
+        secrets.push(trimmed.to_string());
+        if trimmed.contains('\\') {
+            secrets.push(trimmed.replace('\\', "/"));
+        }
+        if trimmed.contains('/') {
+            secrets.push(trimmed.replace('/', "\\"));
+        }
+    }
+    secrets.sort_by(|a, b| {
+        b.len()
+            .cmp(&a.len())
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+    });
+    secrets.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    secrets
 }
 
 fn sanitize_field(raw: &str, extra_secrets: &[&str]) -> String {
@@ -445,26 +458,67 @@ fn redact_unc_path(input: &str) -> String {
     result
 }
 
-fn redact_key_value_token_ci(input: &str, marker: &str) -> String {
+fn redact_key_value_token_ci(input: &str, key: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(pos) = find_ascii_ci(rest, marker) {
-        let before_ok = rest[..pos]
+    while let Some(pos) = find_ascii_ci(rest, key) {
+        let open_quote = rest[..pos].ends_with('"');
+        let check_pos = if open_quote { pos - 1 } else { pos };
+        let before_ok = rest[..check_pos]
             .chars()
             .next_back()
             .map_or(true, |ch| !ch.is_ascii_alphanumeric());
+        let after_key = &rest[pos + key.len()..];
         if !before_ok {
-            result.push_str(&rest[..pos + marker.len()]);
-            rest = &rest[pos + marker.len()..];
+            result.push_str(&rest[..pos + key.len()]);
+            rest = after_key;
             continue;
         }
-        result.push_str(&rest[..pos + marker.len()]);
-        let after = &rest[pos + marker.len()..];
-        let leading_ws = after.len() - after.trim_start().len();
-        result.push_str(&after[..leading_ws]);
-        let token_start = &after[leading_ws..];
+        let (close_quote, after_close) = if open_quote {
+            match after_key.strip_prefix('"') {
+                Some(tail) => ("\"", tail),
+                None => ("", after_key),
+            }
+        } else {
+            ("", after_key)
+        };
+        let after_ws = after_close.trim_start_matches([' ', '\t']);
+        let ws_before_sep = &after_close[..after_close.len() - after_ws.len()];
+        let Some(sep) = after_ws
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|b| matches!(b, b':' | b'='))
+        else {
+            result.push_str(&rest[..pos + key.len()]);
+            rest = after_key;
+            continue;
+        };
+
+        result.push_str(&rest[..pos + key.len()]);
+        result.push_str(close_quote);
+        result.push_str(ws_before_sep);
+        result.push(sep as char);
+
+        let after_sep = &after_ws[1..];
+        let leading_ws = after_sep.len() - after_sep.trim_start().len();
+        result.push_str(&after_sep[..leading_ws]);
+        let token_start = &after_sep[leading_ws..];
         if let Some(quoted) = token_start.strip_prefix('"') {
-            let close = quoted.find('"').unwrap_or(quoted.len());
+            let mut close = quoted.len();
+            let mut escaped = false;
+            for (idx, ch) in quoted.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    close = idx;
+                    break;
+                }
+            }
             result.push('"');
             result.push_str(REDACTED_TOKEN);
             if close < quoted.len() {
@@ -581,5 +635,51 @@ mod tests {
                 "leaked '{forbidden}' in {combined}"
             );
         }
+    }
+
+    #[test]
+    fn redacts_multi_word_windows_user_and_custom_home_without_leaking_tokens() {
+        let raw_win = r"failed reading C:\Users\Alice Smith\AppData\Local\LGHUB and C:/Users/Alice Smith/settings.json";
+        let out_win = redact_report_text(raw_win, &["Alice Smith", r"C:\Users\Alice Smith"]);
+        assert!(
+            !out_win.to_ascii_lowercase().contains("alice"),
+            "leaked 'alice' in: {out_win}"
+        );
+        assert!(
+            !out_win.to_ascii_lowercase().contains("smith"),
+            "leaked 'smith' in: {out_win}"
+        );
+
+        let raw_home = r"err /var/lib/alice/.config and \var\lib\alice\cache";
+        let out_home = redact_report_text(raw_home, &["alice", "/var/lib/alice"]);
+        assert!(
+            !out_home.to_ascii_lowercase().contains("alice"),
+            "leaked 'alice' in: {out_home}"
+        );
+        assert!(
+            !out_home.to_ascii_lowercase().contains("var/lib"),
+            "leaked '/var/lib' in: {out_home}"
+        );
+        assert!(
+            !out_home.to_ascii_lowercase().contains(r"var\lib"),
+            "leaked '\\var\\lib' in: {out_home}"
+        );
+    }
+
+    #[test]
+    fn redacts_json_quoted_keys_and_user_markers() {
+        let raw = r#"{"unitId": "DEADBEEF", "serial": "XYZ-789", "user": "alice", "escaped": "ok"} user=bob user: carol err="unitId: CAFEBABE""#;
+        let out = redact_report_text(raw, &[]);
+        for forbidden in ["DEADBEEF", "XYZ-789", "alice", "bob", "carol", "CAFEBABE"] {
+            assert!(
+                !out.to_ascii_lowercase()
+                    .contains(&forbidden.to_ascii_lowercase()),
+                "leaked '{forbidden}' in: {out}"
+            );
+        }
+        assert!(
+            out.contains(r#""escaped": "ok""#),
+            "unexpectedly redacted unrelated key in: {out}"
+        );
     }
 }
