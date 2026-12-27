@@ -3,7 +3,7 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Language: Rust](https://img.shields.io/badge/language-Rust-orange.svg)
 ![Platforms: Windows | macOS | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)
-![Status: Pre-V1 v0.5.0](https://img.shields.io/badge/status-v0.5.0%20%28Pre--V1%29-yellow.svg)
+![Status: Pre-V1 v0.6.0](https://img.shields.io/badge/status-v0.6.0%20%28Pre--V1%29-yellow.svg)
 
 LibreGHub is an open-source, native Rust Logitech G HUB alternative for Windows, macOS, and Linux. It communicates directly with Logitech G mice, keyboards, and headsets over USB HID++ 2.0 to configure onboard memory profiles (with 1-click backup restore and portable JSON export/import), DPI stages (including HERO 2 independent X/Y and lift-off distance), polling rates up to 8 kHz, button remapping, macros, LIGHTSYNC & per-key `0x8081` RGB lighting, hardware headset EQ (`0x8310`), auto-power-off (`0x1F20` v2+), sidetone (`0x8300`), and battery status without an account, cloud sync, or telemetry.
 
@@ -190,21 +190,41 @@ libreghub-cli set-battery-alert 15 --json
 libreghub-cli daemon --once --mock --json
 libreghub --daemon --poll-ms 250
 libreghub --print-systemd-unit
+
+# Lot F: Anonymized hardware bug report & strict opt-in manual update check
+libreghub-probe --bug-report --mock
+libreghub-cli check-update --mock --json
 ```
 
 Built-in presets use layout-independent physical HID keycodes (`off`, `fps`, `moba`, `arrows`). Group aliases (`WASD`, `ZQSD`, `ARROWS`, `FKEYS`, `MODIFIERS`) and single key names or raw `0xNN` codes layer on top of any `--preset` or `--base` color (last assignment wins).
+
+### 1-Click Installation & Package Managers
+
+Manifests and installers live under `packaging/` for Windows, macOS, and Linux. Release SHA-256 values in Winget, Scoop, and Homebrew manifests must be updated from each GitHub release's `SHA256SUMS.txt` before publishing to external package repositories.
+
+| Platform | Method | Command / Artifact |
+| --- | --- | --- |
+| Windows | Winget (manifest) | `packaging/winget/mosmb.LibreGHub.yaml` (`portable`, x64) |
+| Windows | Scoop (manifest) | `packaging/scoop/libreghub.json` (`libreghub`, `libreghub-cli`, `libreghub-probe`) |
+| Windows | PowerShell (no admin) | `./packaging/windows/install.ps1` (supports `-LocalDir <dir>`, `-CreateShortcut`, `-Uninstall`) |
+| macOS | `.app` / `.dmg` | `./scripts/package-macos-app.sh <bin-dir> <out-dir> 0.6.0` (builds `LibreGHub-0.6.0-macos-arm64.dmg`) |
+| macOS / Linux | Homebrew (formula) | `packaging/homebrew/libreghub.rb` (`on_macos` / `on_linux`, arm & intel) |
+| Linux | Debian `.deb` | `./scripts/package-linux-deb.sh <bin-dir> amd64 <out-dir> 0.6.0` (portable `ar` + `tar`, includes udev rules & `.desktop`) |
+| Linux | AppDir | `./scripts/package-linux-appdir.sh <bin-dir> <out-dir> 0.6.0` (ready for `appimagetool`) |
+| Linux | 1-click shell script | `./packaging/linux/install.sh` (supports `--local-dir <dir>`, `--with-systemd`, `--uninstall`) |
 
 ### Platform setup (Windows, macOS, Linux)
 
 - **Windows 10/11:** Run `libreghub.exe` (zero extra runtime DLLs) or `libreghub-cli.exe` / `libreghub-probe.exe`. Optional `Start with Windows` writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 - **macOS:** Grant **Input Monitoring** permission to LibreGHub (or your terminal when using `libreghub-cli` / `libreghub-probe`) in *System Settings → Privacy & Security → Input Monitoring* so `IOKit` can open HID++ vendor interfaces. `Start at Login` manages `~/Library/LaunchAgents/io.libreghub.app.plist`.
-- **Linux:** Install a `udev` rule so your user can access Logitech `hidraw` devices without `root` (`/etc/udev/rules.d/99-libreghub.rules`):
+- **Linux:** Install [`packaging/linux/99-libreghub.rules`](packaging/linux/99-libreghub.rules) into `/etc/udev/rules.d/99-libreghub.rules` so your user can access Logitech `hidraw` devices without `root`:
 
-```udev
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", MODE="0660", TAG+="uaccess"
+```sh
+sudo cp packaging/linux/99-libreghub.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
-Then reload rules with `sudo udevadm control --reload-rules && sudo udevadm trigger`. `Start at Login` manages `$XDG_CONFIG_HOME/autostart/libreghub.desktop`.
+`Start at Login` manages `$XDG_CONFIG_HOME/autostart/libreghub.desktop`.
 
 ### Building binaries (Windows, macOS, Linux musl)
 
@@ -223,7 +243,7 @@ LibreGHub uses no GitHub Actions or paid CI minutes. Run all checks locally with
 ./scripts/pr-check.sh
 ```
 
-`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (host + Windows + Linux musl), `cargo test --workspace`, `libreghub-probe --self-test` (all 20 raw-wire virtual HID bus validation scenarios), and `libreghub-cli` `--mock list --json` / `--version` (`0.5.0`) checks.
+`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, validates packaging manifests (Winget, Scoop, `Info.plist`, `.desktop`, `install.ps1`, Homebrew formula syntax, and `bash -n` on packaging scripts), checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (host + Windows + Linux musl), `cargo test --workspace`, `libreghub-probe --self-test` (raw-wire virtual HID bus validation scenarios), and `libreghub-cli` `--mock list --json` / `--version` (`0.6.0`) checks.
 
 To run the raw-wire self-test directly (with optional machine-readable JSON):
 
