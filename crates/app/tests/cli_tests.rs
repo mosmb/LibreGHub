@@ -1258,3 +1258,111 @@ fn executes_lot_d_button_gamemode_fn_inversion_and_themes_cli() {
         "restore-backup without --slot must skip macro sector backups"
     );
 }
+
+#[test]
+fn lot_e_cli_sync_rgb_set_battery_alert_and_daemon_once() {
+    let mut backend = MockCliBackend::new_mock();
+
+    let sync_out = execute_cli(
+        &parse_args(&[
+            "sync-rgb",
+            "#38BDF8",
+            "--mode",
+            "solid",
+            "--brightness",
+            "80",
+            "--json",
+        ])
+        .unwrap(),
+        &mut backend,
+    );
+    assert_eq!(sync_out.exit_code, EXIT_OK, "{}", sync_out.stdout);
+    let sync_json = parse_ok_json(&sync_out.stdout);
+    assert_eq!(
+        sync_json.get("command").and_then(JsonValue::as_str),
+        Some("sync-rgb")
+    );
+    assert_eq!(sync_json.get("synced").and_then(JsonValue::as_i64), Some(1));
+    assert_eq!(
+        sync_json.get("skipped").and_then(JsonValue::as_i64),
+        Some(2)
+    );
+    assert_eq!(sync_json.get("failed").and_then(JsonValue::as_i64), Some(0));
+
+    let prefs_path =
+        std::env::temp_dir().join(format!("libreghub-cli-prefs-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&prefs_path);
+    backend.set_preferences_store(data::FilePreferencesStore::new(&prefs_path));
+    let alert_out = execute_cli(
+        &parse_args(&["set-battery-alert", "20", "--json"]).unwrap(),
+        &mut backend,
+    );
+    assert_eq!(alert_out.exit_code, EXIT_OK, "{}", alert_out.stdout);
+    let alert_json = parse_ok_json(&alert_out.stdout);
+    assert_eq!(
+        alert_json.get("enabled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        alert_json
+            .get("threshold_percent")
+            .and_then(JsonValue::as_i64),
+        Some(20)
+    );
+    assert_eq!(
+        alert_json.get("persisted").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let loaded = data::FilePreferencesStore::new(&prefs_path).load().unwrap();
+    assert_eq!(loaded.battery_alert.threshold_percent, 20);
+    let _ = std::fs::remove_file(&prefs_path);
+
+    let off_out = execute_cli(
+        &parse_args(&["set-battery-alert", "off", "--json"]).unwrap(),
+        &mut backend,
+    );
+    assert_eq!(off_out.exit_code, EXIT_OK, "{}", off_out.stdout);
+    assert_eq!(
+        parse_ok_json(&off_out.stdout)
+            .get("enabled")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    assert!(parse_args(&["set-battery-alert", "4"]).is_err());
+    assert!(parse_args(&["set-battery-alert", "51"]).is_err());
+    assert!(parse_args(&["daemon"]).is_err());
+
+    let daemon_out = execute_cli(
+        &parse_args(&["daemon", "--once", "--mock", "--json"]).unwrap(),
+        &mut backend,
+    );
+    assert_eq!(daemon_out.exit_code, EXIT_OK, "{}", daemon_out.stdout);
+    let daemon_json = parse_ok_json(&daemon_out.stdout);
+    assert_eq!(
+        daemon_json.get("command").and_then(JsonValue::as_str),
+        Some("daemon")
+    );
+    assert_eq!(
+        daemon_json
+            .get("devices_checked")
+            .and_then(JsonValue::as_i64),
+        Some(3)
+    );
+    assert_eq!(
+        daemon_json
+            .get("alerts_emitted")
+            .and_then(JsonValue::as_i64),
+        Some(0)
+    );
+
+    let mut ro_backend =
+        MockCliBackend::from_sessions("mock", vec![DeviceSession::new(read_only_mock_keyboard())]);
+    ro_backend.clear_recorded_requests(0);
+    let ro_sync = execute_cli(
+        &parse_args(&["sync-rgb", "#FF0000", "--json"]).unwrap(),
+        &mut ro_backend,
+    );
+    assert_eq!(ro_sync.exit_code, EXIT_RUNTIME);
+    assert_eq!(ro_backend.recorded_requests(0).unwrap().len(), 0);
+}

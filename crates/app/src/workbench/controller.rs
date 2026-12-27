@@ -6,18 +6,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use core_designsystem::{ColorPalette, DesignTheme};
 use data::{
     default_auto_switch_path, default_backups_dir, default_ghub_settings_db_path,
-    default_per_key_themes_path, default_profiles_export_dir, export_profile_to_file,
-    import_profile_from_file, import_settings_db, import_settings_json,
-    validate_backup_for_restore, FileAutoSwitchStore, FileBackupStore, FilePerKeyThemeStore,
-    InMemoryAutoSwitchStore, InMemoryBackupStore,
+    default_per_key_themes_path, default_preferences_path, default_profiles_export_dir,
+    export_profile_to_file, import_profile_from_file, import_settings_db, import_settings_json,
+    validate_backup_for_restore, AppPreferences, FileAutoSwitchStore, FileBackupStore,
+    FilePerKeyThemeStore, FilePreferencesStore, InMemoryAutoSwitchStore, InMemoryBackupStore,
 };
 use domain::{
     normalize_process_name, AppProfileRule, AutoPowerOffTimeout, AutoSwitchConfig, AutoSwitchStore,
-    BatteryStatus, ButtonAction, ButtonMapping, ChargingState, CustomPerKeyTheme, DeviceCapability,
-    DeviceKind, DomainError, DpiConfig, DpiStage, GameModeConfig, HeadsetEqConfig, ImportReport,
-    ImportWarning, LiftOffDistance, LightingConfig, LightingEffect, MacroStep, OnboardBackupStore,
-    OnboardProfile, PerKeyLightingFrame, PerKeyPreset, PollingRate, ProfileBackup, RgbColor,
-    SidetoneLevel,
+    BatteryAlertConfig, BatteryAlertEvent, BatteryAlertTracker, BatteryStatus, ButtonAction,
+    ButtonMapping, ChargingState, CustomPerKeyTheme, DeviceCapability, DeviceKind, DomainError,
+    DpiConfig, DpiStage, GameModeConfig, HeadsetEqConfig, ImportReport, ImportWarning,
+    LiftOffDistance, LightingConfig, LightingEffect, LightingSyncDeviceResult, LightingSyncReport,
+    MacroStep, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame, PerKeyPreset, PollingRate,
+    ProfileBackup, RgbColor, SidetoneLevel,
 };
 use hid_windows::{NativeHidTransport, VirtualHidTransport};
 use hidpp::{
@@ -32,9 +33,9 @@ use ui::{
     ImportModalPhase, ImportModalState, SafetyBanner, TrayPopoverView,
 };
 use win32_shell::{
-    pick_open_file, query_start_at_login, set_start_at_login, tray_badge::format_tray_tooltip,
-    HostMetrics, RenderedFrame, ShellAction, ShellCallbacks, ShellEvent, TrayBadgeState,
-    WindowKind,
+    pick_open_file, query_start_at_login, send_desktop_notification, set_start_at_login,
+    tray_badge::format_tray_tooltip, HostMetrics, RenderedFrame, ShellAction, ShellCallbacks,
+    ShellEvent, TrayBadgeState, WindowKind,
 };
 
 use crate::backup_scope::DeviceIdScopedBackupStore;
@@ -355,6 +356,9 @@ enum ActiveDrag {
     Sidetone { x: f32, w: f32 },
 }
 
+/// Injectable desktop notification sink used by [`WorkbenchController`] for testing and live runs.
+pub type NotificationSink = Box<dyn FnMut(&str, &str) -> Result<(), String>>;
+
 /// Top-level Workbench controller implementing [`ShellCallbacks`].
 pub struct WorkbenchController {
     /// Active dark Fluent 2 theme.
@@ -403,6 +407,18 @@ pub struct WorkbenchController {
     per_key_theme_store: Option<FilePerKeyThemeStore>,
     /// Cached custom per-key RGB themes loaded from storage or saved in-session.
     custom_per_key_themes: Vec<CustomPerKeyTheme>,
+    /// Persisted application preferences (`preferences.json`).
+    pub preferences: AppPreferences,
+    /// Optional file-backed preferences store (`None` in mock/test mode).
+    preferences_store: Option<FilePreferencesStore>,
+    /// Per-device low-battery alert hysteresis tracker.
+    battery_alert_tracker: BatteryAlertTracker,
+    /// Optional summary of the most recent multi-device LIGHTSYNC sync pass.
+    pub last_lighting_sync_summary: Option<String>,
+    /// Optional custom notifier override; `None` records in mock mode or sends natively in live mode.
+    notifier: Option<NotificationSink>,
+    /// Notifications recorded when running in mock mode with no custom notifier.
+    pub recorded_notifications: Vec<(String, String)>,
     /// Last rendered hit regions for the main window.
     main_hits: Vec<HitRegion>,
     /// Last rendered hit regions for the tray popover.
@@ -442,6 +458,12 @@ impl WorkbenchController {
             backup_store: Box::new(InMemoryBackupStore::new()),
             per_key_theme_store: None,
             custom_per_key_themes: Vec::new(),
+            preferences: AppPreferences::default(),
+            preferences_store: None,
+            battery_alert_tracker: BatteryAlertTracker::new(),
+            last_lighting_sync_summary: None,
+            notifier: None,
+            recorded_notifications: Vec::new(),
             main_hits: Vec::new(),
             popover_hits: Vec::new(),
             active_drag: None,
@@ -459,6 +481,8 @@ impl WorkbenchController {
         let auto_switch_config = auto_switch_store.load_config().unwrap_or_default();
         let theme_store = FilePerKeyThemeStore::new(default_per_key_themes_path());
         let custom_per_key_themes = theme_store.load_themes().unwrap_or_default();
+        let preferences_store = FilePreferencesStore::new(default_preferences_path());
+        let preferences = preferences_store.load().unwrap_or_default();
         let default_import = default_ghub_settings_db_path().map_or_else(
             || r"%LOCALAPPDATA%\LGHUB\settings.db".to_string(),
             |p| p.display().to_string(),
@@ -488,6 +512,12 @@ impl WorkbenchController {
             backup_store: Box::new(FileBackupStore::new(backup_dir)),
             per_key_theme_store: Some(theme_store),
             custom_per_key_themes,
+            preferences,
+            preferences_store: Some(preferences_store),
+            battery_alert_tracker: BatteryAlertTracker::new(),
+            last_lighting_sync_summary: None,
+            notifier: None,
+            recorded_notifications: Vec::new(),
             main_hits: Vec::new(),
             popover_hits: Vec::new(),
             active_drag: None,
@@ -1005,6 +1035,204 @@ impl WorkbenchController {
         }
     }
 
+    /// Configures a file-backed preferences store (for tests or explicit paths).
+    pub fn set_preferences_store(&mut self, store: FilePreferencesStore) {
+        if let Ok(loaded) = store.load() {
+            self.preferences = loaded;
+        }
+        self.preferences_store = Some(store);
+    }
+
+    /// Replaces the desktop notification sink (never pops host alerts in tests).
+    pub fn set_notifier(&mut self, sink: NotificationSink) {
+        self.notifier = Some(sink);
+    }
+
+    /// Updates and persists the low-battery alert configuration.
+    pub fn set_battery_alert_config(
+        &mut self,
+        config: BatteryAlertConfig,
+    ) -> Result<(), DomainError> {
+        config.validate()?;
+        self.preferences.battery_alert = config;
+        if let Some(store) = &mut self.preferences_store {
+            store.save(&self.preferences)?;
+        }
+        Ok(())
+    }
+
+    /// Evaluates current battery telemetry through [`BatteryAlertTracker`] and dispatches alerts.
+    pub fn evaluate_battery_alerts(&mut self) -> Vec<BatteryAlertEvent> {
+        let cfg = self.preferences.battery_alert;
+        let readings: Vec<(String, String, BatteryStatus)> = self
+            .devices
+            .iter()
+            .filter_map(|dev| {
+                dev.battery
+                    .map(|status| (dev.summary.id.clone(), dev.summary.name.clone(), status))
+            })
+            .collect();
+        let mut emitted = Vec::new();
+        for (id, name, status) in readings {
+            if let Some(event) = self
+                .battery_alert_tracker
+                .evaluate(&id, &name, status, &cfg)
+            {
+                let title = "LibreGHub — Low Battery";
+                let body = format!("{} is at {}% battery.", event.device_name, event.percentage);
+                let _ = self.emit_notification(title, &body);
+                emitted.push(event);
+            }
+        }
+        emitted
+    }
+
+    /// Returns current cached battery readings for daemon polling.
+    #[must_use]
+    pub fn battery_readings(&self) -> Vec<(String, String, BatteryStatus)> {
+        self.devices
+            .iter()
+            .filter_map(|dev| {
+                dev.battery
+                    .map(|status| (dev.summary.id.clone(), dev.summary.name.clone(), status))
+            })
+            .collect()
+    }
+
+    /// Updates the observed foreground process name and evaluates auto-switch rules.
+    pub fn update_foreground_process(&mut self, process_name: Option<&str>) -> bool {
+        self.foreground_process = process_name.and_then(|raw| normalize_process_name(raw).ok());
+        self.evaluate_auto_switch()
+    }
+
+    /// Rescans connected live devices and reconciles selection and auto-switch baselines.
+    pub fn rescan_for_hotplug(&mut self) {
+        if self.is_mock {
+            return;
+        }
+        let prev_selected = self.selected_device_id.clone();
+        self.rescan_live_devices();
+        if let Some(prev_id) = prev_selected {
+            if self.devices.iter().any(|d| d.summary.id == prev_id) {
+                self.selected_device_id = Some(prev_id);
+            }
+        }
+        self.pre_switch_baselines.retain(|baseline| {
+            self.devices
+                .iter()
+                .any(|d| d.summary.id == baseline.device_id)
+        });
+        self.active_matched_rules.clear();
+        self.active_auto_rule_id = None;
+        let _ = self.evaluate_auto_switch();
+    }
+
+    /// Synchronizes the active device's current LIGHTSYNC RGB settings across all writable RGB devices.
+    ///
+    /// Strictly skips read-only devices (0 TX) and non-RGB devices (0 TX), and performs zero flash writes.
+    pub fn sync_lighting_all_devices(&mut self) -> LightingSyncReport {
+        let theme = self.theme;
+        let source = self
+            .active_device()
+            .and_then(|dev| dev.panel.lighting.first().copied());
+        let Some(source_cfg) = source else {
+            let report = LightingSyncReport::default();
+            let summary = "No active LIGHTSYNC RGB settings to sync".to_string();
+            self.last_lighting_sync_summary = Some(summary.clone());
+            if let Some(dev) = self.active_device_mut() {
+                dev.panel.last_lighting_sync_summary = Some(summary.clone());
+                dev.panel.safety_banner = Some(SafetyBanner {
+                    severity: BannerSeverity::Warning,
+                    title: "LIGHTSYNC Sync".to_string(),
+                    detail: summary,
+                    accent_color: theme.colors.warning,
+                });
+            }
+            return report;
+        };
+
+        let mut results = Vec::with_capacity(self.devices.len());
+        for dev in &mut self.devices {
+            let id = dev.summary.id.clone();
+            let name = dev.summary.name.clone();
+            if dev.panel.is_read_only || dev.summary.is_read_only {
+                results.push(LightingSyncDeviceResult::skipped(
+                    id,
+                    name,
+                    "read-only mode",
+                ));
+                continue;
+            }
+            let has_rgb_feature = dev.backend.has_feature(FeatureId::RGB_EFFECTS)
+                || dev.backend.has_feature(FeatureId::COLOR_LEDS);
+            if !dev.panel.supports_rgb_lighting || !has_rgb_feature {
+                results.push(LightingSyncDeviceResult::skipped(
+                    id,
+                    name,
+                    "no RGB lighting support",
+                ));
+                continue;
+            }
+            let zone_id = dev.panel.lighting.first().map_or(0, |z| z.zone_id);
+            match LightingConfig::new(zone_id, source_cfg.effect, source_cfg.brightness) {
+                Ok(target_cfg) => match dev.backend.set_lighting(&target_cfg) {
+                    Ok(()) => {
+                        dev.panel.apply_synced_lighting(target_cfg);
+                        results.push(LightingSyncDeviceResult::synced(id, name));
+                    }
+                    Err(err) => {
+                        results.push(LightingSyncDeviceResult::failed(id, name, err.to_string()));
+                    }
+                },
+                Err(err) => {
+                    results.push(LightingSyncDeviceResult::failed(id, name, err.to_string()));
+                }
+            }
+        }
+
+        let report = LightingSyncReport::from_results(results);
+        let synced = report.synced_count();
+        let skipped = report.skipped_count();
+        let failed = report.failed_count();
+        let summary = if failed > 0 {
+            format!("Synced LIGHTSYNC RGB across {synced} device(s) ({skipped} skipped, {failed} failed)")
+        } else if skipped > 0 {
+            format!("Synced LIGHTSYNC RGB across {synced} device(s) ({skipped} skipped)")
+        } else {
+            format!("Synced LIGHTSYNC RGB across {synced} device(s)")
+        };
+        let (severity, accent_color) = if failed > 0 {
+            (BannerSeverity::Error, theme.colors.danger)
+        } else if synced == 0 {
+            (BannerSeverity::Warning, theme.colors.warning)
+        } else {
+            (BannerSeverity::Info, theme.colors.success)
+        };
+        self.last_lighting_sync_summary = Some(summary.clone());
+        if let Some(dev) = self.active_device_mut() {
+            dev.panel.last_lighting_sync_summary = Some(summary.clone());
+            dev.panel.safety_banner = Some(SafetyBanner {
+                severity,
+                title: "LIGHTSYNC Sync".to_string(),
+                detail: summary,
+                accent_color,
+            });
+        }
+        report
+    }
+
+    fn emit_notification(&mut self, title: &str, body: &str) -> Result<(), String> {
+        if let Some(sink) = &mut self.notifier {
+            return sink(title, body);
+        }
+        if self.is_mock {
+            self.recorded_notifications
+                .push((title.to_string(), body.to_string()));
+            return Ok(());
+        }
+        send_desktop_notification(title, body)
+    }
+
     /// Polls live battery status across all battery-capable devices, returning `true` if any changed.
     pub fn refresh_live_batteries(&mut self) -> bool {
         let theme = self.theme;
@@ -1251,6 +1479,8 @@ impl WorkbenchController {
             devices,
             selected_device_id: self.selected_device_id.clone(),
             active_panel,
+            battery_alert: self.preferences.battery_alert,
+            last_lighting_sync_summary: self.last_lighting_sync_summary.clone(),
         }
     }
 
@@ -2588,6 +2818,31 @@ impl WorkbenchController {
                 self.toggle_start_with_windows();
                 ShellAction::Redraw
             }
+            HitTarget::SyncLightingAllDevices => {
+                let _ = self.sync_lighting_all_devices();
+                ShellAction::Redraw
+            }
+            HitTarget::SelectBatteryAlertThreshold(threshold) => {
+                let next = match threshold {
+                    None => BatteryAlertConfig::new(
+                        false,
+                        self.preferences.battery_alert.threshold_percent,
+                    ),
+                    Some(pct) => BatteryAlertConfig::new(true, pct),
+                };
+                if let Err(err) = self.set_battery_alert_config(next) {
+                    let theme = self.theme;
+                    if let Some(dev) = self.active_device_mut() {
+                        dev.panel.safety_banner = Some(SafetyBanner {
+                            severity: BannerSeverity::Error,
+                            title: "Battery alert update failed".to_string(),
+                            detail: err.to_string(),
+                            accent_color: theme.colors.danger,
+                        });
+                    }
+                }
+                ShellAction::Redraw
+            }
         }
     }
 
@@ -2776,33 +3031,17 @@ impl ShellCallbacks for WorkbenchController {
             }
             ShellEvent::FocusLostPopover => ShellAction::HidePopover,
             ShellEvent::ForegroundAppChanged { process_name } => {
-                self.foreground_process =
-                    process_name.and_then(|raw| normalize_process_name(&raw).ok());
-                let _ = self.evaluate_auto_switch();
+                let _ = self.update_foreground_process(process_name.as_deref());
                 ShellAction::Redraw
             }
             ShellEvent::UsbTopologyChanged => {
-                if !self.is_mock {
-                    let prev_selected = self.selected_device_id.clone();
-                    self.rescan_live_devices();
-                    if let Some(prev_id) = prev_selected {
-                        if self.devices.iter().any(|d| d.summary.id == prev_id) {
-                            self.selected_device_id = Some(prev_id);
-                        }
-                    }
-                    self.pre_switch_baselines.retain(|baseline| {
-                        self.devices
-                            .iter()
-                            .any(|d| d.summary.id == baseline.device_id)
-                    });
-                    self.active_matched_rules.clear();
-                    self.active_auto_rule_id = None;
-                    let _ = self.evaluate_auto_switch();
-                }
+                self.rescan_for_hotplug();
                 ShellAction::Redraw
             }
             ShellEvent::BatteryRefreshTick => {
-                if self.refresh_live_batteries() {
+                let changed = self.refresh_live_batteries();
+                let alerted = !self.evaluate_battery_alerts().is_empty();
+                if changed || alerted {
                     ShellAction::Redraw
                 } else {
                     ShellAction::None
