@@ -147,7 +147,7 @@ create_tar_gz() {
   if tar --version 2>/dev/null | grep -qi "GNU tar"; then
     tar -C "$src_dir" --owner=0 --group=0 --numeric-owner -czf "$out_file" "$@"
   else
-    COPYFILE_DISABLE=1 tar -C "$src_dir" --uid 0 --gid 0 --uname root --gname root -czf "$out_file" "$@"
+    COPYFILE_DISABLE=1 tar -C "$src_dir" --format ustar --no-xattrs --no-mac-metadata --uid 0 --gid 0 --uname root --gname root -czf "$out_file" "$@"
   fi
 }
 

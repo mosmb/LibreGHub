@@ -21,6 +21,9 @@ function Update-UserPath {
 
     $normalized = $Directory.TrimEnd('\')
     $current = [Environment]::GetEnvironmentVariable("Path", "User")
+    if ($null -eq $current) {
+        $current = ""
+    }
     $entries = @()
     if (-not [string]::IsNullOrWhiteSpace($current)) {
         $entries = $current -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
@@ -99,12 +102,16 @@ if ($Uninstall) {
 if (-not $Version.StartsWith("v")) {
     $Version = "v$Version"
 }
+if ($Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
+    throw "Invalid version tag: $Version"
+}
 
 $stagingDir = Join-Path ([System.IO.Path]::GetTempPath()) ("libreghub-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
 
 try {
     $hashes = @{}
+    $verifyChecksums = $false
 
     if (-not [string]::IsNullOrWhiteSpace($LocalDir)) {
         if (-not (Test-Path -LiteralPath $LocalDir -PathType Container)) {
@@ -119,6 +126,7 @@ try {
         }
         $localSums = Join-Path $LocalDir "SHA256SUMS.txt"
         if (Test-Path -LiteralPath $localSums -PathType Leaf) {
+            $verifyChecksums = $true
             $hashes = Get-ExpectedHashes -ChecksumFile $localSums
         } else {
             Write-Warning "No SHA256SUMS.txt found in $LocalDir; skipping checksum verification for local install."
@@ -128,6 +136,7 @@ try {
         $baseUrl = "https://github.com/mosmb/LibreGHub/releases/download/$Version"
         $sumsPath = Join-Path $stagingDir "SHA256SUMS.txt"
         Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath -UseBasicParsing
+        $verifyChecksums = $true
         $hashes = Get-ExpectedHashes -ChecksumFile $sumsPath
 
         foreach ($bin in $Binaries) {
@@ -139,7 +148,7 @@ try {
         }
     }
 
-    if ($hashes.Count -gt 0) {
+    if ($verifyChecksums) {
         foreach ($bin in $Binaries) {
             if (-not $hashes.ContainsKey($bin)) {
                 throw "Checksum entry for $bin missing from SHA256SUMS.txt"

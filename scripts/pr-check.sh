@@ -442,7 +442,7 @@ if desktop_kv["Type"] != "Application":
 
 ps1_path = pathlib.Path("packaging/windows/install.ps1")
 ps1_text = ps1_path.read_text(encoding="utf-8")
-if re.search(r"\b(?:Invoke-Expression|iex)\b", ps1_text):
+if re.search(r"\b(?:Invoke-Expression|iex)\b", ps1_text, re.IGNORECASE):
     sys.exit(f"FAIL: {ps1_path}: forbidden Invoke-Expression/iex usage")
 for req_param in ("-LocalDir", "-Uninstall"):
     if req_param.lstrip("-") not in ps1_text:
