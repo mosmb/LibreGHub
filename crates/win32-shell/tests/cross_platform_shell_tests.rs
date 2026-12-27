@@ -3,11 +3,13 @@
 use std::path::Path;
 
 use win32_shell::linux_x11::{
-    decode_event, encode_change_property, encode_create_gc, encode_create_window,
-    encode_destroy_window, encode_free_gc, encode_get_property, encode_intern_atom,
-    encode_map_window, encode_put_image_chunks, encode_setup_request, encode_unmap_window,
-    encode_wm_normal_hints_min_size, pack_bgra_cropped, parse_display, parse_proc_statm_rss_mb,
-    parse_proc_status_vmrss_mb, parse_setup_reply_body, parse_xauthority, pop_matching_reply,
+    compute_hidraw_topology_signature, decode_event, decode_sway_ipc_reply, encode_change_property,
+    encode_create_gc, encode_create_window, encode_destroy_window, encode_free_gc,
+    encode_get_property, encode_intern_atom, encode_map_window, encode_put_image_chunks,
+    encode_setup_request, encode_sway_ipc_get_tree, encode_unmap_window,
+    encode_wm_normal_hints_min_size, pack_bgra_cropped, parse_display,
+    parse_hyprland_active_window_json, parse_proc_statm_rss_mb, parse_proc_status_vmrss_mb,
+    parse_setup_reply_body, parse_sway_tree_focused_app, parse_xauthority, pop_matching_reply,
     select_mit_magic_cookie, try_take_packet, x11_keycode_to_vk, DisplayTarget, X11Event,
     X11Packet, XidAllocator, ATOM_ATOM, ATOM_CARDINAL, ATOM_WM_NORMAL_HINTS, ATOM_WM_SIZE_HINTS,
     XAUTH_FAMILY_LOCAL, XAUTH_FAMILY_WILD, XAUTH_MIT_MAGIC_COOKIE,
@@ -15,12 +17,13 @@ use win32_shell::linux_x11::{
 use win32_shell::login_startup::{
     escape_desktop_exec_arg, is_valid_desktop_entry, is_valid_launch_agent_plist,
     launch_agent_plist_path, render_desktop_entry, render_launch_agent_plist,
-    xdg_autostart_desktop_path, xml_escape,
+    render_linux_systemd_daemon_unit, render_macos_daemon_launch_agent_plist,
+    xdg_autostart_desktop_path, xml_escape, LAUNCH_AGENT_DAEMON_LABEL,
 };
 use win32_shell::text_raster::{measure_text_width, rasterize_text_cmd, rasterize_text_commands};
 use win32_shell::{
-    query_start_at_login, query_start_with_windows, FrameBuffer, ShellColor, ShellRect, TextAlign,
-    TextDrawCmd,
+    query_start_at_login, query_start_with_windows, send_desktop_notification, FrameBuffer,
+    ShellColor, ShellRect, TextAlign, TextDrawCmd,
 };
 
 fn count_non_bg(fb: &FrameBuffer, bg: ShellColor) -> usize {
@@ -586,4 +589,122 @@ fn live_platform_memory_and_startup_alias() {
         );
     }
     assert_eq!(query_start_at_login(), query_start_with_windows());
+}
+
+#[test]
+fn linux_hidraw_topology_signature_filters_logitech_and_detects_changes() {
+    let mouse = (
+        "hidraw2".to_string(),
+        "DRIVER=hid-generic\nHID_ID=0003:0000046d:0000c547\nHID_UNIQ=abc123\n".to_string(),
+    );
+    let keyboard = (
+        "hidraw0".to_string(),
+        "HID_ID=0003:0000046D:0000C548\n".to_string(),
+    );
+    let other = (
+        "hidraw1".to_string(),
+        "HID_ID=0003:00001234:00005678\n".to_string(),
+    );
+
+    let sig_a =
+        compute_hidraw_topology_signature(&[mouse.clone(), other.clone(), keyboard.clone()]);
+    let sig_b = compute_hidraw_topology_signature(&[keyboard.clone(), mouse, other.clone()]);
+    assert_eq!(sig_a, sig_b);
+    assert_eq!(
+        sig_a,
+        "hidraw0:0003:0000046D:0000C548\nhidraw2:0003:0000046D:0000C547:abc123"
+    );
+
+    let sig_unplugged = compute_hidraw_topology_signature(&[keyboard, other]);
+    assert_ne!(sig_a, sig_unplugged);
+    assert!(compute_hidraw_topology_signature(&[]).is_empty());
+}
+
+#[test]
+fn wayland_hyprland_and_sway_ipc_parsers() {
+    assert_eq!(
+        parse_hyprland_active_window_json(
+            r#"{"address":"0x123","title":"Match \"1\"","class":"CS2","initialClass":"steam"}"#
+        ),
+        Some("cs2".to_string())
+    );
+    assert_eq!(
+        parse_hyprland_active_window_json(r#"{"class":"","initialClass":"Steam"}"#),
+        Some("steam".to_string())
+    );
+    assert_eq!(parse_hyprland_active_window_json("{}"), None);
+    assert_eq!(parse_hyprland_active_window_json("{broken"), None);
+
+    let req = encode_sway_ipc_get_tree();
+    assert_eq!(&req[..6], b"i3-ipc");
+    assert_eq!(u32::from_le_bytes([req[6], req[7], req[8], req[9]]), 0);
+    assert_eq!(u32::from_le_bytes([req[10], req[11], req[12], req[13]]), 4);
+
+    let sway_json = r#"{
+        "type": "root",
+        "nodes": [{
+            "type": "workspace",
+            "focused": false,
+            "floating_nodes": [{
+                "type": "floating_con",
+                "focused": true,
+                "app_id": "Code"
+            }]
+        }]
+    }"#;
+    let mut frame = Vec::from(&b"i3-ipc"[..]);
+    frame.extend_from_slice(&(sway_json.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&4u32.to_le_bytes());
+    frame.extend_from_slice(sway_json.as_bytes());
+    let payload = decode_sway_ipc_reply(&frame).expect("valid sway frame");
+    assert_eq!(
+        parse_sway_tree_focused_app(std::str::from_utf8(payload).unwrap()),
+        Some("code".to_string())
+    );
+
+    let xwayland_json = r#"{
+        "nodes": [{
+            "focused": true,
+            "app_id": null,
+            "window_properties": { "class": "Lutris" }
+        }]
+    }"#;
+    assert_eq!(
+        parse_sway_tree_focused_app(xwayland_json),
+        Some("lutris".to_string())
+    );
+
+    let mut wrong_type = frame.clone();
+    wrong_type[10] = 1;
+    assert_eq!(decode_sway_ipc_reply(&wrong_type), None);
+    assert_eq!(decode_sway_ipc_reply(&frame[..10]), None);
+    assert_eq!(decode_sway_ipc_reply(b"not-ipc-frame-00"), None);
+}
+
+#[test]
+fn daemon_startup_generators_render_systemd_and_launch_agent() {
+    let unit = render_linux_systemd_daemon_unit("/opt/Libre GHub/libreghub%1").unwrap();
+    assert!(unit.contains("[Unit]"));
+    assert!(unit.contains("[Service]"));
+    assert!(unit.contains("ExecStart=\"/opt/Libre GHub/libreghub%%1\" --daemon"));
+    assert!(unit.contains("Restart=on-failure"));
+    assert!(unit.contains("WantedBy=default.target"));
+    assert!(render_linux_systemd_daemon_unit("relative/libreghub").is_err());
+    assert!(render_linux_systemd_daemon_unit("/opt/bad\nbin").is_err());
+
+    let plist = render_macos_daemon_launch_agent_plist(
+        "/Applications/Libre G&Hub.app/Contents/MacOS/libreghub",
+    )
+    .unwrap();
+    assert!(plist.contains(&format!("<string>{LAUNCH_AGENT_DAEMON_LABEL}</string>")));
+    assert!(plist.contains("Libre G&amp;Hub.app"));
+    assert!(plist.contains("<string>--daemon</string>"));
+    assert!(plist.contains("<key>KeepAlive</key>"));
+    assert!(plist.contains("<string>Background</string>"));
+    assert!(render_macos_daemon_launch_agent_plist("").is_err());
+}
+
+#[test]
+fn desktop_notification_rejects_empty_body() {
+    assert!(send_desktop_notification("LibreGHub", "   \n\t  ").is_err());
 }

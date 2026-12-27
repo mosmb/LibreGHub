@@ -146,3 +146,81 @@ pub fn query_start_with_windows() -> bool {
 pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
     set_start_at_login(enabled)
 }
+
+/// Sends a native OS desktop notification without shell interpolation.
+pub fn send_desktop_notification(title: &str, body: &str) -> Result<(), String> {
+    let clean_title = sanitize_notification_text(title);
+    let clean_body = sanitize_notification_text(body);
+    if clean_body.is_empty() {
+        return Err("Notification body must not be empty.".to_string());
+    }
+    let effective_title = if clean_title.is_empty() {
+        "LibreGHub"
+    } else {
+        clean_title.as_str()
+    };
+
+    #[cfg(windows)]
+    {
+        crate::win32_gui::send_win32_notification(effective_title, &clean_body)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_cocoa::send_macos_notification(effective_title, &clean_body)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_x11::send_linux_notification(effective_title, &clean_body)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (effective_title, clean_body);
+        Err("Desktop notifications are unavailable on this platform.".to_string())
+    }
+}
+
+/// Queries the normalized lowercase basename of the current foreground process.
+#[must_use]
+pub fn query_foreground_process_name() -> Option<String> {
+    #[cfg(windows)]
+    {
+        crate::win32_gui::query_win32_foreground_process()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_cocoa::query_macos_foreground_process()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_x11::query_linux_foreground_process()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Returns a deterministic snapshot signature of attached Logitech USB HID devices.
+#[must_use]
+pub fn query_usb_topology_signature() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_cocoa::query_macos_hid_topology_signature()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_x11::query_linux_hid_topology_signature()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+fn sanitize_notification_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}

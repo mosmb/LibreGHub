@@ -43,6 +43,7 @@ type WinEventProc = unsafe extern "system" fn(Hwineventhook, Dword, Hwnd, i32, i
 
 thread_local! {
     static FOREGROUND_NOTIFY_HWND: Cell<Hwnd> = const { Cell::new(0) };
+    static ACTIVE_TRAY_HWND: Cell<Hwnd> = const { Cell::new(0) };
 }
 
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
@@ -99,6 +100,8 @@ const NIM_DELETE: Dword = 0x0000_0002;
 const NIF_MESSAGE: u32 = 0x0000_0001;
 const NIF_ICON: u32 = 0x0000_0002;
 const NIF_TIP: u32 = 0x0000_0004;
+const NIF_INFO: u32 = 0x0000_0010;
+const NIIF_WARNING: Dword = 0x0000_0002;
 
 const MF_STRING: u32 = 0x0000_0000;
 const MF_CHECKED: u32 = 0x0000_0008;
@@ -876,6 +879,11 @@ impl Drop for ShellRuntime<'_> {
             unsafe {
                 Shell_NotifyIconW(NIM_DELETE, &nid);
             }
+            ACTIVE_TRAY_HWND.with(|cell| {
+                if cell.get() == self.tray_hwnd {
+                    cell.set(0);
+                }
+            });
             self.tray_active = false;
         }
         if self.main_hwnd != 0 {
@@ -2229,6 +2237,9 @@ pub(crate) fn run_win32_shell(
     let tray_ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
     runtime.tray_hwnd = main_hwnd;
     runtime.tray_active = tray_ok != 0;
+    if runtime.tray_active {
+        ACTIVE_TRAY_HWND.with(|cell| cell.set(main_hwnd));
+    }
     if let Some(st) = runtime.state() {
         st.tray_active.set(runtime.tray_active);
         sync_tray_badge(st);
@@ -2376,4 +2387,36 @@ pub(crate) fn is_reduced_motion_enabled() -> bool {
         )
     };
     ok != 0 && enabled == 0
+}
+
+/// Queries the normalized lowercase basename of the current Windows foreground process.
+pub(crate) fn query_win32_foreground_process() -> Option<String> {
+    // SAFETY: GetForegroundWindow has no preconditions and returns 0 when none is active.
+    let hwnd = unsafe { GetForegroundWindow() };
+    resolve_foreground_process(hwnd)
+}
+
+/// Displays a native low-battery warning balloon on the active Windows System Tray icon.
+pub(crate) fn send_win32_notification(title: &str, body: &str) -> Result<(), String> {
+    let hwnd = ACTIVE_TRAY_HWND.with(Cell::get);
+    if hwnd == 0 {
+        return Err("No active Windows tray icon to display notification balloon.".to_string());
+    }
+    // SAFETY: NotifyIconDataW is plain-old-data and zero is a valid initial state.
+    let mut nid: NotifyIconDataW = unsafe { zeroed() };
+    nid.cb_size = size_of::<NotifyIconDataW>() as Dword;
+    nid.h_wnd = hwnd;
+    nid.u_id = TRAY_ICON_ID;
+    nid.u_flags = NIF_INFO;
+    nid.dw_info_flags = NIIF_WARNING;
+    write_utf16_fixed(&mut nid.sz_info_title, title);
+    write_utf16_fixed(&mut nid.sz_info, body);
+
+    // SAFETY: `hwnd` owns the registered tray icon and `nid` stays live for the call.
+    let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+    if ok == 0 {
+        Err("Shell_NotifyIconW(NIM_MODIFY, NIF_INFO) failed.".to_string())
+    } else {
+        Ok(())
+    }
 }
