@@ -182,7 +182,7 @@ fn login_startup_xdg_desktop_round_trip_and_validation() {
     );
     assert_eq!(
         escape_desktop_exec_arg("/opt/a b\"c`d\\e").unwrap(),
-        "\"/opt/a b\\\\\"c\\\\`d\\\\\\e\""
+        "\"/opt/a b\\\\\"c\\\\`d\\\\\\\\e\""
     );
     assert!(escape_desktop_exec_arg("bad\x00path").is_err());
 
