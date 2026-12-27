@@ -851,6 +851,8 @@ def strip_rust_comments_and_strings(text: str) -> str:
 # except crates/hid-windows/src/win32_ffi.rs and crates/win32-shell/src/win32_gui.rs.
 unsafe_allowed_files = {
     pathlib.Path("crates/hid-windows/src/win32_ffi.rs"),
+    pathlib.Path("crates/hid-windows/src/linux_hidraw.rs"),
+    pathlib.Path("crates/hid-windows/src/macos_iokit.rs"),
     pathlib.Path("crates/win32-shell/src/win32_gui.rs"),
 }
 forbidden_dfu_patterns = [
@@ -941,6 +943,10 @@ PY
   if rustup target list --installed 2>/dev/null | grep -qx "x86_64-pc-windows-gnu"; then
     echo "Checking Windows cross-compile target (x86_64-pc-windows-gnu)."
     cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings
+  fi
+  if rustup target list --installed 2>/dev/null | grep -qx "x86_64-unknown-linux-musl"; then
+    echo "Checking Linux musl cross-compile target (x86_64-unknown-linux-musl)."
+    cargo clippy --target x86_64-unknown-linux-musl --workspace --all-targets -- -D warnings
   fi
   echo "OK: Cargo checks passed."
 else
