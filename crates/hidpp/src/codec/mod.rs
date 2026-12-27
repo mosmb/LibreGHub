@@ -1,10 +1,12 @@
 //! HID++ 2.0 feature request/response codecs.
 
+pub mod auto_power_off;
 pub mod battery;
 pub mod controls;
 pub mod device_info;
 pub mod device_name;
 pub mod dpi;
+pub mod equalizer;
 pub mod lighting;
 pub mod onboard_profiles;
 pub mod per_key_lighting;

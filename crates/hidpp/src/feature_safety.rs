@@ -34,15 +34,20 @@ impl FeatureSafetyPolicy {
                 | FeatureId::PER_KEY_LIGHTING
                 | FeatureId::ONBOARD_PROFILES
                 | FeatureId::SIDETONE
+                | FeatureId::EQUALIZER
         )
     }
 
     /// Returns `true` when the feature ID is explicitly allow-listed for writing.
+    ///
+    /// `ADC_MEASUREMENT` (`0x1F20`) writes are additionally version-gated to `version >= 2`
+    /// inside `DeviceSession::set_auto_power_off` so v0/v1 firmware fails closed with zero TX.
     #[must_use]
     pub const fn is_writable(id: FeatureId) -> bool {
         matches!(
             id,
             FeatureId::REPROG_CONTROLS_V4
+                | FeatureId::ADC_MEASUREMENT
                 | FeatureId::ADJUSTABLE_DPI
                 | FeatureId::EXTENDED_ADJUSTABLE_DPI
                 | FeatureId::REPORT_RATE
@@ -52,6 +57,7 @@ impl FeatureSafetyPolicy {
                 | FeatureId::PER_KEY_LIGHTING
                 | FeatureId::ONBOARD_PROFILES
                 | FeatureId::SIDETONE
+                | FeatureId::EQUALIZER
         )
     }
 

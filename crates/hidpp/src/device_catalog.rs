@@ -845,9 +845,9 @@ impl DeviceCatalog {
         }
     }
 
-    /// Logitech G PRO X gaming headset (native USB HID status and sidetone where supported).
+    /// Logitech G PRO X gaming headset (native USB HID status, sidetone, EQ, and auto-off where supported).
     ///
-    /// Software EQ and Blue VO!CE remain V2 scope.
+    /// Blue VO!CE and software APO microphone effects remain V2 scope.
     #[must_use]
     pub fn g_pro_x_headset() -> DeviceInfo {
         DeviceInfo {
@@ -861,6 +861,8 @@ impl DeviceCatalog {
             capabilities: vec![
                 DeviceCapability::BatteryStatus,
                 DeviceCapability::HeadsetSidetone,
+                DeviceCapability::HeadsetEqualizer,
+                DeviceCapability::HeadsetAutoPowerOff,
             ],
             read_only_reason: None,
         }
@@ -884,6 +886,8 @@ impl DeviceCatalog {
             capabilities: vec![
                 DeviceCapability::BatteryStatus,
                 DeviceCapability::HeadsetSidetone,
+                DeviceCapability::HeadsetEqualizer,
+                DeviceCapability::HeadsetAutoPowerOff,
                 DeviceCapability::RgbLighting,
             ],
             read_only_reason: None,
@@ -904,6 +908,8 @@ impl DeviceCatalog {
             capabilities: vec![
                 DeviceCapability::BatteryStatus,
                 DeviceCapability::HeadsetSidetone,
+                DeviceCapability::HeadsetEqualizer,
+                DeviceCapability::HeadsetAutoPowerOff,
             ],
             read_only_reason: None,
         }
@@ -923,6 +929,8 @@ impl DeviceCatalog {
             capabilities: vec![
                 DeviceCapability::BatteryStatus,
                 DeviceCapability::HeadsetSidetone,
+                DeviceCapability::HeadsetEqualizer,
+                DeviceCapability::HeadsetAutoPowerOff,
                 DeviceCapability::RgbLighting,
             ],
             read_only_reason: None,

@@ -2,12 +2,13 @@
 
 use core_designsystem::DesignTheme;
 use domain::{
-    ButtonMapping, DeviceCapability, DeviceInfo, DeviceKind, DomainError, DpiConfig, DpiStage,
-    LightingConfig, LightingEffect, OnboardProfile, PerKeyPreset, PollingRate, RgbColor,
+    AutoPowerOffTimeout, ButtonMapping, DeviceCapability, DeviceInfo, DeviceKind, DomainError,
+    DpiConfig, DpiStage, HeadsetEqConfig, HeadsetEqPreset, LiftOffDistance, LightingConfig,
+    LightingEffect, OnboardProfile, PerKeyPreset, PollingRate, ProfileBackup, RgbColor,
     SidetoneLevel,
 };
 
-use crate::{BannerSeverity, CommitBarState, SafetyBanner, V2ScopeNotice};
+use crate::{BackupHistoryViewState, BannerSeverity, CommitBarState, SafetyBanner, V2ScopeNotice};
 
 /// Editable presentation state backing the Workbench device controls pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,14 @@ pub struct ControlPanelState {
     pub supports_onboard_profiles: bool,
     /// Whether the device declares DPI configuration support.
     pub supports_dpi: bool,
+    /// Whether `0x2202` advertises independent X/Y DPI axes.
+    pub supports_independent_xy: bool,
+    /// Whether `0x2202` advertises sensor lift-off distance (`LOD`) tuning.
+    pub supports_lod: bool,
+    /// Whether independent X/Y DPI editing is currently enabled in the UI.
+    pub independent_xy_enabled: bool,
+    /// Active sensor lift-off distance preset when supported.
+    pub lod: Option<LiftOffDistance>,
     /// Whether the device declares polling rate configuration support.
     pub supports_polling_rate: bool,
     /// Whether `2 kHz`–`8 kHz` polling rates are supported by the device.
@@ -46,6 +55,18 @@ pub struct ControlPanelState {
     pub per_key_preset: PerKeyPreset,
     /// Whether the device declares native USB HID headset sidetone support.
     pub supports_sidetone: bool,
+    /// Whether the device declares hardware headset equalizer support (`0x8310`).
+    pub supports_headset_eq: bool,
+    /// Active hardware headset equalizer configuration when hydrated.
+    pub headset_eq: Option<HeadsetEqConfig>,
+    /// Currently selected built-in headset EQ preset, if matching one.
+    pub headset_eq_preset: Option<HeadsetEqPreset>,
+    /// Whether the device declares auto-power-off timeout support (`0x1F20` v2+).
+    pub supports_auto_power_off: bool,
+    /// Active headset auto-power-off timeout when hydrated.
+    pub auto_power_off: Option<AutoPowerOffTimeout>,
+    /// Available onboard profile backup history and restore gate.
+    pub backup_history: BackupHistoryViewState,
     /// Whether hardware writes are fail-closed into read-only mode.
     pub is_read_only: bool,
     /// Reason describing why writes are locked in read-only mode.
@@ -63,10 +84,13 @@ pub struct ControlPanelState {
     committed_slots: Vec<OnboardProfile>,
     committed_active_slot: u8,
     committed_dpi: Option<DpiConfig>,
+    committed_lod: Option<LiftOffDistance>,
     committed_polling_rate: Option<PollingRate>,
     committed_lighting: Vec<LightingConfig>,
     committed_button_mappings: Vec<ButtonMapping>,
     committed_sidetone: Option<SidetoneLevel>,
+    committed_headset_eq: Option<HeadsetEqConfig>,
+    committed_auto_power_off: Option<AutoPowerOffTimeout>,
 }
 
 impl ControlPanelState {
@@ -87,6 +111,8 @@ impl ControlPanelState {
         let supports_rgb_lighting = info.supports(DeviceCapability::RgbLighting);
         let supports_per_key_rgb = info.supports(DeviceCapability::PerKeyRgb);
         let supports_sidetone = info.supports(DeviceCapability::HeadsetSidetone);
+        let supports_headset_eq = info.supports(DeviceCapability::HeadsetEqualizer);
+        let supports_auto_power_off = info.supports(DeviceCapability::HeadsetAutoPowerOff);
         let effective_reason = read_only_reason.or_else(|| info.read_only_reason.clone());
         let is_read_only = effective_reason.is_some();
 
@@ -123,10 +149,13 @@ impl ControlPanelState {
             committed_slots: slots.clone(),
             committed_active_slot: resolved_slot_index,
             committed_dpi: dpi.clone(),
+            committed_lod: None,
             committed_polling_rate: polling_rate,
             committed_lighting: lighting.clone(),
             committed_button_mappings: button_mappings.clone(),
             committed_sidetone: sidetone,
+            committed_headset_eq: None,
+            committed_auto_power_off: None,
             slots,
             active_slot: resolved_slot_index,
             dpi,
@@ -136,12 +165,26 @@ impl ControlPanelState {
             sidetone,
             supports_onboard_profiles,
             supports_dpi,
+            supports_independent_xy: false,
+            supports_lod: false,
+            independent_xy_enabled: false,
+            lod: None,
             supports_polling_rate,
             high_speed_polling_supported,
             supports_rgb_lighting,
             supports_per_key_rgb,
             per_key_preset: PerKeyPreset::Off,
             supports_sidetone,
+            supports_headset_eq,
+            headset_eq: None,
+            headset_eq_preset: None,
+            supports_auto_power_off,
+            auto_power_off: None,
+            backup_history: BackupHistoryViewState {
+                entries: Vec::new(),
+                can_restore: !is_read_only && supports_onboard_profiles,
+                status_message: None,
+            },
             is_read_only,
             read_only_reason: effective_reason,
             is_dirty: false,
@@ -193,8 +236,160 @@ impl ControlPanelState {
         let reason = reason.into();
         self.is_read_only = true;
         self.read_only_reason = Some(reason.clone());
+        self.backup_history.can_restore = false;
         self.safety_banner = Some(SafetyBanner::read_only(reason.clone(), theme));
         self.commit_bar = CommitBarState::WriteLocked { reason };
+    }
+
+    /// Hydrates discovered `0x2202` extended sensor capabilities and current LOD.
+    pub fn hydrate_extended_dpi(
+        &mut self,
+        supports_independent_y: bool,
+        supports_lod: bool,
+        lod: Option<LiftOffDistance>,
+    ) {
+        self.supports_independent_xy = supports_independent_y;
+        self.supports_lod = supports_lod;
+        self.lod = if supports_lod { lod } else { None };
+        self.committed_lod = self.lod;
+        if supports_independent_y {
+            self.independent_xy_enabled = self
+                .dpi
+                .as_ref()
+                .and_then(DpiConfig::current)
+                .is_some_and(|stage| stage.x != stage.y);
+        } else {
+            self.independent_xy_enabled = false;
+        }
+    }
+
+    /// Enables or disables independent X/Y DPI editing when writable and supported.
+    pub fn set_independent_xy_enabled(&mut self, enabled: bool) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if enabled && !self.supports_independent_xy {
+            return Err(DomainError::UnsupportedFeature(
+                "sensor does not advertise independent X/Y DPI".to_string(),
+            ));
+        }
+        self.independent_xy_enabled = enabled;
+        if !enabled {
+            if let Some(dpi) = self.dpi.clone() {
+                let mut changed = false;
+                let synced_stages: Vec<DpiStage> = dpi
+                    .stages
+                    .iter()
+                    .map(|stage| {
+                        if stage.x != stage.y {
+                            changed = true;
+                        }
+                        DpiStage {
+                            index: stage.index,
+                            x: stage.x,
+                            y: stage.x,
+                        }
+                    })
+                    .collect();
+                if changed {
+                    let updated = DpiConfig::new(dpi.active_stage, synced_stages)?;
+                    self.dpi = Some(updated.clone());
+                    if let Some(slot) = self.active_slot_mut() {
+                        slot.dpi = Some(updated);
+                    }
+                    self.recompute_dirty_state();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates sensor lift-off distance when writable and supported by `0x2202`.
+    pub fn set_lod(&mut self, lod: LiftOffDistance) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_lod {
+            return Err(DomainError::UnsupportedFeature(
+                "sensor does not advertise lift-off distance (LOD) control".to_string(),
+            ));
+        }
+        self.lod = Some(lod);
+        self.recompute_dirty_state();
+        Ok(())
+    }
+
+    /// Hydrates hardware headset equalizer state discovered from `0x8310`.
+    pub fn hydrate_headset_eq(&mut self, config: HeadsetEqConfig) {
+        self.supports_headset_eq = true;
+        self.headset_eq_preset = detect_eq_preset(&config);
+        self.headset_eq = Some(config.clone());
+        self.committed_headset_eq = Some(config);
+    }
+
+    /// Updates a single hardware EQ band gain when writable and supported.
+    pub fn set_headset_eq_band(&mut self, band_idx: usize, gain_db: i8) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_headset_eq {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support hardware headset EQ (0x8310)".to_string(),
+            ));
+        }
+        let eq = self.headset_eq.as_mut().ok_or_else(|| {
+            DomainError::UnsupportedFeature("headset EQ descriptor not hydrated".to_string())
+        })?;
+        eq.set_band(band_idx, gain_db)?;
+        self.headset_eq_preset = detect_eq_preset(eq);
+        if !self.supports_onboard_profiles {
+            self.committed_headset_eq = self.headset_eq.clone();
+        }
+        self.recompute_dirty_state();
+        Ok(())
+    }
+
+    /// Applies a deterministic preset curve to the hydrated hardware EQ configuration.
+    pub fn apply_headset_eq_preset(&mut self, preset: HeadsetEqPreset) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_headset_eq {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support hardware headset EQ (0x8310)".to_string(),
+            ));
+        }
+        let eq = self.headset_eq.as_mut().ok_or_else(|| {
+            DomainError::UnsupportedFeature("headset EQ descriptor not hydrated".to_string())
+        })?;
+        eq.apply_preset(preset);
+        self.headset_eq_preset = Some(preset);
+        if !self.supports_onboard_profiles {
+            self.committed_headset_eq = self.headset_eq.clone();
+        }
+        self.recompute_dirty_state();
+        Ok(())
+    }
+
+    /// Hydrates headset auto-power-off timeout discovered from `0x1F20` v2+.
+    pub fn hydrate_auto_power_off(&mut self, timeout: AutoPowerOffTimeout) {
+        self.supports_auto_power_off = true;
+        self.auto_power_off = Some(timeout);
+        self.committed_auto_power_off = Some(timeout);
+    }
+
+    /// Updates headset auto-power-off timeout when writable and supported (`0x1F20` v2+).
+    pub fn set_auto_power_off(&mut self, timeout: AutoPowerOffTimeout) -> Result<(), DomainError> {
+        self.ensure_writable()?;
+        if !self.supports_auto_power_off {
+            return Err(DomainError::UnsupportedFeature(
+                "device does not support auto-power-off (0x1F20 v2+)".to_string(),
+            ));
+        }
+        self.auto_power_off = Some(timeout);
+        if !self.supports_onboard_profiles {
+            self.committed_auto_power_off = Some(timeout);
+        }
+        self.recompute_dirty_state();
+        Ok(())
+    }
+
+    /// Replaces the displayed onboard backup history list.
+    pub fn set_backup_entries(&mut self, backups: Vec<ProfileBackup>) {
+        let can_restore = !self.is_read_only && self.supports_onboard_profiles;
+        self.backup_history = BackupHistoryViewState::from_backups(&backups, can_restore);
     }
 
     /// Switches the active onboard memory slot when writable.
@@ -404,11 +599,15 @@ impl ControlPanelState {
         self.slots.clone_from(&self.committed_slots);
         self.active_slot = self.committed_active_slot;
         self.dpi.clone_from(&self.committed_dpi);
+        self.lod = self.committed_lod;
         self.polling_rate = self.committed_polling_rate;
         self.lighting.clone_from(&self.committed_lighting);
         self.button_mappings
             .clone_from(&self.committed_button_mappings);
         self.sidetone = self.committed_sidetone;
+        self.headset_eq.clone_from(&self.committed_headset_eq);
+        self.headset_eq_preset = self.headset_eq.as_ref().and_then(detect_eq_preset);
+        self.auto_power_off = self.committed_auto_power_off;
         self.is_dirty = false;
         if self
             .safety_banner
@@ -446,11 +645,14 @@ impl ControlPanelState {
         self.committed_slots.clone_from(&self.slots);
         self.committed_active_slot = self.active_slot;
         self.committed_dpi.clone_from(&self.dpi);
+        self.committed_lod = self.lod;
         self.committed_polling_rate = self.polling_rate;
         self.committed_lighting.clone_from(&self.lighting);
         self.committed_button_mappings
             .clone_from(&self.button_mappings);
         self.committed_sidetone = self.sidetone;
+        self.committed_headset_eq.clone_from(&self.headset_eq);
+        self.committed_auto_power_off = self.auto_power_off;
         self.is_dirty = false;
         self.last_backup_label = Some(label.clone());
         if self
@@ -473,11 +675,14 @@ impl ControlPanelState {
         self.committed_slots.clone_from(&self.slots);
         self.committed_active_slot = self.active_slot;
         self.committed_dpi.clone_from(&self.dpi);
+        self.committed_lod = self.lod;
         self.committed_polling_rate = self.polling_rate;
         self.committed_lighting.clone_from(&self.lighting);
         self.committed_button_mappings
             .clone_from(&self.button_mappings);
         self.committed_sidetone = self.sidetone;
+        self.committed_headset_eq.clone_from(&self.headset_eq);
+        self.committed_auto_power_off = self.auto_power_off;
         self.is_dirty = false;
         self.commit_bar = self.resting_commit_bar();
     }
@@ -550,10 +755,13 @@ impl ControlPanelState {
         let dirty = self.slots != self.committed_slots
             || self.active_slot != self.committed_active_slot
             || self.dpi != self.committed_dpi
+            || self.lod != self.committed_lod
             || self.polling_rate != self.committed_polling_rate
             || self.lighting != self.committed_lighting
             || self.button_mappings != self.committed_button_mappings
-            || self.sidetone != self.committed_sidetone;
+            || self.sidetone != self.committed_sidetone
+            || self.headset_eq != self.committed_headset_eq
+            || self.auto_power_off != self.committed_auto_power_off;
 
         self.is_dirty = dirty && self.supports_onboard_profiles;
         self.commit_bar = if self.is_read_only {
@@ -587,12 +795,22 @@ impl Default for ControlPanelState {
             sidetone: None,
             supports_onboard_profiles: false,
             supports_dpi: false,
+            supports_independent_xy: false,
+            supports_lod: false,
+            independent_xy_enabled: false,
+            lod: None,
             supports_polling_rate: false,
             high_speed_polling_supported: false,
             supports_rgb_lighting: false,
             supports_per_key_rgb: false,
             per_key_preset: PerKeyPreset::Off,
             supports_sidetone: false,
+            supports_headset_eq: false,
+            headset_eq: None,
+            headset_eq_preset: None,
+            supports_auto_power_off: false,
+            auto_power_off: None,
+            backup_history: BackupHistoryViewState::default(),
             is_read_only: false,
             read_only_reason: None,
             is_dirty: false,
@@ -603,10 +821,19 @@ impl Default for ControlPanelState {
             committed_slots: Vec::new(),
             committed_active_slot: 0,
             committed_dpi: None,
+            committed_lod: None,
             committed_polling_rate: None,
             committed_lighting: Vec::new(),
             committed_button_mappings: Vec::new(),
             committed_sidetone: None,
+            committed_headset_eq: None,
+            committed_auto_power_off: None,
         }
     }
+}
+
+fn detect_eq_preset(config: &HeadsetEqConfig) -> Option<HeadsetEqPreset> {
+    HeadsetEqPreset::ALL
+        .into_iter()
+        .find(|preset| preset.gains_for(&config.info) == config.gains_db)
 }

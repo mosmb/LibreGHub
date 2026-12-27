@@ -11,7 +11,9 @@ pub mod json_parser;
 pub mod json_serializer;
 pub mod json_value;
 pub(crate) mod path_safety;
+pub mod platform_paths;
 pub mod profile_json;
+pub mod profile_transfer;
 
 pub use auto_switch_json::{deserialize_auto_switch_config, serialize_auto_switch_config};
 pub use file_auto_switch_store::FileAutoSwitchStore;
@@ -23,4 +25,13 @@ pub use in_memory_backup_store::InMemoryBackupStore;
 pub use json_parser::parse_json;
 pub use json_serializer::serialize_json;
 pub use json_value::JsonValue;
+pub use platform_paths::{
+    default_auto_switch_path, default_backups_dir, default_libreghub_data_dir,
+    default_profiles_export_dir, resolve_data_dir,
+};
 pub use profile_json::{backup_from_json, backup_to_json, profile_from_json, profile_to_json};
+pub use profile_transfer::{
+    export_profile_to_file, export_profile_to_json, import_profile_from_file,
+    import_profile_from_json, validate_backup_for_restore, MAX_PROFILE_TRANSFER_BYTES,
+    PROFILE_TRANSFER_SCHEMA,
+};

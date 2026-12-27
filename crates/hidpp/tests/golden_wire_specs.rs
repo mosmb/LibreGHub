@@ -1,11 +1,11 @@
 //! Golden wire-frame regression tests for verified Logitech HID++ 2.0 feature codecs.
 
 use domain::{
-    expand_key_group, format_key_code, parse_key_code, parse_key_selector, ButtonAction,
-    ButtonMapping, ChargingState, ConnectionMode, DeviceCapability, DeviceKind, DomainError,
-    DpiConfig, DpiStage, KeyLedColor, LightingConfig, LightingEffect, OnboardBackupStore,
-    OnboardProfile, PerKeyLightingFrame, PerKeyPreset, PollingRate, ProfileBackup, RgbColor,
-    SidetoneLevel, UsbId,
+    expand_key_group, format_key_code, parse_key_code, parse_key_selector, AutoPowerOffTimeout,
+    ButtonAction, ButtonMapping, ChargingState, ConnectionMode, DeviceCapability, DeviceKind,
+    DomainError, DpiConfig, DpiStage, HeadsetEqConfig, HeadsetEqInfo, HeadsetEqPreset, KeyLedColor,
+    LiftOffDistance, LightingConfig, LightingEffect, OnboardBackupStore, OnboardProfile,
+    PerKeyLightingFrame, PerKeyPreset, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UsbId,
 };
 use hidpp::codec::device_info::{
     decode_get_device_info, encode_get_device_info, TRANSPORT_BLE, TRANSPORT_BLUETOOTH,
@@ -39,7 +39,7 @@ use hidpp::codec::polling_rate::{
     encode_set_rate_8061,
 };
 use hidpp::codec::root::encode_get_feature_id;
-use hidpp::codec::{battery, controls, sidetone};
+use hidpp::codec::{auto_power_off, battery, controls, equalizer, sidetone};
 use hidpp::{
     DeviceCatalog, DeviceSession, FeatureId, FeatureSafetyPolicy, HidppPacket, MockTransport,
     ReportId,
@@ -71,11 +71,7 @@ impl OnboardBackupStore for NoopBackupStore {
 
 #[test]
 fn feature_safety_allows_read_only_identity_and_battery_features_never_write() {
-    for id in [
-        FeatureId::DEVICE_FW_VERSION,
-        FeatureId::BATTERY_VOLTAGE,
-        FeatureId::ADC_MEASUREMENT,
-    ] {
+    for id in [FeatureId::DEVICE_FW_VERSION, FeatureId::BATTERY_VOLTAGE] {
         assert!(
             FeatureSafetyPolicy::is_readable(id),
             "{id} must be readable"
@@ -83,6 +79,16 @@ fn feature_safety_allows_read_only_identity_and_battery_features_never_write() {
         assert!(
             !FeatureSafetyPolicy::is_writable(id),
             "{id} must NEVER be writable"
+        );
+    }
+    for id in [FeatureId::EQUALIZER, FeatureId::ADC_MEASUREMENT] {
+        assert!(
+            FeatureSafetyPolicy::is_readable(id),
+            "{id} must be readable"
+        );
+        assert!(
+            FeatureSafetyPolicy::is_writable(id),
+            "{id} must be writable (0x1F20 is version-gated to v2+ in DeviceSession)"
         );
     }
 }
@@ -1132,4 +1138,181 @@ fn per_key_8081_exact_20_byte_frames_and_optimal_packer() {
             Err(DomainError::Validation(_))
         ));
     }
+}
+
+#[test]
+fn equalizer_8310_golden_wire_layouts_and_bounds_validation() {
+    let dev = 0xFF;
+    let feat = 0x06;
+
+    // fn 0x00: getEqInfo
+    let info_req = equalizer::encode_get_eq_info(dev, feat).unwrap();
+    assert_eq!(info_req.report_id(), ReportId::Long);
+    assert_eq!(info_req.function_id(), 0x00);
+    assert_eq!(info_req.to_bytes().len(), 20);
+
+    // Zero raw_min/raw_max falls back to -db_range / +db_range.
+    let sym_info =
+        HidppPacket::new(ReportId::Long, dev, feat, 0x00, 0x0A, &[5, 12, 0, 0, 0]).unwrap();
+    let parsed_sym = equalizer::decode_eq_info(&sym_info).unwrap();
+    assert_eq!(parsed_sym.band_count, 5);
+    assert_eq!(parsed_sym.db_min, -12);
+    assert_eq!(parsed_sym.db_max, 12);
+
+    // Positive raw_min in 1..=24 is safely negated when db_range > 0.
+    let pos_min =
+        HidppPacket::new(ReportId::Long, dev, feat, 0x00, 0x0A, &[10, 12, 0, 12, 12]).unwrap();
+    let parsed_pos = equalizer::decode_eq_info(&pos_min).unwrap();
+    assert_eq!(parsed_pos.band_count, 10);
+    assert_eq!(parsed_pos.db_min, -12);
+    assert_eq!(parsed_pos.db_max, 12);
+
+    // Explicit signed negative raw_min (-10 = 0xF6) and asymmetric max (+8).
+    let neg_min = HidppPacket::new(
+        ReportId::Long,
+        dev,
+        feat,
+        0x00,
+        0x0A,
+        &[5, 12, 0, (-10i8) as u8, 8],
+    )
+    .unwrap();
+    let parsed_neg = equalizer::decode_eq_info(&neg_min).unwrap();
+    assert_eq!(parsed_neg.db_min, -10);
+    assert_eq!(parsed_neg.db_max, 8);
+
+    // Reject invalid band count (0 or 16) and invalid bounds (db_min >= db_max).
+    for bad in [
+        [0, 12, 0, 0, 0],
+        [16, 12, 0, 0, 0],
+        [5, 0, 0, 0, 0],
+        [5, 12, 0, 0, (-5i8) as u8],
+    ] {
+        let pkt = HidppPacket::new(ReportId::Long, dev, feat, 0x00, 0x0A, &bad).unwrap();
+        assert!(equalizer::decode_eq_info(&pkt).is_err(), "bad info {bad:?}");
+    }
+
+    // fn 0x01: multi-page frequencies (10 bands = page 0 of 7 + page 7 of 3).
+    let freqs_req = equalizer::encode_get_eq_frequencies(dev, feat, 7).unwrap();
+    assert_eq!(freqs_req.function_id(), 0x01);
+    assert_eq!(freqs_req.payload()[0], 7);
+    let page1_resp = HidppPacket::new(
+        ReportId::Long,
+        dev,
+        feat,
+        0x01,
+        0x0A,
+        &[
+            0, 0x00, 32, 0x00, 64, 0x00, 125, 0x00, 250, 0x01, 0xF4, 0x03, 0xE8, 0x07, 0xD0,
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        equalizer::decode_eq_frequencies(&page1_resp, 10).unwrap(),
+        vec![32, 64, 125, 250, 500, 1000, 2000]
+    );
+    let page2_resp = HidppPacket::new(
+        ReportId::Long,
+        dev,
+        feat,
+        0x01,
+        0x0A,
+        &[7, 0x0F, 0xA0, 0x1F, 0x40, 0x3E, 0x80],
+    )
+    .unwrap();
+    assert_eq!(
+        equalizer::decode_eq_frequencies(&page2_resp, 3).unwrap(),
+        vec![4000, 8000, 16000]
+    );
+
+    // fn 0x02 & fn 0x03: negative signed i8 gains and 0x02 write prefix.
+    let eq_info = HeadsetEqInfo::new(5, -12, 12, vec![64, 250, 1000, 4000, 16000]).unwrap();
+    let levels_req = equalizer::encode_get_eq_levels(dev, feat).unwrap();
+    assert_eq!(levels_req.function_id(), 0x02);
+    assert_eq!(levels_req.payload()[0], 0x00);
+
+    let levels_resp = HidppPacket::new(
+        ReportId::Long,
+        dev,
+        feat,
+        0x02,
+        0x0A,
+        &[(-6i8) as u8, (-1i8) as u8, 0, 4, 12],
+    )
+    .unwrap();
+    assert_eq!(
+        equalizer::decode_eq_levels(&levels_resp, &eq_info).unwrap(),
+        vec![-6, -1, 0, 4, 12]
+    );
+
+    let bad_levels_resp = HidppPacket::new(
+        ReportId::Long,
+        dev,
+        feat,
+        0x02,
+        0x0A,
+        &[(-13i8) as u8, 0, 0, 0, 0],
+    )
+    .unwrap();
+    assert!(matches!(
+        equalizer::decode_eq_levels(&bad_levels_resp, &eq_info),
+        Err(DomainError::Validation(_))
+    ));
+
+    let cfg = HeadsetEqConfig::new(eq_info.clone(), vec![-3, 0, 2, 5, -12]).unwrap();
+    let set_req = equalizer::encode_set_eq_levels(dev, feat, &cfg).unwrap();
+    assert_eq!(set_req.function_id(), 0x03);
+    assert_eq!(
+        &set_req.payload()[..6],
+        &[0x02, (-3i8) as u8, 0, 2, 5, (-12i8) as u8]
+    );
+
+    // Preset clamping respects tighter device bounds.
+    let tight = HeadsetEqInfo::new(5, -3, 3, vec![64, 250, 1000, 4000, 16000]).unwrap();
+    assert_eq!(
+        HeadsetEqPreset::BassBoost.gains_for(&tight),
+        vec![3, 3, 0, 0, 0]
+    );
+    assert_eq!(HeadsetEqPreset::Flat.gains_for(&tight), vec![0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn auto_power_off_1f20_v2_golden_wire_layouts() {
+    let dev = 0xFF;
+    let feat = 0x03;
+
+    let get_req = auto_power_off::encode_get_auto_power_off(dev, feat).unwrap();
+    assert_eq!(get_req.report_id(), ReportId::Long);
+    assert_eq!(get_req.function_id(), 0x01);
+
+    let get_resp = HidppPacket::new(ReportId::Long, dev, feat, 0x01, 0x0A, &[30]).unwrap();
+    let decoded = auto_power_off::decode_auto_power_off(&get_resp).unwrap();
+    assert_eq!(decoded.as_minutes(), 30);
+    assert!(!decoded.is_disabled());
+    assert_eq!(decoded.to_string(), "30 min");
+
+    let set_req =
+        auto_power_off::encode_set_auto_power_off(dev, feat, AutoPowerOffTimeout::disabled())
+            .unwrap();
+    assert_eq!(set_req.report_id(), ReportId::Long);
+    assert_eq!(set_req.function_id(), 0x02);
+    assert_eq!(set_req.payload()[0], 0);
+    assert_eq!(AutoPowerOffTimeout::disabled().to_string(), "Never");
+}
+
+#[test]
+fn lift_off_distance_domain_round_trip() {
+    for (byte, label, expected) in [
+        (1, "low", LiftOffDistance::Low),
+        (2, "medium", LiftOffDistance::Medium),
+        (3, "high", LiftOffDistance::High),
+    ] {
+        assert_eq!(LiftOffDistance::from_wire_byte(byte).unwrap(), expected);
+        assert_eq!(expected.as_wire_byte(), byte);
+        assert_eq!(LiftOffDistance::parse(label).unwrap(), expected);
+        assert_eq!(expected.to_string(), label);
+    }
+    assert!(LiftOffDistance::from_wire_byte(0).is_err());
+    assert!(LiftOffDistance::from_wire_byte(4).is_err());
+    assert!(LiftOffDistance::parse("ultra").is_err());
 }
