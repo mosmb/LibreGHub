@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+# Replace InstallerSha256 with the SHA-256 of libreghub.exe from the release SHA256SUMS.txt before submitting to winget-pkgs.
+PackageIdentifier: mosmb.LibreGHub
+PackageVersion: 0.6.0
+InstallerType: portable
+Scope: user
+Commands:
+  - libreghub
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/mosmb/LibreGHub/releases/download/v0.6.0/libreghub.exe
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+ManifestType: installer
+ManifestVersion: 1.6.0

@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: mosmb.LibreGHub
+PackageVersion: 0.6.0
+PackageLocale: en-US
+Publisher: mosmb
+PublisherUrl: https://github.com/mosmb/LibreGHub
+PublisherSupportUrl: https://github.com/mosmb/LibreGHub/issues
+PackageName: LibreGHub
+PackageUrl: https://github.com/mosmb/LibreGHub
+License: MIT
+LicenseUrl: https://github.com/mosmb/LibreGHub/blob/main/LICENSE
+ShortDescription: Native Rust open-source alternative to Logitech G HUB over USB HID++ 2.0.
+Description: >-
+  LibreGHub configures Logitech G mice, keyboards, and headsets directly over USB HID++ 2.0
+  with onboard memory profiles, automatic pre-write backups, DPI and polling rate controls,
+  button remapping, macros, LIGHTSYNC and per-key RGB, headset EQ, and battery monitoring.
+  Local-first with no account, no cloud sync, no telemetry, and no firmware flashing.
+Tags:
+  - logitech
+  - gaming
+  - mouse
+  - keyboard
+  - headset
+  - hid
+  - rgb
+  - rust
+ReleaseNotesUrl: https://github.com/mosmb/LibreGHub/releases/tag/v0.6.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
