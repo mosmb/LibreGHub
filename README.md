@@ -7,26 +7,26 @@
 
 LibreGHub is an open-source, native Rust Logitech G HUB alternative for Windows, macOS, and Linux. It communicates directly with Logitech G mice, keyboards, and headsets over USB HID++ 2.0 to configure onboard memory profiles (with 1-click backup restore and portable JSON export/import), DPI stages (including HERO 2 independent X/Y and lift-off distance), polling rates up to 8 kHz, button remapping, macros, LIGHTSYNC & per-key `0x8081` RGB lighting, hardware headset EQ (`0x8310`), auto-power-off (`0x1F20` v2+), sidetone (`0x8300`), and battery status without an account, cloud sync, or telemetry.
 
-> **Project status:** LibreGHub is Pre-V1 and under active development. No official released binaries exist yet; the workspace cross-compiles locally to a standalone Windows GUI binary (`libreghub.exe`) and headless preview renderer (`--render-preview`) for verification prior to hardware testing on Windows 10/11.
+> **Project status:** LibreGHub is Pre-V1 (`v0.6.0`) and under active development. Release binaries for Windows x64, macOS ARM64, and Linux (`x86_64` / `aarch64`) are published on [GitHub Releases](https://github.com/mosmb/LibreGHub/releases). Protocol and UI flows are validated against raw-wire HID++ 2.0 virtual hardware tests (`21/21` scenarios); physical USB hardware verification across Windows, macOS, and Linux is ongoing.
 
 ## Why LibreGHub
 
-Many Logitech G users want direct control over hardware settings without running a heavy desktop suite, creating an account, or enabling analytics. LibreGHub targets a small, local-first Windows binary built around direct HID++ 2.0 communication.
+Many Logitech G users want direct control over hardware settings without running a heavy desktop suite, creating an account, or enabling analytics. LibreGHub targets small, local-first native binaries for Windows, macOS, and Linux built around direct HID++ 2.0 communication.
 
 | Attribute | LibreGHub | Logitech G HUB |
 | --- | --- | --- |
-| Implementation | Native Rust (planned) | Web-based desktop suite |
-| Idle memory usage | Design target: under 30 MB (not yet measured) | Varies by version and active modules |
+| Implementation | Native Rust (zero external crates) | Web-based desktop suite |
+| Idle memory usage | Design target: under 30 MB (not yet measured on real hardware) | Varies by version and active modules |
 | Account requirement | None | Optional for some features, prompted for others |
 | Cloud sync | None by design | Supported |
 | Telemetry | Zero by design | Included with opt-out settings |
-| Background services | Single app and optional system tray process (planned) | Multiple background services and updaters |
+| Background services | Single app, optional system tray, or headless `--daemon` | Multiple background services and updaters |
 | Device protocol | Direct USB HID++ 2.0 | Proprietary stack |
 | Firmware updates | Permanently excluded for hardware safety | Built in |
-| G HUB profile import | Planned read-only `settings.db` import | Native |
+| G HUB profile import | Read-only `settings.db` import | Native |
 | License | MIT open-source | Proprietary |
 
-All LibreGHub resource and latency figures are design targets, not measured benchmarks. Published measurements will appear after the Windows application compiles and runs against real hardware.
+All LibreGHub resource and latency figures are design targets, not measured benchmarks. Published measurements will appear after verification against real hardware.
 
 ## Feature roadmap
 
@@ -115,12 +115,12 @@ The Rust workspace separates UI, domain rules, persistence, and USB protocol cod
 
 ```mermaid
 flowchart LR
-    app["app (Workbench & libreghub.exe)"] --> ui["ui (view models)"]
+    app["app (Workbench, CLI, Probe & Daemon)"] --> ui["ui (view models)"]
     app --> ds["core-designsystem (tokens)"]
     app --> data["data (storage & settings.db import)"]
-    app --> hidwin["hid-windows (Win32 HID transport)"]
+    app --> hidwin["hid-windows (Win32 / IOKit / hidraw HID)"]
     app --> hidpp["hidpp (HID++ 2.0 protocol)"]
-    app --> win32["win32-shell (Win32 window & tray)"]
+    app --> win32["win32-shell (Win32 / AppKit / X11 shell)"]
     hidwin --> hidpp
     hidwin --> domain["domain (core types and rules)"]
     ui --> ds
@@ -200,7 +200,7 @@ Built-in presets use layout-independent physical HID keycodes (`off`, `fps`, `mo
 
 ### 1-Click Installation & Package Managers
 
-Manifests and installers live under `packaging/` for Windows, macOS, and Linux. Release SHA-256 values in Winget, Scoop, and Homebrew manifests must be updated from each GitHub release's `SHA256SUMS.txt` before publishing to external package repositories.
+Manifests and installers live under `packaging/` for Windows, macOS, and Linux, pinned to the `v0.6.0` release `SHA256SUMS.txt`.
 
 | Platform | Method | Command / Artifact |
 | --- | --- | --- |
@@ -208,7 +208,7 @@ Manifests and installers live under `packaging/` for Windows, macOS, and Linux. 
 | Windows | Scoop (manifest) | `packaging/scoop/libreghub.json` (`libreghub`, `libreghub-cli`, `libreghub-probe`) |
 | Windows | PowerShell (no admin) | `./packaging/windows/install.ps1` (supports `-LocalDir <dir>`, `-CreateShortcut`, `-Uninstall`) |
 | macOS | `.app` / `.dmg` | `./scripts/package-macos-app.sh <bin-dir> <out-dir> 0.6.0` (builds `LibreGHub-0.6.0-macos-arm64.dmg`) |
-| macOS / Linux | Homebrew (formula) | `packaging/homebrew/libreghub.rb` (`on_macos` / `on_linux`, arm & intel) |
+| macOS / Linux | Homebrew (formula) | `packaging/homebrew/libreghub.rb` (macOS ARM64, Linux x86_64 & ARM64) |
 | Linux | Debian `.deb` | `./scripts/package-linux-deb.sh <bin-dir> amd64 <out-dir> 0.6.0` (portable `ar` + `tar`, includes udev rules & `.desktop`) |
 | Linux | AppDir | `./scripts/package-linux-appdir.sh <bin-dir> <out-dir> 0.6.0` (ready for `appimagetool`) |
 | Linux | 1-click shell script | `./packaging/linux/install.sh` (supports `--local-dir <dir>`, `--with-systemd`, `--uninstall`) |
