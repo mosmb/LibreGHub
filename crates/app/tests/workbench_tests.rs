@@ -1697,3 +1697,198 @@ fn select_lod_preserves_unrelated_dirty_onboard_edits() {
     );
     assert!(!controller.active_device().unwrap().panel.is_dirty);
 }
+
+#[test]
+fn lot_d_workbench_button_macro_gamemode_fn_and_per_key_painter() {
+    let mut controller = WorkbenchController::new_mock();
+    let theme_path = std::env::temp_dir().join(format!(
+        "libreghub-wb-lot-d-themes-{}.json",
+        std::process::id()
+    ));
+    controller.set_per_key_theme_store(data::FilePerKeyThemeStore::new(&theme_path));
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+
+    let (_frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    let shift_pill = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SelectMouseActionPreset(
+                app::workbench::layout::ButtonActionPreset::DpiShift,
+            ) => Some(r.rect),
+            _ => None,
+        })
+        .expect("DPI Shift preset pill");
+    let add_key_a = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::AddMacroStep(domain::MacroStep::KeyDown(0x04)) => {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("+A macro step button");
+    let save_macro = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SaveMacroSector => Some(r.rect),
+            _ => None,
+        })
+        .expect("SAVE macro button");
+
+    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: shift_pill.x + shift_pill.w * 0.5,
+        y: shift_pill.y + shift_pill.h * 0.5,
+    });
+    assert!(controller
+        .active_device()
+        .unwrap()
+        .panel
+        .button_mappings
+        .iter()
+        .any(
+            |m| m.control_id == controller.selected_mouse_zone.control_id()
+                && m.action == domain::ButtonAction::DpiShift
+        ));
+    assert!(controller.active_device().unwrap().panel.is_dirty);
+
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: add_key_a.x + add_key_a.w * 0.5,
+        y: add_key_a.y + add_key_a.h * 0.5,
+    });
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: save_macro.x + save_macro.w * 0.5,
+        y: save_macro.y + save_macro.h * 0.5,
+    });
+    assert_eq!(
+        controller
+            .active_device()
+            .unwrap()
+            .panel
+            .backup_history
+            .status_message
+            .as_deref(),
+        Some("Macro saved to sector 6")
+    );
+
+    controller.select_device("g915-x-lightspeed-tkl");
+    let (_kb_frame, kb_hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    let win_toggle = kb_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::ToggleGameModeKey(0xE3) => Some(r.rect),
+            _ => None,
+        })
+        .expect("WIN KEY toggle");
+    let fn_toggle = kb_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::ToggleFnInversion => Some(r.rect),
+            _ => None,
+        })
+        .expect("FN LOCK toggle");
+    let paint_toggle = kb_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::TogglePerKeyPaintMode => Some(r.rect),
+            _ => None,
+        })
+        .expect("PAINT toggle");
+    let w_key_idx = app::workbench::layout::TKL_KEYS
+        .iter()
+        .position(|k| k.label == "W")
+        .expect("W key");
+    let w_rect = kb_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SelectTklKey(idx) if idx == w_key_idx => Some(r.rect),
+            _ => None,
+        })
+        .expect("W keycap rect");
+
+    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: win_toggle.x + win_toggle.w * 0.5,
+        y: win_toggle.y + win_toggle.h * 0.5,
+    });
+    assert!(controller
+        .active_device()
+        .unwrap()
+        .panel
+        .game_mode
+        .disabled_usages()
+        .contains(&0xE3));
+
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: fn_toggle.x + fn_toggle.w * 0.5,
+        y: fn_toggle.y + fn_toggle.h * 0.5,
+    });
+    assert!(controller
+        .active_device()
+        .unwrap()
+        .panel
+        .fn_inversion
+        .is_some_and(|s| s.inverted));
+
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: paint_toggle.x + paint_toggle.w * 0.5,
+        y: paint_toggle.y + paint_toggle.h * 0.5,
+    });
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: w_rect.x + w_rect.w * 0.5,
+        y: w_rect.y + w_rect.h * 0.5,
+    });
+    assert_eq!(
+        controller
+            .active_device()
+            .unwrap()
+            .panel
+            .per_key_painted
+            .len(),
+        1
+    );
+
+    let saved = controller
+        .save_current_per_key_theme("Painted Cyan".into())
+        .expect("persist custom theme");
+    assert_eq!(saved.name(), "Painted Cyan");
+    assert!(theme_path.is_file());
+
+    controller.lock_active_read_only("lot-d ro check");
+    controller.clear_mock_recorded_requests("g915-x-lightspeed-tkl");
+    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: win_toggle.x + win_toggle.w * 0.5,
+        y: win_toggle.y + win_toggle.h * 0.5,
+    });
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: fn_toggle.x + fn_toggle.w * 0.5,
+        y: fn_toggle.y + fn_toggle.h * 0.5,
+    });
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: w_rect.x + w_rect.w * 0.5,
+        y: w_rect.y + w_rect.h * 0.5,
+    });
+    assert!(controller
+        .mock_recorded_requests("g915-x-lightspeed-tkl")
+        .unwrap()
+        .is_empty());
+
+    let _ = fs::remove_file(&theme_path);
+}

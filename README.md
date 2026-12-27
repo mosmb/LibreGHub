@@ -37,8 +37,9 @@ LibreGHub ships in milestones. Features outside the V1 scope wait until the core
 | V1 | HID++ 2.0 protocol engine and mock transport | In repo | Verified codecs (`0x0003`, `0x0005`, `0x1000`/`0x1001`/`0x1004`/`0x1F20` v2+ auto-power-off, `0x2201`/`0x2202` X/Y DPI & LOD, `0x8060`/`0x8061`, `0x8070`/`0x8071` dynamic effect discovery, `0x8081` RAM-only per-key RGB, `0x8100` CRC-16 sector backup & format allow-list, `0x1B04`, `0x8300` sidetone, `0x8310` hardware EQ) and cross-platform native USB HID transport (Win32 / macOS IOKit / Linux `hidraw`); physical hardware smoke test pending |
 | V1 | DPI stages, independent X/Y, LOD & polling up to 8 kHz | In repo | `LINK X/Y` toggle, split Y slider, and `LOW/MED/HIGH` LOD pills for `0x2202` sensors |
 | V1 | Onboard memory profiles & backup restore | In repo | Automatic backup before every write, 1-click `Restore Latest`, and portable JSON export/import (`libreghub-profile-v1`) |
-| V1 | Button remapping and macros | In repo | Stored locally or in supported onboard slots |
-| V1 | LIGHTSYNC RGB lighting | In repo | `0x8070`/`0x8071` zones plus `0x8081` RAM-only per-key RGB presets (`OFF`, `FPS`, `MOBA`, `ARROWS`) in Workbench and CLI; hardware verification pending |
+| V1 | Button remapping and macros | In repo | Rich Workbench presets (mouse/media/DPI/profile/combos/disabled), inline macro step editor writing `macro_format_id == 1` sectors (`0x8100`) with pre-write backup, and `libreghub-cli set-button` |
+| V1 | Keyboard Game Mode & Fn inversion | In repo | `0x4521`/`0x4522` key blocking (`WIN`, `MENU`, `CAPS`, `INS`, `TAB`) and `0x40A0`/`0x40A2`/`0x40A3` Fn lock in Workbench, `libreghub-cli`, and read-only `libreghub-probe` |
+| V1 | LIGHTSYNC RGB lighting | In repo | `0x8070`/`0x8071` zones, `0x8081` RAM-only per-key RGB presets (`OFF`, `FPS`, `MOBA`, `ARROWS`), interactive TKL keycap paint mode, and saved custom themes (`per_key_themes.json`) |
 | V1 | Battery status readout | In repo | Wireless LIGHTSPEED and Bluetooth devices |
 | V1 | Hardware headset EQ (`0x8310`) & auto-power-off (`0x1F20` v2+) | In repo | Presets (`FLAT`, `BASS`, `FPS`, `VOICE`), signed dB band controls, `OFF`/`5m`/`15m`/`30m` timeouts; `0x1F20` v1 fails closed with 0 TX |
 | V1 | G HUB `settings.db` importer | In repo | Read-only local SQLite parser |
@@ -168,11 +169,20 @@ libreghub-cli --device mouse restore-backup --slot 1
 libreghub-cli --device mouse export-profile mouse-profile.json
 libreghub-cli --device mouse import-profile mouse-profile.json
 
-# 0x8081 per-key RGB presets and overrides
+# 0x8081 per-key RGB presets, overrides, and saved custom themes
 libreghub-cli set-keys --preset fps
 libreghub-cli set-keys --preset moba --accent "#FF3B5C" --base "#10121C" --brightness 80
-libreghub-cli set-keys WASD=#00FFAA ESC=#FF2244 --base "#101420"
-libreghub-cli set-keys ZQSD=#00FFAA 0x2C=#FFFFFF
+libreghub-cli set-keys WASD=#00FFAA ESC=#FF2244 --base "#101420" --save-theme "Arena"
+libreghub-cli list-themes --json
+libreghub-cli set-keys --theme "Arena"
+
+# Lot D: Onboard button bindings/macros (0x8100), Game Mode (0x4521/0x4522), Fn inversion (0x40A0..0x40A3)
+libreghub-cli --device mouse set-button g5 dpi-shift
+libreghub-cli --device mouse set-button g4 key:ctrl+c --macro "key:0x04,delay:50,key-up:0x04" --sector 6
+libreghub-cli --device keyboard set-gamemode --disable win,menu,caps
+libreghub-cli --device keyboard set-gamemode --enable-all
+libreghub-cli --device keyboard set-fn-inversion on
+libreghub-cli --device keyboard get-fn-inversion --json
 ```
 
 Built-in presets use layout-independent physical HID keycodes (`off`, `fps`, `moba`, `arrows`). Group aliases (`WASD`, `ZQSD`, `ARROWS`, `FKEYS`, `MODIFIERS`) and single key names or raw `0xNN` codes layer on top of any `--preset` or `--base` color (last assignment wins).
@@ -206,7 +216,7 @@ LibreGHub uses no GitHub Actions or paid CI minutes. Run all checks locally with
 ./scripts/pr-check.sh
 ```
 
-`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (host + Windows + Linux musl), `cargo test --workspace`, `libreghub-probe --self-test` (all 16 raw-wire virtual HID bus validation scenarios), and `libreghub-cli` `--mock list --json` / `--version` (`0.3.0`) checks.
+`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (host + Windows + Linux musl), `cargo test --workspace`, `libreghub-probe --self-test` (all 18 raw-wire virtual HID bus validation scenarios), and `libreghub-cli` `--mock list --json` / `--version` (`0.3.0`) checks.
 
 To run the raw-wire self-test directly (with optional machine-readable JSON):
 

@@ -6,16 +6,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use core_designsystem::{ColorPalette, DesignTheme};
 use data::{
     default_auto_switch_path, default_backups_dir, default_ghub_settings_db_path,
-    default_profiles_export_dir, export_profile_to_file, import_profile_from_file,
-    import_settings_db, import_settings_json, validate_backup_for_restore, FileAutoSwitchStore,
-    FileBackupStore, InMemoryAutoSwitchStore, InMemoryBackupStore,
+    default_per_key_themes_path, default_profiles_export_dir, export_profile_to_file,
+    import_profile_from_file, import_settings_db, import_settings_json,
+    validate_backup_for_restore, FileAutoSwitchStore, FileBackupStore, FilePerKeyThemeStore,
+    InMemoryAutoSwitchStore, InMemoryBackupStore,
 };
 use domain::{
     normalize_process_name, AppProfileRule, AutoPowerOffTimeout, AutoSwitchConfig, AutoSwitchStore,
-    BatteryStatus, ButtonAction, ButtonMapping, ChargingState, DeviceCapability, DeviceKind,
-    DomainError, DpiConfig, DpiStage, HeadsetEqConfig, ImportReport, ImportWarning,
-    LiftOffDistance, LightingConfig, LightingEffect, OnboardBackupStore, OnboardProfile,
-    PerKeyLightingFrame, PerKeyPreset, PollingRate, ProfileBackup, RgbColor, SidetoneLevel,
+    BatteryStatus, ButtonAction, ButtonMapping, ChargingState, CustomPerKeyTheme, DeviceCapability,
+    DeviceKind, DomainError, DpiConfig, DpiStage, GameModeConfig, HeadsetEqConfig, ImportReport,
+    ImportWarning, LiftOffDistance, LightingConfig, LightingEffect, MacroStep, OnboardBackupStore,
+    OnboardProfile, PerKeyLightingFrame, PerKeyPreset, PollingRate, ProfileBackup, RgbColor,
+    SidetoneLevel,
 };
 use hid_windows::{NativeHidTransport, VirtualHidTransport};
 use hidpp::{
@@ -39,7 +41,8 @@ use crate::backup_scope::DeviceIdScopedBackupStore;
 use crate::selftest::VirtualReceiverFirmware;
 use crate::workbench::canvas::to_shell_color;
 use crate::workbench::layout::{
-    default_tkl_key_index, hit_test, HitRegion, HitTarget, MouseZone, DPI_SLIDER_MAX, TKL_KEYS,
+    default_tkl_key_index, hit_test, tkl_control_to_hid_usage, HitRegion, HitTarget, MouseZone,
+    DPI_SLIDER_MAX, TKL_KEYS,
 };
 use crate::workbench::renderer;
 
@@ -191,6 +194,46 @@ impl DeviceBackend {
             Self::Mock(s) => s.set_button_mapping(mapping),
             Self::Live(s) => s.set_button_mapping(mapping),
             Self::Virtual(s) => s.set_button_mapping(mapping),
+        }
+    }
+
+    fn write_onboard_macro_sector(
+        &mut self,
+        sector: u16,
+        steps: &[MacroStep],
+        backup_store: &mut dyn OnboardBackupStore,
+        captured_at_epoch_secs: u64,
+    ) -> Result<ProfileBackup, DomainError> {
+        match self {
+            Self::Mock(s) => {
+                s.write_onboard_macro_sector(sector, steps, backup_store, captured_at_epoch_secs)
+            }
+            Self::Live(s) => {
+                s.write_onboard_macro_sector(sector, steps, backup_store, captured_at_epoch_secs)
+            }
+            Self::Virtual(s) => {
+                s.write_onboard_macro_sector(sector, steps, backup_store, captured_at_epoch_secs)
+            }
+        }
+    }
+
+    fn set_game_mode(&mut self, config: &GameModeConfig) -> Result<(), DomainError> {
+        match self {
+            Self::Mock(s) => s.set_game_mode(config),
+            Self::Live(s) => s.set_game_mode(config),
+            Self::Virtual(s) => s.set_game_mode(config),
+        }
+    }
+
+    fn set_fn_inversion(
+        &mut self,
+        inverted: bool,
+        host_index: Option<u8>,
+    ) -> Result<(), DomainError> {
+        match self {
+            Self::Mock(s) => s.set_fn_inversion(inverted, host_index),
+            Self::Live(s) => s.set_fn_inversion(inverted, host_index),
+            Self::Virtual(s) => s.set_fn_inversion(inverted, host_index),
         }
     }
 
@@ -356,6 +399,10 @@ pub struct WorkbenchController {
     pub profiles_export_dir: PathBuf,
     /// Backup storage enforcing pre-write snapshots.
     backup_store: Box<dyn OnboardBackupStore>,
+    /// Optional file-backed custom per-key RGB theme store.
+    per_key_theme_store: Option<FilePerKeyThemeStore>,
+    /// Cached custom per-key RGB themes loaded from storage or saved in-session.
+    custom_per_key_themes: Vec<CustomPerKeyTheme>,
     /// Last rendered hit regions for the main window.
     main_hits: Vec<HitRegion>,
     /// Last rendered hit regions for the tray popover.
@@ -393,6 +440,8 @@ impl WorkbenchController {
             pre_switch_baselines: Vec::new(),
             profiles_export_dir: default_profiles_export_dir(),
             backup_store: Box::new(InMemoryBackupStore::new()),
+            per_key_theme_store: None,
+            custom_per_key_themes: Vec::new(),
             main_hits: Vec::new(),
             popover_hits: Vec::new(),
             active_drag: None,
@@ -408,6 +457,8 @@ impl WorkbenchController {
         let backup_dir = default_backups_dir();
         let auto_switch_store = FileAutoSwitchStore::new(default_auto_switch_path());
         let auto_switch_config = auto_switch_store.load_config().unwrap_or_default();
+        let theme_store = FilePerKeyThemeStore::new(default_per_key_themes_path());
+        let custom_per_key_themes = theme_store.load_themes().unwrap_or_default();
         let default_import = default_ghub_settings_db_path().map_or_else(
             || r"%LOCALAPPDATA%\LGHUB\settings.db".to_string(),
             |p| p.display().to_string(),
@@ -435,6 +486,8 @@ impl WorkbenchController {
             pre_switch_baselines: Vec::new(),
             profiles_export_dir: default_profiles_export_dir(),
             backup_store: Box::new(FileBackupStore::new(backup_dir)),
+            per_key_theme_store: Some(theme_store),
+            custom_per_key_themes,
             main_hits: Vec::new(),
             popover_hits: Vec::new(),
             active_drag: None,
@@ -534,7 +587,7 @@ impl WorkbenchController {
                 55,
             ),
         ];
-        let kb_panel = ControlPanelState::from_device(
+        let mut kb_panel = ControlPanelState::from_device(
             &kb_info,
             kb_slots,
             0,
@@ -542,6 +595,24 @@ impl WorkbenchController {
             kb_session.read_only_reason().map(str::to_string),
             &self.theme,
         );
+        if kb_session
+            .features()
+            .index_of(FeatureId::DISABLE_KEYS_BY_USAGE)
+            .is_some()
+            || kb_session
+                .features()
+                .index_of(FeatureId::DISABLE_KEYS)
+                .is_some()
+        {
+            let initial_gm = kb_session
+                .read_game_mode()
+                .unwrap_or_else(|_| GameModeConfig::off());
+            kb_panel.hydrate_game_mode(initial_gm);
+        }
+        if let Ok(state) = kb_session.read_fn_inversion(None) {
+            kb_panel.hydrate_fn_inversion(state);
+        }
+        kb_panel.set_custom_themes(self.custom_per_key_themes.clone());
         let kb_summary = DeviceSummaryView::from_device(
             &kb_info,
             kb_battery,
@@ -636,6 +707,134 @@ impl WorkbenchController {
         let ids: Vec<String> = self.devices.iter().map(|d| d.summary.id.clone()).collect();
         for id in ids {
             self.refresh_backup_history(&id);
+        }
+    }
+
+    /// Configures a file-backed custom per-key RGB theme store and syncs loaded themes.
+    pub fn set_per_key_theme_store(&mut self, store: FilePerKeyThemeStore) {
+        let loaded = store.load_themes().unwrap_or_default();
+        self.per_key_theme_store = Some(store);
+        self.custom_per_key_themes = loaded.clone();
+        for dev in &mut self.devices {
+            if dev.panel.supports_per_key_rgb {
+                dev.panel.set_custom_themes(loaded.clone());
+            }
+        }
+    }
+
+    /// Saves the active keyboard's painted per-key RGB map as a named custom theme.
+    pub fn save_current_per_key_theme(
+        &mut self,
+        name: String,
+    ) -> Result<CustomPerKeyTheme, DomainError> {
+        let theme = {
+            let Some(dev) = self.active_device_mut() else {
+                return Err(DomainError::Validation("no active device selected".into()));
+            };
+            dev.panel.save_current_custom_theme(name)?
+        };
+        if let Some(store) = &mut self.per_key_theme_store {
+            store.upsert_theme(theme.clone())?;
+        }
+        if let Some(existing) = self
+            .custom_per_key_themes
+            .iter_mut()
+            .find(|item| item.name().eq_ignore_ascii_case(theme.name()))
+        {
+            *existing = theme.clone();
+        } else {
+            self.custom_per_key_themes.push(theme.clone());
+        }
+        let synced = self.custom_per_key_themes.clone();
+        for dev in &mut self.devices {
+            if dev.panel.supports_per_key_rgb {
+                dev.panel.set_custom_themes(synced.clone());
+            }
+        }
+        Ok(theme)
+    }
+
+    /// Applies a saved custom per-key RGB theme to the active keyboard (RAM-only `0x8081`).
+    pub fn apply_custom_per_key_theme(&mut self, name: &str) -> Result<(), DomainError> {
+        let theme = self.theme;
+        let Some(dev) = self.active_device_mut() else {
+            return Err(DomainError::Validation("no active device selected".into()));
+        };
+        let frame = dev.panel.apply_custom_theme(name)?;
+        if dev.backend.has_feature(FeatureId::PER_KEY_LIGHTING) {
+            if let Err(err) = dev.backend.set_per_key_lighting(&frame) {
+                dev.panel.safety_banner = Some(SafetyBanner {
+                    severity: BannerSeverity::Error,
+                    title: "Per-key theme apply failed".to_string(),
+                    detail: err.to_string(),
+                    accent_color: theme.colors.danger,
+                });
+                return Err(err);
+            }
+        }
+        if !dev.panel.is_read_only {
+            dev.panel.safety_banner = None;
+        }
+        Ok(())
+    }
+
+    /// Writes the active device's draft macro steps to its onboard macro sector with backup.
+    pub fn save_active_macro_sector(&mut self) -> Result<(), DomainError> {
+        let theme = self.theme;
+        let ts = now_epoch_secs();
+        let Some(selected_id) = self.selected_device_id.clone() else {
+            return Err(DomainError::Validation("no active device selected".into()));
+        };
+        let Some(dev) = self
+            .devices
+            .iter_mut()
+            .find(|d| d.summary.id == selected_id)
+        else {
+            return Err(DomainError::Validation("active device not found".into()));
+        };
+        if dev.panel.is_read_only {
+            return Err(DomainError::ReadOnlyMode {
+                reason: dev
+                    .panel
+                    .read_only_reason
+                    .clone()
+                    .unwrap_or_else(|| "device is locked in read-only mode".into()),
+            });
+        }
+        let sector = dev.panel.macro_sector;
+        let steps = dev.panel.macro_steps.clone();
+        let result = {
+            let mut scoped =
+                DeviceIdScopedBackupStore::new(self.backup_store.as_mut(), &selected_id);
+            dev.backend
+                .write_onboard_macro_sector(sector, &steps, &mut scoped, ts)
+        };
+        match result {
+            Ok(backup) => {
+                let label = format!(
+                    "macro-s{}-ts-{}.json",
+                    sector, backup.captured_at_epoch_secs
+                );
+                dev.panel.last_backup_label = Some(label);
+                if let Ok(list) = self.backup_store.list_backups(&selected_id) {
+                    dev.panel.set_backup_entries(list);
+                }
+                dev.panel.backup_history.status_message =
+                    Some(format!("Macro saved to sector {sector}"));
+                if !dev.panel.is_read_only {
+                    dev.panel.safety_banner = None;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                dev.panel.safety_banner = Some(SafetyBanner {
+                    severity: BannerSeverity::Error,
+                    title: "Macro write failed".to_string(),
+                    detail: err.to_string(),
+                    accent_color: theme.colors.danger,
+                });
+                Err(err)
+            }
         }
     }
 
@@ -1856,9 +2055,61 @@ impl WorkbenchController {
                 }
                 ShellAction::Redraw
             }
+            HitTarget::SelectMouseActionPreset(preset) => {
+                let control_id = self.selected_mouse_zone.control_id();
+                if let Some(dev) = self.active_device_mut() {
+                    let _ = dev.panel.set_button_mapping(ButtonMapping {
+                        control_id,
+                        action: preset.to_action(),
+                        diverted: false,
+                    });
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::AddMacroStep(step) => {
+                if let Some(dev) = self.active_device_mut() {
+                    let _ = dev.panel.add_macro_step(step);
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::ClearMacroSteps => {
+                if let Some(dev) = self.active_device_mut() {
+                    let _ = dev.panel.clear_macro_steps();
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SaveMacroSector => {
+                let _ = self.save_active_macro_sector();
+                ShellAction::Redraw
+            }
             HitTarget::SelectTklKey(idx) => {
                 if idx < TKL_KEYS.len() {
                     self.selected_key_index = idx;
+                    let theme = self.theme;
+                    let control_id = TKL_KEYS[idx].control_id;
+                    if let Some(dev) = self.active_device_mut() {
+                        if dev.panel.per_key_paint_mode
+                            && !dev.panel.is_read_only
+                            && dev.panel.supports_per_key_rgb
+                        {
+                            if let Some(usage) = tkl_control_to_hid_usage(control_id) {
+                                if let Ok(frame) = dev.panel.paint_key(usage) {
+                                    if dev.backend.has_feature(FeatureId::PER_KEY_LIGHTING) {
+                                        if let Err(err) = dev.backend.set_per_key_lighting(&frame) {
+                                            dev.panel.safety_banner = Some(SafetyBanner {
+                                                severity: BannerSeverity::Error,
+                                                title: "Per-key RGB paint failed".to_string(),
+                                                detail: err.to_string(),
+                                                accent_color: theme.colors.danger,
+                                            });
+                                        } else if !dev.panel.is_read_only {
+                                            dev.panel.safety_banner = None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 ShellAction::Redraw
             }
@@ -1946,23 +2197,128 @@ impl WorkbenchController {
                 }
                 ShellAction::Redraw
             }
+            HitTarget::TogglePerKeyPaintMode => {
+                if let Some(dev) = self.active_device_mut() {
+                    let next = !dev.panel.per_key_paint_mode;
+                    let _ = dev.panel.set_per_key_paint_mode(next);
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SelectPerKeyPaintSwatch(idx) => {
+                if let Some(&token) = ColorPalette::LIGHTSYNC_SWATCHES.get(idx) {
+                    if let Some(dev) = self.active_device_mut() {
+                        let _ = dev
+                            .panel
+                            .set_per_key_paint_color(RgbColor::new(token.r, token.g, token.b));
+                    }
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SaveCustomPerKeyTheme => {
+                let next_name = self
+                    .active_device()
+                    .map(|dev| format!("Custom {}", dev.panel.custom_themes.len() + 1))
+                    .unwrap_or_else(|| "Custom 1".to_string());
+                let _ = self.save_current_per_key_theme(next_name);
+                ShellAction::Redraw
+            }
+            HitTarget::SelectCustomPerKeyTheme(name) => {
+                let _ = self.apply_custom_per_key_theme(&name);
+                ShellAction::Redraw
+            }
+            HitTarget::ToggleGameModeKey(usage) => {
+                let theme = self.theme;
+                if let Some(dev) = self.active_device_mut() {
+                    let prev = dev.panel.game_mode.clone();
+                    if let Ok(next) = dev.panel.toggle_game_mode_usage(usage) {
+                        if dev.backend.has_feature(FeatureId::DISABLE_KEYS_BY_USAGE)
+                            || dev.backend.has_feature(FeatureId::DISABLE_KEYS)
+                        {
+                            if let Err(err) = dev.backend.set_game_mode(&next) {
+                                let _ = dev.panel.set_game_mode(prev);
+                                dev.panel.safety_banner = Some(SafetyBanner {
+                                    severity: BannerSeverity::Error,
+                                    title: "Game Mode update failed".to_string(),
+                                    detail: err.to_string(),
+                                    accent_color: theme.colors.danger,
+                                });
+                            } else if !dev.panel.is_read_only {
+                                dev.panel.safety_banner = None;
+                            }
+                        }
+                    }
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::EnableAllGameModeKeys => {
+                let theme = self.theme;
+                if let Some(dev) = self.active_device_mut() {
+                    let prev = dev.panel.game_mode.clone();
+                    let next = GameModeConfig::off();
+                    if dev.panel.set_game_mode(next.clone()).is_ok()
+                        && (dev.backend.has_feature(FeatureId::DISABLE_KEYS_BY_USAGE)
+                            || dev.backend.has_feature(FeatureId::DISABLE_KEYS))
+                    {
+                        if let Err(err) = dev.backend.set_game_mode(&next) {
+                            let _ = dev.panel.set_game_mode(prev);
+                            dev.panel.safety_banner = Some(SafetyBanner {
+                                severity: BannerSeverity::Error,
+                                title: "Game Mode reset failed".to_string(),
+                                detail: err.to_string(),
+                                accent_color: theme.colors.danger,
+                            });
+                        } else if !dev.panel.is_read_only {
+                            dev.panel.safety_banner = None;
+                        }
+                    }
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::ToggleFnInversion => {
+                let theme = self.theme;
+                if let Some(dev) = self.active_device_mut() {
+                    let next = !dev.panel.fn_inversion.is_some_and(|s| s.inverted);
+                    if dev.panel.set_fn_inversion(next).is_ok()
+                        && (dev.backend.has_feature(FeatureId::FN_INVERSION_MULTI_HOST)
+                            || dev.backend.has_feature(FeatureId::NEW_FN_INVERSION)
+                            || dev.backend.has_feature(FeatureId::FN_INVERSION))
+                    {
+                        if let Err(err) = dev.backend.set_fn_inversion(next, None) {
+                            let _ = dev.panel.set_fn_inversion(!next);
+                            dev.panel.safety_banner = Some(SafetyBanner {
+                                severity: BannerSeverity::Error,
+                                title: "Fn inversion update failed".to_string(),
+                                detail: err.to_string(),
+                                accent_color: theme.colors.danger,
+                            });
+                        } else if !dev.panel.is_read_only {
+                            dev.panel.safety_banner = None;
+                        }
+                    }
+                }
+                ShellAction::Redraw
+            }
             HitTarget::SelectLightingSwatch(idx) => {
                 let swatches = ColorPalette::LIGHTSYNC_SWATCHES;
                 if let Some(&token) = swatches.get(idx) {
                     let color = RgbColor::new(token.r, token.g, token.b);
                     if let Some(dev) = self.active_device_mut() {
-                        let prev = dev.panel.lighting.first().copied();
-                        let zone_id = prev.map_or(0, |z| z.zone_id);
-                        let brightness =
-                            prev.map(|z| z.brightness).filter(|&b| b > 0).unwrap_or(65);
-                        let effect = match prev.map(|z| z.effect) {
-                            Some(LightingEffect::Breathing { period_ms, .. }) => {
-                                LightingEffect::Breathing { color, period_ms }
+                        if dev.panel.per_key_paint_mode && dev.panel.supports_per_key_rgb {
+                            let _ = dev.panel.set_per_key_paint_color(color);
+                        } else {
+                            let prev = dev.panel.lighting.first().copied();
+                            let zone_id = prev.map_or(0, |z| z.zone_id);
+                            let brightness =
+                                prev.map(|z| z.brightness).filter(|&b| b > 0).unwrap_or(65);
+                            let effect = match prev.map(|z| z.effect) {
+                                Some(LightingEffect::Breathing { period_ms, .. }) => {
+                                    LightingEffect::Breathing { color, period_ms }
+                                }
+                                _ => LightingEffect::Static { color },
+                            };
+                            if let Ok(cfg) = LightingConfig::new(zone_id, effect, brightness) {
+                                let _ = dev.panel.set_lighting(vec![cfg]);
                             }
-                            _ => LightingEffect::Static { color },
-                        };
-                        if let Ok(cfg) = LightingConfig::new(zone_id, effect, brightness) {
-                            let _ = dev.panel.set_lighting(vec![cfg]);
                         }
                     }
                 }
@@ -1984,6 +2340,19 @@ impl WorkbenchController {
                     let _ = dev.panel.set_button_mapping(ButtonMapping {
                         control_id: key_spec.control_id,
                         action: next,
+                        diverted: false,
+                    });
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SelectKeyActionPreset(preset) => {
+                let Some(key_spec) = TKL_KEYS.get(self.selected_key_index) else {
+                    return ShellAction::None;
+                };
+                if let Some(dev) = self.active_device_mut() {
+                    let _ = dev.panel.set_button_mapping(ButtonMapping {
+                        control_id: key_spec.control_id,
+                        action: preset.to_action(),
                         diverted: false,
                     });
                 }
@@ -2895,6 +3264,37 @@ fn build_managed_device_from_session<T: HidTransport>(
     }
     if let Some(timeout) = auto_power_off {
         panel.hydrate_auto_power_off(timeout);
+    }
+    if session
+        .features()
+        .index_of(FeatureId::DISABLE_KEYS_BY_USAGE)
+        .is_some()
+        || session
+            .features()
+            .index_of(FeatureId::DISABLE_KEYS)
+            .is_some()
+    {
+        let gm = session
+            .read_game_mode()
+            .unwrap_or_else(|_| GameModeConfig::off());
+        panel.hydrate_game_mode(gm);
+    }
+    if session
+        .features()
+        .index_of(FeatureId::FN_INVERSION_MULTI_HOST)
+        .is_some()
+        || session
+            .features()
+            .index_of(FeatureId::NEW_FN_INVERSION)
+            .is_some()
+        || session
+            .features()
+            .index_of(FeatureId::FN_INVERSION)
+            .is_some()
+    {
+        if let Ok(state) = session.read_fn_inversion(None) {
+            panel.hydrate_fn_inversion(state);
+        }
     }
     if let Ok(backups) = backup_store.list_backups(&info.id) {
         panel.set_backup_entries(backups);
