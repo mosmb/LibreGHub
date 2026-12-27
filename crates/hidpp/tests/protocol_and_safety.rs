@@ -886,6 +886,25 @@ fn auto_power_off_1f20_version_gate_and_read_only_zero_tx() {
         Err(DomainError::ReadOnlyMode { .. })
     ));
     assert!(ro.transport().recorded_requests().is_empty());
+
+    // Raw write_feature_checked(ADC_MEASUREMENT) fails closed with 0 TX on both v1 and v2.
+    for version in [1u8, 2u8] {
+        let mut mock = MockTransport::g_pro_x_headset();
+        mock.state_mut()
+            .feature_versions
+            .insert(FeatureId::ADC_MEASUREMENT, version);
+        let mut s = DeviceSession::new(mock);
+        s.discover().unwrap();
+        s.transport_mut().clear_recorded_requests();
+        assert!(matches!(
+            s.write_feature_checked(FeatureId::ADC_MEASUREMENT, ReportId::Long, 0x02, &[5]),
+            Err(DomainError::ReadOnlyMode { .. })
+        ));
+        assert!(
+            s.transport().recorded_requests().is_empty(),
+            "raw 0x1F20 write emitted TX on v{version}"
+        );
+    }
 }
 
 #[test]

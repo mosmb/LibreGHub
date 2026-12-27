@@ -406,6 +406,11 @@ impl ControlPanelState {
 
         self.active_slot = profile.slot;
         self.dpi = profile.dpi;
+        self.independent_xy_enabled = self.supports_independent_xy
+            && self
+                .dpi
+                .as_ref()
+                .is_some_and(|d| d.stages.iter().any(|s| s.x != s.y));
         self.polling_rate = profile.polling_rate;
         self.lighting = profile.lighting;
         self.button_mappings = profile.button_mappings;
@@ -599,6 +604,11 @@ impl ControlPanelState {
         self.slots.clone_from(&self.committed_slots);
         self.active_slot = self.committed_active_slot;
         self.dpi.clone_from(&self.committed_dpi);
+        self.independent_xy_enabled = self.supports_independent_xy
+            && self
+                .dpi
+                .as_ref()
+                .is_some_and(|d| d.stages.iter().any(|s| s.x != s.y));
         self.lod = self.committed_lod;
         self.polling_rate = self.committed_polling_rate;
         self.lighting.clone_from(&self.committed_lighting);
