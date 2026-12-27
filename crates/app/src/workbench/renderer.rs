@@ -1,7 +1,10 @@
 //! Pure-Rust Workbench window, import modal, and System Tray popover renderer.
 
 use core_designsystem::{ColorPalette, DesignTheme};
-use domain::{DeviceKind, DpiStage, LightingEffect, PerKeyPreset, PollingRate};
+use domain::{
+    AutoPowerOffTimeout, DeviceKind, DpiStage, HeadsetEqPreset, LiftOffDistance, LightingEffect,
+    PerKeyPreset, PollingRate,
+};
 use ui::{BannerSeverity, CommitBarState, ImportModalPhase, ImportModalState, SafetyBanner};
 use win32_shell::{HostMetrics, RenderedFrame, ShellColor, ShellRect, TextAlign};
 
@@ -989,7 +992,35 @@ fn draw_device_workspace(
                     enabled,
                     hits,
                 );
-                cy += 14.0 * scale;
+                cy += 10.0 * scale;
+            }
+            if device.panel.supports_headset_eq && device.panel.headset_eq.is_some() {
+                cy = draw_headset_eq_card(
+                    canvas,
+                    controls_rect.x + cp,
+                    cy,
+                    cw,
+                    scale,
+                    theme,
+                    device,
+                    enabled,
+                    hits,
+                );
+                cy += 10.0 * scale;
+            }
+            if device.panel.supports_auto_power_off {
+                cy = draw_auto_power_off_card(
+                    canvas,
+                    controls_rect.x + cp,
+                    cy,
+                    cw,
+                    scale,
+                    theme,
+                    device,
+                    enabled,
+                    hits,
+                );
+                cy += 10.0 * scale;
             }
             if let Some(notice) = &device.panel.v2_notice {
                 cy = draw_v2_notice_card(
@@ -1043,7 +1074,7 @@ fn draw_onboard_slots_card(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    let card_h = 92.0 * scale;
+    let card_h = 122.0 * scale;
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
@@ -1088,7 +1119,7 @@ fn draw_onboard_slots_card(
         let gap = 7.0 * scale;
         let tile_w =
             ((w - 28.0 * scale - gap * (slots.len() as f32 - 1.0)) / slots.len() as f32).max(60.0);
-        let ty = y + 38.0 * scale;
+        let ty = y + 36.0 * scale;
         let th = 42.0 * scale;
         for (i, slot) in slots.iter().enumerate() {
             let tx = x + 14.0 * scale + i as f32 * (tile_w + gap);
@@ -1144,6 +1175,109 @@ fn draw_onboard_slots_card(
             ));
         }
     }
+
+    let action_y = y + 86.0 * scale;
+    let btn_h = 26.0 * scale;
+    let btn_gap = 6.0 * scale;
+    let import_w = 82.0 * scale;
+    let export_w = 82.0 * scale;
+    let restore_w = 108.0 * scale;
+    let import_rect = ShellRect::new(
+        card.right() - 14.0 * scale - import_w,
+        action_y,
+        import_w,
+        btn_h,
+    );
+    let export_rect = ShellRect::new(
+        import_rect.x - btn_gap - export_w,
+        action_y,
+        export_w,
+        btn_h,
+    );
+    let restore_rect = ShellRect::new(
+        export_rect.x - btn_gap - restore_w,
+        action_y,
+        restore_w,
+        btn_h,
+    );
+
+    let can_restore = enabled
+        && device.panel.backup_history.can_restore
+        && !device.panel.backup_history.entries.is_empty();
+    let can_export = device.panel.active_profile().is_some();
+
+    let status_text = device
+        .panel
+        .backup_history
+        .status_message
+        .clone()
+        .unwrap_or_else(|| {
+            let count = device.panel.backup_history.entries.len();
+            if count == 0 {
+                "No backups yet".to_string()
+            } else if count == 1 {
+                "1 backup ready".to_string()
+            } else {
+                format!("{count} backups ready")
+            }
+        });
+    let status_w = (restore_rect.x - (x + 14.0 * scale) - 8.0 * scale).max(40.0 * scale);
+    canvas.draw_text(
+        ShellRect::new(x + 14.0 * scale, action_y, status_w, btn_h),
+        status_text,
+        10.0 * scale,
+        500,
+        true,
+        to_shell_color(theme.colors.text_tertiary),
+        TextAlign::Left,
+        false,
+    );
+
+    draw_ghost_button(
+        canvas,
+        restore_rect,
+        "Restore Latest",
+        10.0 * scale,
+        scale,
+        theme,
+        can_restore,
+    );
+    hits.push(HitRegion::new(
+        restore_rect,
+        HitTarget::RestoreLatestBackup,
+        can_restore,
+    ));
+
+    draw_ghost_button(
+        canvas,
+        export_rect,
+        "Export JSON",
+        10.0 * scale,
+        scale,
+        theme,
+        can_export,
+    );
+    hits.push(HitRegion::new(
+        export_rect,
+        HitTarget::ExportProfileJson,
+        can_export,
+    ));
+
+    draw_ghost_button(
+        canvas,
+        import_rect,
+        "Import JSON",
+        10.0 * scale,
+        scale,
+        theme,
+        enabled,
+    );
+    hits.push(HitRegion::new(
+        import_rect,
+        HitTarget::ImportProfileJson,
+        enabled,
+    ));
+
     card.bottom()
 }
 
@@ -1159,7 +1293,12 @@ fn draw_dpi_card(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    let card_h = 126.0 * scale;
+    let show_xy_toggle = device.panel.supports_independent_xy;
+    let show_y_slider = show_xy_toggle && device.panel.independent_xy_enabled;
+    let show_lod = device.panel.supports_lod;
+    let card_h = 122.0 * scale
+        + if show_y_slider { 34.0 * scale } else { 0.0 }
+        + if show_lod { 34.0 * scale } else { 0.0 };
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
@@ -1169,7 +1308,7 @@ fn draw_dpi_card(
     let alpha_mult = if enabled { 255 } else { 115 };
 
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.45, 20.0 * scale),
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.35, 20.0 * scale),
         "DPI Stages",
         13.0 * scale,
         600,
@@ -1178,27 +1317,71 @@ fn draw_dpi_card(
         TextAlign::Left,
         false,
     );
-    canvas.draw_text(
-        ShellRect::new(
-            x + w * 0.45,
-            y + 10.0 * scale,
-            w * 0.55 - 14.0 * scale,
-            20.0 * scale,
-        ),
-        format!("{} stages · 50 DPI step", dpi.stages.len()),
-        10.5 * scale,
-        500,
-        true,
-        to_shell_color(theme.colors.text_tertiary),
-        TextAlign::Right,
-        false,
-    );
+
+    if show_xy_toggle {
+        let linked = !device.panel.independent_xy_enabled;
+        let lbl = if linked {
+            "LINK X/Y: ON"
+        } else {
+            "LINK X/Y: OFF"
+        };
+        let pw = measure_text_width(lbl, 9.5 * scale, true) + 16.0 * scale;
+        let pr = ShellRect::new(
+            card.right() - pw - 14.0 * scale,
+            y + 9.0 * scale,
+            pw,
+            21.0 * scale,
+        );
+        let fill = if !linked {
+            to_shell_color(theme.colors.accent_bg)
+        } else {
+            to_shell_color(theme.colors.surface_muted)
+        };
+        let border = if !linked {
+            to_shell_color(theme.colors.accent)
+        } else {
+            to_shell_color(theme.colors.border_strong)
+        };
+        canvas.fill_rounded_rect(pr, 6.0 * scale, fill.mul_alpha_u8(alpha_mult));
+        canvas.stroke_rounded_rect(pr, 6.0 * scale, 1.0, border.mul_alpha_u8(alpha_mult));
+        canvas.draw_text(
+            pr,
+            lbl,
+            9.5 * scale,
+            700,
+            true,
+            if !linked {
+                to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
+            } else {
+                to_shell_color(theme.colors.text_secondary).mul_alpha_u8(alpha_mult)
+            },
+            TextAlign::Center,
+            false,
+        );
+        hits.push(HitRegion::new(pr, HitTarget::ToggleLinkXy, enabled));
+    } else {
+        canvas.draw_text(
+            ShellRect::new(
+                x + w * 0.45,
+                y + 10.0 * scale,
+                w * 0.55 - 14.0 * scale,
+                20.0 * scale,
+            ),
+            format!("{} stages · 50 DPI step", dpi.stages.len()),
+            10.5 * scale,
+            500,
+            true,
+            to_shell_color(theme.colors.text_tertiary),
+            TextAlign::Right,
+            false,
+        );
+    }
 
     let gap = 7.0 * scale;
     let chip_count = dpi.stages.len().max(1) as f32;
     let chip_w = ((w - 28.0 * scale - gap * (chip_count - 1.0)) / chip_count).max(56.0);
     let cy = y + 36.0 * scale;
-    let ch = 34.0 * scale;
+    let ch = 32.0 * scale;
     for (i, stage) in dpi.stages.iter().enumerate() {
         let cr = ShellRect::new(x + 14.0 * scale + i as f32 * (chip_w + gap), cy, chip_w, ch);
         let active = stage.index == dpi.active_stage;
@@ -1242,16 +1425,30 @@ fn draw_dpi_card(
 
     let active_stage = dpi.current().unwrap_or(dpi.stages[0]);
     let readout_w = 98.0 * scale;
-    let readout_h = 30.0 * scale;
-    let row_y = y + 82.0 * scale;
-    let track = ShellRect::new(
-        x + 14.0 * scale,
-        row_y + (readout_h - 6.0 * scale) * 0.5,
-        (w - 28.0 * scale - readout_w - 14.0 * scale).max(60.0),
-        6.0 * scale,
-    );
+    let readout_h = 28.0 * scale;
+    let mut row_y = y + 78.0 * scale;
     let min_dpi = f32::from(DpiStage::MIN_DPI);
     let max_dpi = f32::from(DPI_SLIDER_MAX);
+
+    let x_prefix_w = if show_y_slider { 18.0 * scale } else { 0.0 };
+    if show_y_slider {
+        canvas.draw_text(
+            ShellRect::new(x + 14.0 * scale, row_y, x_prefix_w, readout_h),
+            "X",
+            10.5 * scale,
+            700,
+            true,
+            to_shell_color(theme.colors.text_secondary),
+            TextAlign::Left,
+            false,
+        );
+    }
+    let track = ShellRect::new(
+        x + 14.0 * scale + x_prefix_w,
+        row_y + (readout_h - 6.0 * scale) * 0.5,
+        (w - 28.0 * scale - x_prefix_w - readout_w - 14.0 * scale).max(60.0),
+        6.0 * scale,
+    );
     let ratio = ((f32::from(active_stage.x) - min_dpi) / (max_dpi - min_dpi)).clamp(0.0, 1.0);
     draw_slider(canvas, track, ratio, scale, theme, enabled);
     hits.push(HitRegion::new(
@@ -1266,12 +1463,117 @@ fn draw_dpi_card(
         readout_w,
         readout_h,
     );
-    let readout_text = if active_stage.x == active_stage.y {
+    let readout_text = if show_y_slider {
+        format!("{} X", active_stage.x)
+    } else if active_stage.x == active_stage.y {
         format!("{} DPI", active_stage.x)
     } else {
         format!("{}×{}", active_stage.x, active_stage.y)
     };
     draw_numeric_readout(canvas, readout_rect, &readout_text, scale, theme, enabled);
+    row_y += 34.0 * scale;
+
+    if show_y_slider {
+        canvas.draw_text(
+            ShellRect::new(x + 14.0 * scale, row_y, x_prefix_w, readout_h),
+            "Y",
+            10.5 * scale,
+            700,
+            true,
+            to_shell_color(theme.colors.text_secondary),
+            TextAlign::Left,
+            false,
+        );
+        let y_track = ShellRect::new(
+            x + 14.0 * scale + x_prefix_w,
+            row_y + (readout_h - 6.0 * scale) * 0.5,
+            (w - 28.0 * scale - x_prefix_w - readout_w - 14.0 * scale).max(60.0),
+            6.0 * scale,
+        );
+        let y_ratio = ((f32::from(active_stage.y) - min_dpi) / (max_dpi - min_dpi)).clamp(0.0, 1.0);
+        draw_slider(canvas, y_track, y_ratio, scale, theme, enabled);
+        hits.push(HitRegion::new(
+            ShellRect::new(y_track.x - 6.0, row_y, y_track.w + 12.0, readout_h),
+            HitTarget::DpiYSlider { track: y_track },
+            enabled,
+        ));
+        let y_readout = ShellRect::new(
+            card.right() - readout_w - 14.0 * scale,
+            row_y,
+            readout_w,
+            readout_h,
+        );
+        draw_numeric_readout(
+            canvas,
+            y_readout,
+            &format!("{} Y", active_stage.y),
+            scale,
+            theme,
+            enabled,
+        );
+        row_y += 34.0 * scale;
+    }
+
+    if show_lod {
+        let lod_label_w = 52.0 * scale;
+        let pill_h = 24.0 * scale;
+        let pill_y = row_y + 2.0 * scale;
+        canvas.draw_text(
+            ShellRect::new(x + 14.0 * scale, pill_y, lod_label_w, pill_h),
+            "LOD:",
+            10.5 * scale,
+            700,
+            true,
+            to_shell_color(theme.colors.text_secondary),
+            TextAlign::Left,
+            false,
+        );
+        let current_lod = device.panel.lod;
+        let pills = [
+            (LiftOffDistance::Low, "LOW"),
+            (LiftOffDistance::Medium, "MED"),
+            (LiftOffDistance::High, "HIGH"),
+        ];
+        let pill_gap = 6.0 * scale;
+        let pill_w = 62.0 * scale;
+        for (idx, (lod_val, label)) in pills.iter().enumerate() {
+            let pr = ShellRect::new(
+                x + 14.0 * scale + lod_label_w + idx as f32 * (pill_w + pill_gap),
+                pill_y,
+                pill_w,
+                pill_h,
+            );
+            let active = current_lod == Some(*lod_val);
+            let fill = if active {
+                to_shell_color(theme.colors.accent_bg)
+            } else {
+                to_shell_color(theme.colors.surface_muted)
+            };
+            let border = if active {
+                to_shell_color(theme.colors.accent)
+            } else {
+                to_shell_color(theme.colors.border_strong)
+            };
+            canvas.fill_rounded_rect(pr, 6.0 * scale, fill.mul_alpha_u8(alpha_mult));
+            canvas.stroke_rounded_rect(pr, 6.0 * scale, 1.0, border.mul_alpha_u8(alpha_mult));
+            canvas.draw_text(
+                pr,
+                *label,
+                10.0 * scale,
+                700,
+                true,
+                if active {
+                    to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
+                } else {
+                    to_shell_color(theme.colors.text_secondary).mul_alpha_u8(alpha_mult)
+                },
+                TextAlign::Center,
+                false,
+            );
+            hits.push(HitRegion::new(pr, HitTarget::SelectLod(*lod_val), enabled));
+        }
+    }
+
     card.bottom()
 }
 
@@ -1995,6 +2297,292 @@ fn draw_sidetone_card(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_headset_eq_card(
+    canvas: &mut Canvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    scale: f32,
+    theme: &DesignTheme,
+    device: &ManagedDevice,
+    enabled: bool,
+    hits: &mut Vec<HitRegion>,
+) -> f32 {
+    let card_h = 176.0 * scale;
+    let card = ShellRect::new(x, y, w, card_h);
+    draw_card_frame(canvas, card, scale, theme);
+
+    let Some(eq) = &device.panel.headset_eq else {
+        return card.bottom();
+    };
+    let alpha_mult = if enabled { 255 } else { 115 };
+
+    canvas.draw_text(
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.56, 20.0 * scale),
+        "HARDWARE EQ (0x8310)",
+        12.0 * scale,
+        700,
+        false,
+        to_shell_color(theme.colors.text_primary),
+        TextAlign::Left,
+        false,
+    );
+    canvas.draw_text(
+        ShellRect::new(
+            x + w * 0.52,
+            y + 10.0 * scale,
+            w * 0.48 - 14.0 * scale,
+            20.0 * scale,
+        ),
+        format!(
+            "{} bands · {}..+{} dB",
+            eq.info.band_count, eq.info.db_min, eq.info.db_max
+        ),
+        10.0 * scale,
+        500,
+        true,
+        to_shell_color(theme.colors.text_tertiary),
+        TextAlign::Right,
+        false,
+    );
+
+    let presets = [
+        (HeadsetEqPreset::Flat, "FLAT"),
+        (HeadsetEqPreset::BassBoost, "BASS"),
+        (HeadsetEqPreset::FpsFootsteps, "FPS"),
+        (HeadsetEqPreset::VoiceClarity, "VOICE"),
+    ];
+    let p_gap = 6.0 * scale;
+    let p_w = ((w - 28.0 * scale - p_gap * 3.0) / 4.0).max(48.0);
+    let p_y = y + 36.0 * scale;
+    let p_h = 26.0 * scale;
+    for (idx, (preset, label)) in presets.iter().enumerate() {
+        let pr = ShellRect::new(x + 14.0 * scale + idx as f32 * (p_w + p_gap), p_y, p_w, p_h);
+        let active = device.panel.headset_eq_preset == Some(*preset);
+        let fill = if active {
+            to_shell_color(theme.colors.accent_bg)
+        } else {
+            to_shell_color(theme.colors.surface_muted)
+        };
+        let border = if active {
+            to_shell_color(theme.colors.accent)
+        } else {
+            to_shell_color(theme.colors.border_strong)
+        };
+        canvas.fill_rounded_rect(pr, 6.0 * scale, fill.mul_alpha_u8(alpha_mult));
+        canvas.stroke_rounded_rect(pr, 6.0 * scale, 1.0, border.mul_alpha_u8(alpha_mult));
+        canvas.draw_text(
+            pr,
+            *label,
+            10.0 * scale,
+            700,
+            true,
+            if active {
+                to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
+            } else {
+                to_shell_color(theme.colors.text_secondary).mul_alpha_u8(alpha_mult)
+            },
+            TextAlign::Center,
+            false,
+        );
+        hits.push(HitRegion::new(
+            pr,
+            HitTarget::SelectHeadsetEqPreset(*preset),
+            enabled,
+        ));
+    }
+
+    let bands = eq.bands();
+    let count = bands.len().max(1);
+    let b_gap = 6.0 * scale;
+    let col_w = ((w - 28.0 * scale - b_gap * (count as f32 - 1.0)) / count as f32).max(18.0);
+    let meter_top = y + 86.0 * scale;
+    let meter_h = 62.0 * scale;
+    let mid_y = meter_top + meter_h * 0.5;
+    let span = f32::from(eq.info.db_max.max((-eq.info.db_min).max(1)));
+
+    for (idx, band) in bands.iter().enumerate() {
+        let bx = x + 14.0 * scale + idx as f32 * (col_w + b_gap);
+        let gain_lbl = if band.gain_db > 0 {
+            format!("+{}", band.gain_db)
+        } else {
+            format!("{}", band.gain_db)
+        };
+        canvas.draw_numeric_text(
+            ShellRect::new(bx, y + 68.0 * scale, col_w, 16.0 * scale),
+            gain_lbl,
+            9.5 * scale,
+            600,
+            to_shell_color(if band.gain_db == 0 {
+                theme.colors.text_secondary
+            } else {
+                theme.colors.accent
+            })
+            .mul_alpha_u8(alpha_mult),
+            TextAlign::Center,
+        );
+
+        let bar_w = (col_w * 0.42).clamp(8.0 * scale, 18.0 * scale);
+        let track = ShellRect::new(bx + (col_w - bar_w) * 0.5, meter_top, bar_w, meter_h);
+        canvas.fill_rounded_rect(
+            track,
+            4.0 * scale,
+            to_shell_color(theme.colors.input_well).mul_alpha_u8(alpha_mult),
+        );
+        canvas.draw_hline(
+            track.x,
+            mid_y,
+            track.w,
+            to_shell_color(theme.colors.border_strong),
+        );
+
+        let frac = (f32::from(band.gain_db) / span).clamp(-1.0, 1.0);
+        if frac.abs() > 0.01 {
+            let fill_h = (frac.abs() * (meter_h * 0.5 - 2.0 * scale)).max(2.0 * scale);
+            let fill_y = if frac > 0.0 { mid_y - fill_h } else { mid_y };
+            canvas.fill_rounded_rect(
+                ShellRect::new(track.x + 1.0, fill_y, (track.w - 2.0).max(2.0), fill_h),
+                3.0 * scale,
+                to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult),
+            );
+        }
+
+        hits.push(HitRegion::new(
+            ShellRect::new(bx, meter_top, col_w, meter_h * 0.5),
+            HitTarget::AdjustHeadsetEqBand {
+                band_index: idx,
+                delta_db: 1,
+            },
+            enabled,
+        ));
+        hits.push(HitRegion::new(
+            ShellRect::new(bx, mid_y, col_w, meter_h * 0.5),
+            HitTarget::AdjustHeadsetEqBand {
+                band_index: idx,
+                delta_db: -1,
+            },
+            enabled,
+        ));
+
+        let freq_lbl = if band.frequency_hz >= 1000 {
+            let khz = band.frequency_hz / 1000;
+            if band.frequency_hz % 1000 == 0 {
+                format!("{khz}k")
+            } else {
+                format!("{:.1}k", f32::from(band.frequency_hz) / 1000.0)
+            }
+        } else {
+            format!("{}", band.frequency_hz)
+        };
+        canvas.draw_text(
+            ShellRect::new(bx, meter_top + meter_h + 4.0 * scale, col_w, 16.0 * scale),
+            freq_lbl,
+            9.0 * scale,
+            500,
+            true,
+            to_shell_color(theme.colors.text_tertiary).mul_alpha_u8(alpha_mult),
+            TextAlign::Center,
+            false,
+        );
+    }
+
+    card.bottom()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_auto_power_off_card(
+    canvas: &mut Canvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    scale: f32,
+    theme: &DesignTheme,
+    device: &ManagedDevice,
+    enabled: bool,
+    hits: &mut Vec<HitRegion>,
+) -> f32 {
+    let card_h = 74.0 * scale;
+    let card = ShellRect::new(x, y, w, card_h);
+    draw_card_frame(canvas, card, scale, theme);
+
+    let current = device
+        .panel
+        .auto_power_off
+        .unwrap_or_else(AutoPowerOffTimeout::disabled);
+    let alpha_mult = if enabled { 255 } else { 115 };
+
+    canvas.draw_text(
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.62, 20.0 * scale),
+        "AUTO POWER OFF (0x1F20)",
+        12.0 * scale,
+        700,
+        false,
+        to_shell_color(theme.colors.text_primary),
+        TextAlign::Left,
+        false,
+    );
+    canvas.draw_text(
+        ShellRect::new(
+            x + w * 0.60,
+            y + 10.0 * scale,
+            w * 0.40 - 14.0 * scale,
+            20.0 * scale,
+        ),
+        current.to_string(),
+        10.5 * scale,
+        600,
+        true,
+        to_shell_color(theme.colors.accent),
+        TextAlign::Right,
+        false,
+    );
+
+    let presets = [(0u8, "OFF"), (5, "5m"), (15, "15m"), (30, "30m")];
+    let gap = 6.0 * scale;
+    let btn_w = ((w - 28.0 * scale - gap * 3.0) / 4.0).max(48.0);
+    let by = y + 36.0 * scale;
+    let bh = 28.0 * scale;
+    for (idx, (mins, label)) in presets.iter().enumerate() {
+        let br = ShellRect::new(x + 14.0 * scale + idx as f32 * (btn_w + gap), by, btn_w, bh);
+        let target = AutoPowerOffTimeout::new(*mins);
+        let active = current == target;
+        let fill = if active {
+            to_shell_color(theme.colors.accent_bg)
+        } else {
+            to_shell_color(theme.colors.surface_muted)
+        };
+        let border = if active {
+            to_shell_color(theme.colors.accent)
+        } else {
+            to_shell_color(theme.colors.border_strong)
+        };
+        canvas.fill_rounded_rect(br, 7.0 * scale, fill.mul_alpha_u8(alpha_mult));
+        canvas.stroke_rounded_rect(br, 7.0 * scale, 1.0, border.mul_alpha_u8(alpha_mult));
+        canvas.draw_text(
+            br,
+            *label,
+            10.5 * scale,
+            700,
+            true,
+            if active {
+                to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
+            } else {
+                to_shell_color(theme.colors.text_secondary).mul_alpha_u8(alpha_mult)
+            },
+            TextAlign::Center,
+            false,
+        );
+        hits.push(HitRegion::new(
+            br,
+            HitTarget::SelectAutoPowerOff(target),
+            enabled,
+        ));
+    }
+
+    card.bottom()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_automation_card(
     canvas: &mut Canvas,
     x: f32,
@@ -2183,6 +2771,11 @@ fn draw_automation_card(
         to_shell_color(theme.colors.border),
     );
     let startup_y = div_y + 8.0 * scale;
+    let startup_label = if cfg!(windows) {
+        "Start with Windows (tray)"
+    } else {
+        "Start at Login (tray)"
+    };
     canvas.draw_text(
         ShellRect::new(
             x + 14.0 * scale,
@@ -2190,7 +2783,7 @@ fn draw_automation_card(
             w - toggle_w - 36.0 * scale,
             toggle_h,
         ),
-        "Start with Windows (tray)",
+        startup_label,
         11.0 * scale,
         500,
         false,

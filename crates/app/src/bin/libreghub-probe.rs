@@ -8,9 +8,12 @@ use std::process::ExitCode;
 
 use app::selftest::{run_wire_self_test, SelfTestReport};
 use data::{serialize_json, JsonValue};
-use domain::{PollingRate, SidetoneLevel};
-use hid_windows::{redact_sensitive_text, sanitize_device_label, WindowsHidTransport};
-use hidpp::{DeviceSession, FeatureId, FeatureSafetyPolicy, HidTransport, MockTransport};
+use domain::{HeadsetEqConfig, PollingRate, SidetoneLevel};
+use hid_windows::{redact_sensitive_text, sanitize_device_label, NativeHidTransport};
+use hidpp::{
+    codec::auto_power_off::MIN_AUTO_POWER_OFF_VERSION, DeviceSession, FeatureId,
+    FeatureSafetyPolicy, HidTransport, MockTransport,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbeFeature {
@@ -41,6 +44,15 @@ struct ProbeLightingZone {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeHeadsetEq {
+    band_count: u8,
+    db_min: i8,
+    db_max: i8,
+    frequencies_hz: Vec<u16>,
+    gains_db: Vec<i8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbeDevice {
     name: String,
     device_kind: String,
@@ -64,6 +76,8 @@ struct ProbeDevice {
     onboard_profiles: Option<ProbeOnboardProfiles>,
     lighting_zones: Vec<ProbeLightingZone>,
     sidetone_percent: Option<u8>,
+    headset_eq: Option<ProbeHeadsetEq>,
+    auto_power_off_minutes: Option<u8>,
     read_only_mode: bool,
     read_only_reason: Option<String>,
     features: Vec<ProbeFeature>,
@@ -144,7 +158,7 @@ fn print_help() {
     println!();
     println!("FLAGS:");
     println!("  --mock       Inspect the 3 built-in mock devices instead of live USB HID.");
-    println!("  --self-test  Run all 14 raw-wire virtual HID bus self-validation scenarios.");
+    println!("  --self-test  Run all 16 raw-wire virtual HID bus self-validation scenarios.");
     println!("  --json       Emit shareable JSON with serial numbers and usernames omitted.");
     println!("  --help       Show this help message.");
 }
@@ -245,7 +259,7 @@ fn run_mock_probe() -> ProbeReport {
 }
 
 fn run_live_probe() -> ProbeReport {
-    let interfaces = match WindowsHidTransport::enumerate_interfaces() {
+    let interfaces = match NativeHidTransport::enumerate_interfaces() {
         Ok(list) => list,
         Err(err) => {
             return ProbeReport {
@@ -270,7 +284,7 @@ fn run_live_probe() -> ProbeReport {
 
     for iface in &interfaces {
         let has_sibling_short = iface.sibling_short_path.is_some();
-        match WindowsHidTransport::probe_device_indices(iface) {
+        match NativeHidTransport::probe_device_indices(iface) {
             Ok(indices) if indices.is_empty() => {
                 notes.push(format!(
                     "No responsive HID++ 2.0 device on interface {}.",
@@ -279,7 +293,7 @@ fn run_live_probe() -> ProbeReport {
             }
             Ok(indices) => {
                 for (dev_idx, _ver) in indices {
-                    match WindowsHidTransport::open(iface, dev_idx) {
+                    match NativeHidTransport::open(iface, dev_idx) {
                         Ok(transport) => {
                             let mut session = DeviceSession::new(transport);
                             devices.push(probe_session_in_place(
@@ -371,6 +385,11 @@ fn probe_session_in_place<T: HidTransport>(
                 .is_some()
                 || session.features().index_of(FeatureId::COLOR_LEDS).is_some();
             let has_sidetone = session.features().index_of(FeatureId::SIDETONE).is_some();
+            let has_eq = session.features().index_of(FeatureId::EQUALIZER).is_some();
+            let has_auto_off = session
+                .features()
+                .get(FeatureId::ADC_MEASUREMENT)
+                .is_some_and(|e| e.version >= MIN_AUTO_POWER_OFF_VERSION);
 
             let identified = session.identify_device();
             let name = sanitize_device_label(&identified.name);
@@ -473,6 +492,25 @@ fn probe_session_in_place<T: HidTransport>(
             } else {
                 None
             };
+            let headset_eq = if has_eq {
+                session
+                    .read_equalizer()
+                    .ok()
+                    .map(|eq: HeadsetEqConfig| ProbeHeadsetEq {
+                        band_count: eq.info.band_count,
+                        db_min: eq.info.db_min,
+                        db_max: eq.info.db_max,
+                        frequencies_hz: eq.info.frequencies_hz,
+                        gains_db: eq.gains_db,
+                    })
+            } else {
+                None
+            };
+            let auto_power_off_minutes = if has_auto_off {
+                session.read_auto_power_off().ok().map(|t| t.as_minutes())
+            } else {
+                None
+            };
 
             let protocol_version = session
                 .protocol_version()
@@ -501,6 +539,8 @@ fn probe_session_in_place<T: HidTransport>(
                 onboard_profiles,
                 lighting_zones,
                 sidetone_percent,
+                headset_eq,
+                auto_power_off_minutes,
                 read_only_mode: session.is_read_only(),
                 read_only_reason: session.read_only_reason().map(redact_sensitive_text),
                 features,
@@ -530,6 +570,8 @@ fn probe_session_in_place<T: HidTransport>(
             onboard_profiles: None,
             lighting_zones: Vec::new(),
             sidetone_percent: None,
+            headset_eq: None,
+            auto_power_off_minutes: None,
             read_only_mode: true,
             read_only_reason: session.read_only_reason().map(redact_sensitive_text),
             features: Vec::new(),
@@ -627,6 +669,28 @@ fn format_text_report(report: &ProbeReport) -> String {
         }
         if let Some(pct) = dev.sidetone_percent {
             out.push_str(&format!("  sidetone:  {pct}%\n"));
+        }
+        if let Some(eq) = &dev.headset_eq {
+            let pairs: Vec<String> = eq
+                .frequencies_hz
+                .iter()
+                .zip(eq.gains_db.iter())
+                .map(|(f, g)| format!("{f}Hz={g:+}dB"))
+                .collect();
+            out.push_str(&format!(
+                "  eq:        {} bands [{}..={} dB] {}\n",
+                eq.band_count,
+                eq.db_min,
+                eq.db_max,
+                pairs.join(", ")
+            ));
+        }
+        if let Some(mins) = dev.auto_power_off_minutes {
+            if mins == 0 {
+                out.push_str("  auto_off:  Never (0 min)\n");
+            } else {
+                out.push_str(&format!("  auto_off:  {mins} min\n"));
+            }
         }
         if let Some(reason) = &dev.read_only_reason {
             out.push_str(&format!("  safety:    read-only ({reason})\n"));
@@ -819,6 +883,36 @@ fn format_json_report(report: &ProbeReport) -> String {
                     dev.sidetone_percent
                         .map_or(JsonValue::Null, |v| JsonValue::Int(i64::from(v))),
                 ),
+                (
+                    "headset_eq".into(),
+                    dev.headset_eq.as_ref().map_or(JsonValue::Null, |eq| {
+                        let freqs = eq
+                            .frequencies_hz
+                            .iter()
+                            .map(|&f| JsonValue::Int(i64::from(f)))
+                            .collect();
+                        let gains = eq
+                            .gains_db
+                            .iter()
+                            .map(|&g| JsonValue::Int(i64::from(g)))
+                            .collect();
+                        JsonValue::Object(vec![
+                            (
+                                "band_count".into(),
+                                JsonValue::Int(i64::from(eq.band_count)),
+                            ),
+                            ("db_min".into(), JsonValue::Int(i64::from(eq.db_min))),
+                            ("db_max".into(), JsonValue::Int(i64::from(eq.db_max))),
+                            ("frequencies_hz".into(), JsonValue::Array(freqs)),
+                            ("gains_db".into(), JsonValue::Array(gains)),
+                        ])
+                    }),
+                ),
+                (
+                    "auto_power_off_minutes".into(),
+                    dev.auto_power_off_minutes
+                        .map_or(JsonValue::Null, |v| JsonValue::Int(i64::from(v))),
+                ),
                 ("read_only_mode".into(), JsonValue::Bool(dev.read_only_mode)),
                 ("read_only_reason".into(), opt_str(&dev.read_only_reason)),
                 ("error".into(), opt_str(&dev.error)),
@@ -868,7 +962,7 @@ mod tests {
                 | (FeatureId::BATTERY_STATUS, 0x00)
                 | (FeatureId::BATTERY_VOLTAGE, 0x00)
                 | (FeatureId::UNIFIED_BATTERY, 0x01)
-                | (FeatureId::ADC_MEASUREMENT, 0x00)
+                | (FeatureId::ADC_MEASUREMENT, 0x00 | 0x01)
                 | (FeatureId::ADJUSTABLE_DPI, 0x00..=0x02)
                 | (FeatureId::EXTENDED_ADJUSTABLE_DPI, 0x01 | 0x05)
                 | (FeatureId::REPORT_RATE, 0x00 | 0x01)
@@ -877,6 +971,7 @@ mod tests {
                 | (FeatureId::RGB_EFFECTS, 0x00)
                 | (FeatureId::ONBOARD_PROFILES, 0x00 | 0x02 | 0x04)
                 | (FeatureId::SIDETONE, 0x00)
+                | (FeatureId::EQUALIZER, 0x00..=0x02)
         )
     }
 
@@ -962,6 +1057,16 @@ mod tests {
             hs.get("sidetone_percent").and_then(JsonValue::as_i64),
             Some(40)
         );
+        assert_eq!(
+            hs.get("headset_eq")
+                .and_then(|v| v.get("band_count"))
+                .and_then(JsonValue::as_i64),
+            Some(5)
+        );
+        assert_eq!(
+            hs.get("auto_power_off_minutes").and_then(JsonValue::as_i64),
+            Some(15)
+        );
     }
 
     #[test]
@@ -1014,14 +1119,14 @@ mod tests {
         );
         assert_eq!(
             parsed.get("total_scenarios").and_then(JsonValue::as_i64),
-            Some(14)
+            Some(16)
         );
         assert_eq!(
             parsed
                 .get("scenarios")
                 .and_then(JsonValue::as_array)
                 .map(<[JsonValue]>::len),
-            Some(14)
+            Some(16)
         );
     }
 }

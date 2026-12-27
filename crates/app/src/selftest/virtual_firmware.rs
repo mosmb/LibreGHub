@@ -141,6 +141,19 @@ pub enum VirtualBatterySpec {
     },
 }
 
+/// Emulated hardware headset equalizer state (`0x8310`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualEqSpec {
+    /// Minimum allowed gain in dB (`<= 0`).
+    pub db_min: i8,
+    /// Maximum allowed gain in dB (`>= 0`).
+    pub db_max: i8,
+    /// Center frequencies in Hertz ordered from low to high.
+    pub frequencies_hz: Vec<u16>,
+    /// Active per-band gains in dB.
+    pub gains_db: Vec<i8>,
+}
+
 /// Complete virtual firmware state for one physical or paired wireless peripheral.
 #[derive(Debug, Clone)]
 pub struct VirtualDeviceFirmware {
@@ -186,6 +199,10 @@ pub struct VirtualDeviceFirmware {
     pub pending_write_addr: Option<(u16, u16, u16, Vec<u8>)>,
     /// Optional headset sidetone percentage (`0x8300`, `0..=100`).
     pub sidetone_percent: Option<u8>,
+    /// Optional hardware headset equalizer state (`0x8310`).
+    pub equalizer: Option<VirtualEqSpec>,
+    /// Optional headset auto-power-off timeout in minutes (`0x1F20` v2+, `0` = Never).
+    pub auto_power_off_minutes: Option<u8>,
     /// Recorded `0x1B04` button remapping payloads.
     pub button_mappings: Vec<Vec<u8>>,
     /// Number of state-mutating wire commands received.
@@ -380,7 +397,7 @@ impl VirtualReceiverFirmware {
             FeatureId::BATTERY_STATUS => handle_battery_1000(dev, fn_id),
             FeatureId::BATTERY_VOLTAGE => handle_battery_1001(dev, fn_id),
             FeatureId::UNIFIED_BATTERY => handle_battery_1004(dev, fn_id),
-            FeatureId::ADC_MEASUREMENT => handle_battery_1f20(dev, fn_id),
+            FeatureId::ADC_MEASUREMENT => handle_adc_1f20(dev, fn_id, params, &mut wrote),
             FeatureId::ADJUSTABLE_DPI => {
                 handle_dpi_2201(dev, fn_id, params, &mut wrote, &mut malformed)
             }
@@ -413,6 +430,9 @@ impl VirtualReceiverFirmware {
             ),
             FeatureId::SIDETONE => {
                 handle_sidetone_8300(dev, fn_id, params, &mut wrote, &mut malformed)
+            }
+            FeatureId::EQUALIZER => {
+                handle_equalizer_8310(dev, fn_id, params, &mut wrote, &mut malformed)
             }
             FeatureId::REPROG_CONTROLS_V4 => handle_controls_1b04(dev, fn_id, params, &mut wrote),
             _ => Err(0x06),
@@ -604,16 +624,36 @@ fn handle_battery_1004(dev: &VirtualDeviceFirmware, fn_id: u8) -> Result<Vec<u8>
     }
 }
 
-fn handle_battery_1f20(dev: &VirtualDeviceFirmware, fn_id: u8) -> Result<Vec<u8>, u8> {
-    if fn_id != 0x00 {
-        return Err(0x07);
-    }
-    match dev.battery {
-        Some(VirtualBatterySpec::Adc1f20 { voltage_mv, flags }) => {
-            let mv = voltage_mv.to_be_bytes();
-            Ok(vec![mv[0], mv[1], flags])
+fn handle_adc_1f20(
+    dev: &mut VirtualDeviceFirmware,
+    fn_id: u8,
+    params: &[u8],
+    wrote: &mut bool,
+) -> Result<Vec<u8>, u8> {
+    let version = dev
+        .features
+        .iter()
+        .find(|(fid, _, _)| *fid == FeatureId::ADC_MEASUREMENT)
+        .map_or(0, |(_, _, v)| *v);
+    match fn_id {
+        0x00 => match dev.battery {
+            Some(VirtualBatterySpec::Adc1f20 { voltage_mv, flags }) => {
+                let mv = voltage_mv.to_be_bytes();
+                Ok(vec![mv[0], mv[1], flags])
+            }
+            _ => Err(0x09),
+        },
+        0x01 if version >= 2 => {
+            let mins = dev.auto_power_off_minutes.ok_or(0x09)?;
+            Ok(vec![mins])
         }
-        _ => Err(0x09),
+        0x02 if version >= 2 => {
+            let mins = params.first().copied().ok_or(0x02)?;
+            dev.auto_power_off_minutes = Some(mins);
+            *wrote = true;
+            Ok(vec![mins])
+        }
+        _ => Err(0x07),
     }
 }
 
@@ -1249,6 +1289,64 @@ fn handle_sidetone_8300(
             *level = next;
             *wrote = true;
             Ok(vec![next])
+        }
+        _ => Err(0x07),
+    }
+}
+
+fn handle_equalizer_8310(
+    dev: &mut VirtualDeviceFirmware,
+    fn_id: u8,
+    params: &[u8],
+    wrote: &mut bool,
+    malformed: &mut bool,
+) -> Result<Vec<u8>, u8> {
+    let Some(eq) = dev.equalizer.as_mut() else {
+        return Err(0x09);
+    };
+    let count = eq.frequencies_hz.len();
+    match fn_id {
+        0x00 => {
+            let db_range = eq.db_max.max((-eq.db_min).max(0)) as u8;
+            Ok(vec![
+                count as u8,
+                db_range,
+                0x00,
+                eq.db_min as u8,
+                eq.db_max as u8,
+            ])
+        }
+        0x01 => {
+            let start = usize::from(params.first().copied().unwrap_or(0));
+            if start >= count {
+                return Err(0x02);
+            }
+            let take = (count - start).min(7);
+            let mut out = Vec::with_capacity(1 + take * 2);
+            out.push(start as u8);
+            for &freq in &eq.frequencies_hz[start..start + take] {
+                out.extend_from_slice(&freq.to_be_bytes());
+            }
+            Ok(out)
+        }
+        0x02 => Ok(eq.gains_db.iter().map(|&g| g as u8).collect()),
+        0x03 => {
+            if params.len() < 1 + count || params[0] != 0x02 {
+                *malformed = true;
+                return Err(0x02);
+            }
+            let mut next = Vec::with_capacity(count);
+            for &raw in &params[1..1 + count] {
+                let g = raw as i8;
+                if !(eq.db_min..=eq.db_max).contains(&g) {
+                    *malformed = true;
+                    return Err(0x02);
+                }
+                next.push(g);
+            }
+            eq.gains_db = next;
+            *wrote = true;
+            Ok(params[..1 + count].to_vec())
         }
         _ => Err(0x07),
     }

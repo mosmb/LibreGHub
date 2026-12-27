@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 No release binaries exist yet. LibreGHub is Pre-V1.
 
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- **Lot B end-to-end wiring** across Workbench GUI, `libreghub-cli`, `libreghub-probe`, and raw-wire self-test suite (`16/16` scenarios):
+  - Hardware headset EQ (`0x8310`): preset pills (`FLAT`, `BASS`, `FPS`, `VOICE`), interactive signed dB band controls (`64Hz..16kHz`), `get-eq` / `set-eq (--preset | --gains | <b0,b1,...>)` CLI commands (supporting negative gain strings), read-only probe reporting, and 5-band / 10-band virtual firmware emulation.
+  - Headset auto-power-off (`0x1F20` v2+): `OFF`/`5m`/`15m`/`30m` UI pills, `set-auto-off <0..=255|never>` CLI command, read-only probe reporting, and fail-closed `0x1F20` v1 zero-TX guard.
+  - HERO 2 extended DPI (`0x2202`): `LINK X/Y` toggle pill, split Y DPI slider, and `LOW`/`MED`/`HIGH` lift-off distance (`LOD`) pills wired to `set_dpi_with_lod`.
+  - Onboard backup restore & portable JSON profiles: 1-click `Restore Latest` button (validating device/slot and writing via `write_onboard_profile` so a pre-restore safety backup is always captured), `Export JSON` / `Import JSON` actions, and `backups`, `restore-backup [--slot <1..=5>]`, `export-profile <path>`, `import-profile <path>` CLI commands.
+- **Cross-platform native HID & desktop shell wiring** (`NativeHidTransport`, `default_libreghub_data_dir()`, `default_backups_dir()`, `default_auto_switch_path()`, `default_profiles_export_dir()`, `query_start_at_login()`, `set_start_at_login()`):
+  - Windows (`Win32`), macOS (`IOKit` + `AppKit` + `LaunchAgent` plist), and Linux (`hidraw`/`sysfs` + safe pure-Rust `X11` + XDG `.desktop` autostart) with platform-aware `Start with Windows` / `Start at Login` label.
+  - Self-test Scenario 15 (`lot-b-headset-eq-auto-off-hero2-and-backup-restore`) and Scenario 16 (`cross-platform-hid-descriptors-and-x11-protocol`).
+  - Workspace version bumped from `0.2.0` to `0.3.0`.
+
 ## [Unreleased]
 
 ### Added

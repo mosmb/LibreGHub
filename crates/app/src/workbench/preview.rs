@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use domain::PollingRate;
+use domain::{HeadsetEqPreset, PollingRate};
 use win32_shell::{HostMetrics, RenderedFrame};
 
 use crate::workbench::canvas::Canvas;
@@ -57,6 +57,11 @@ pub fn render_all_previews(output_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut hs = WorkbenchController::new_mock();
     hs.draw_caption_buttons = true;
     hs.select_device("g-pro-x-headset");
+    if let Some(dev) = hs.active_device_mut() {
+        let _ = dev
+            .panel
+            .apply_headset_eq_preset(HeadsetEqPreset::FpsFootsteps);
+    }
     let (frame, _) = render_main_window(&hs, 1040, 680, base_metrics);
     written.push(flush_preview(output_dir, "headset.png", frame)?);
 

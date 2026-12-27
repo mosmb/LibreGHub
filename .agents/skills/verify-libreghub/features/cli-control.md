@@ -4,7 +4,7 @@
 
 ## Sub-features
 
-- `cli-meta` reports help text and version `0.2.0` (`-h`/`--help`, `-V`/`--version`).
+- `cli-meta` reports help text and version `0.3.0` (`-h`/`--help`, `-V`/`--version`).
 - `cli-list` lists discovered peripherals, kinds, USB IDs, and capabilities.
 - `cli-battery` reports battery percentage and charging state for wireless devices.
 - `cli-set-dpi` applies symmetric or asymmetric `XxY` DPI (`50..=32000`) with optional `--lod low|medium|high`.
@@ -13,6 +13,8 @@
 - `cli-set-rgb` applies RAM-only LIGHTSYNC RGB effects (`off`, `static`, `breathing`, `cycle`, or `#RRGGBB`) with optional `--period`, `--brightness`, and `--zone`.
 - `cli-set-sidetone` sets headset microphone sidetone (`0..=100`).
 - `cli-set-keys` applies RAM-only `0x8081` per-key RGB presets (`off`, `fps`, `moba`, `arrows`), `--base`, `--accent`, `--brightness`, and `KEY=#RRGGBB` overrides (groups `WASD`, `ZQSD`, `ARROWS`, `FKEYS`, `MODIFIERS`, or raw `0xNN`).
+- `cli-lot-b-eq-and-auto-off` reads/writes `0x8310` hardware EQ (`get-eq`, `set-eq --preset flat|bass|fps|voice | --gains <b0,b1,...> | <b0,b1,...>` including negative dB strings) and `0x1F20` v2+ auto-power-off (`set-auto-off <0..=255|never>`).
+- `cli-lot-b-backups-and-profiles` lists backups (`backups`), restores safely with a pre-restore backup (`restore-backup [--slot <1..=5>]`), and exports/imports portable JSON envelopes (`export-profile <path>`, `import-profile <path>`).
 - `cli-device-select` selects a target device with `--device <id|substring|kind|1-based-index>` and fails cleanly on ambiguity.
 - `cli-safety-exit-codes` emits exit code `0` (ok), `1` (device/runtime/read-only error), or `2` (usage/validation error) with JSON error envelopes when `--json` is passed, and blocks writes with zero TX in read-only mode.
 - `cli-live-usb` (`verified-unreachable` on macOS) drives physical Logitech G devices without `--mock`. Prerequisite: Windows 10/11 x64 host with physical Logitech G USB HID++ 2.0 peripheral(s) attached.
@@ -31,7 +33,7 @@ Preconditions:
 - `$PROOF_DIR` exists at `/data/OpenBot/Shared/forge/verify/<run-id>/`.
 - No physical Logitech G USB device is required when `--mock` is passed.
 
-- **Version and help.** Check CLI identity and documented commands. Run `mac cargo run --quiet --bin libreghub-cli -- --version` and `mac cargo run --quiet --bin libreghub-cli -- --help`. Exit code is `0`; stdout reports `libreghub-cli 0.2.0` and lists all 8 commands plus exit codes `0`, `1`, and `2`.
+- **Version and help.** Check CLI identity and documented commands. Run `mac cargo run --quiet --bin libreghub-cli -- --version` and `mac cargo run --quiet --bin libreghub-cli -- --help`. Exit code is `0`; stdout reports `libreghub-cli 0.3.0` and lists all 15 commands plus exit codes `0`, `1`, and `2`.
 - **List mock devices.** Inspect the simulated trio. Run `mac cargo run --quiet --bin libreghub-cli -- --mock list --json > "$PROOF_DIR/cli-list.json"`. Exit code is `0`; JSON has `"ok": true` and 3 devices (mouse, keyboard, headset).
 - **Read battery.** Query battery state. Run `mac cargo run --quiet --bin libreghub-cli -- --mock battery --json > "$PROOF_DIR/cli-battery.json"`. Exit code is `0`; JSON has `"ok": true` and battery fields for the discovered devices.
 - **Mouse DPI, polling, and profile slot.** Drive mouse controls. Run `mac cargo run --quiet --bin libreghub-cli -- --mock set-dpi 1600x1200 --json`, `mac cargo run --quiet --bin libreghub-cli -- --mock set-polling 4000 --json`, and `mac cargo run --quiet --bin libreghub-cli -- --mock --device mouse set-profile 2 --json`. Each exits `0` with `"ok": true`.

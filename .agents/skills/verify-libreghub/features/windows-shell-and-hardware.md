@@ -33,7 +33,7 @@ Preconditions:
 
 ## Gotchas
 
-- `crates/hid-windows/src/win32_ffi.rs` and `crates/win32-shell/src/win32_gui.rs` are the only two files allowed by `scripts/pr-check.sh` to contain `unsafe`.
+- `crates/hid-windows/src/{win32_ffi,linux_hidraw,macos_iokit}.rs` and `crates/win32-shell/src/{win32_gui,macos_cocoa}.rs` are the only files allowed by `scripts/pr-check.sh` to contain `unsafe`. `linux_x11.rs` and `login_startup.rs` remain 100% safe Rust.
 - `libreghub.exe` uses `windows_subsystem = "windows"` in release builds; `libreghub-cli.exe` and `libreghub-probe.exe` are console subsystem executables so stdout/stderr/exit codes work in PowerShell.
 - Cross-compilation (`cargo clippy --target x86_64-pc-windows-gnu` and `cargo build --release --target x86_64-pc-windows-gnu`) proves compilation and DLL imports only; it does not verify Win32 runtime message routing, GDI rendering, registry permissions, or physical HID++ 2.0 packet exchanges.
 - When running on real Windows hardware later, always start with `libreghub-probe --json` (read-only) before running any write subcommand or committing onboard profile edits.
