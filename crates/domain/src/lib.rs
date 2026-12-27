@@ -9,12 +9,15 @@ pub mod button_action;
 pub mod button_mapping;
 pub mod charging_state;
 pub mod connection_mode;
+pub mod custom_per_key_theme;
 pub mod device_capability;
 pub mod device_info;
 pub mod device_kind;
 pub mod domain_error;
 pub mod dpi_config;
 pub mod dpi_stage;
+pub mod fn_inversion;
+pub mod game_mode;
 pub mod headset_eq;
 pub mod import_report;
 pub mod import_warning;
@@ -45,12 +48,18 @@ pub use button_action::ButtonAction;
 pub use button_mapping::ButtonMapping;
 pub use charging_state::ChargingState;
 pub use connection_mode::ConnectionMode;
+pub use custom_per_key_theme::CustomPerKeyTheme;
 pub use device_capability::DeviceCapability;
 pub use device_info::DeviceInfo;
 pub use device_kind::DeviceKind;
 pub use domain_error::DomainError;
 pub use dpi_config::DpiConfig;
 pub use dpi_stage::DpiStage;
+pub use fn_inversion::FnInversionState;
+pub use game_mode::{
+    GameModeConfig, GAME_MODE_ALL_KNOWN_MASK, GAME_MODE_CAPS_LOCK, GAME_MODE_INSERT,
+    GAME_MODE_NUM_LOCK, GAME_MODE_SCROLL_LOCK, GAME_MODE_WINDOWS,
+};
 pub use headset_eq::{HeadsetEqBand, HeadsetEqConfig, HeadsetEqInfo, HeadsetEqPreset};
 pub use import_report::ImportReport;
 pub use import_warning::{ImportWarning, ImportWarningCode};

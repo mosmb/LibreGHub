@@ -27,4 +27,8 @@ pub enum DeviceCapability {
     HeadsetEqualizer,
     /// Headset auto-power-off timeout control (`0x1F20` v2+).
     HeadsetAutoPowerOff,
+    /// Keyboard Game Mode / key-disable control (`0x4521` or `0x4522`).
+    GameMode,
+    /// Keyboard Fn-key inversion control (`0x40A0`, `0x40A2`, or `0x40A3`).
+    FnInversion,
 }

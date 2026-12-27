@@ -172,7 +172,14 @@ pub fn encode_set_mapping(
             }
         },
         ButtonAction::DpiCycle => CID_DPI_CYCLE,
-        ButtonAction::KeyCombo { .. } | ButtonAction::MacroRef(_) | ButtonAction::Disabled => {
+        ButtonAction::KeyCombo { .. }
+        | ButtonAction::ConsumerControl(_)
+        | ButtonAction::MacroRef(_)
+        | ButtonAction::Disabled
+        | ButtonAction::DpiShift
+        | ButtonAction::DpiUp
+        | ButtonAction::DpiDown
+        | ButtonAction::ProfileCycle => {
             if mapping.diverted {
                 0x0000
             } else {
