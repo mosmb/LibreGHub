@@ -1645,3 +1645,55 @@ fn lot_b_headset_eq_and_auto_power_off_controls_and_ro_guard() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn select_lod_preserves_unrelated_dirty_onboard_edits() {
+    let mut controller = WorkbenchController::new_mock();
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+
+    controller
+        .active_device_mut()
+        .unwrap()
+        .panel
+        .set_polling_rate(PollingRate::Hz4000)
+        .expect("4kHz supported");
+    assert!(controller.active_device().unwrap().panel.is_dirty);
+
+    let (_frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    let lod_high = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SelectLod(domain::LiftOffDistance::High) => Some(r.rect),
+            _ => None,
+        })
+        .expect("LOD HIGH pill");
+
+    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: lod_high.x + lod_high.w * 0.5,
+        y: lod_high.y + lod_high.h * 0.5,
+    });
+
+    let active = controller.active_device().unwrap();
+    assert_eq!(active.panel.lod, Some(domain::LiftOffDistance::High));
+    assert_eq!(active.panel.polling_rate, Some(PollingRate::Hz4000));
+    assert!(
+        active.panel.is_dirty,
+        "LOD update must not clear unrelated dirty onboard edits"
+    );
+    assert!(active.panel.commit_bar.can_write());
+    assert!(active.panel.commit_bar.can_revert());
+
+    controller.active_device_mut().unwrap().panel.revert();
+    assert_eq!(
+        controller.active_device().unwrap().panel.polling_rate,
+        Some(PollingRate::Hz1000)
+    );
+    assert!(!controller.active_device().unwrap().panel.is_dirty);
+}

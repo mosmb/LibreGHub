@@ -35,6 +35,7 @@ use win32_shell::{
     WindowKind,
 };
 
+use crate::backup_scope::DeviceIdScopedBackupStore;
 use crate::selftest::VirtualReceiverFirmware;
 use crate::workbench::canvas::to_shell_color;
 use crate::workbench::layout::{
@@ -1276,11 +1277,15 @@ impl WorkbenchController {
             || dev.backend.has_feature(FeatureId::COLOR_LEDS);
 
         if writable_onboard {
-            match dev
-                .backend
-                .write_onboard_profile(&profile, self.backup_store.as_mut(), ts)
-            {
-                Ok(backup) => {
+            let dev_id = dev.summary.id.clone();
+            let write_result = {
+                let mut scoped =
+                    DeviceIdScopedBackupStore::new(self.backup_store.as_mut(), &dev_id);
+                dev.backend.write_onboard_profile(&profile, &mut scoped, ts)
+            };
+            match write_result {
+                Ok(mut backup) => {
+                    backup.device_id = dev_id.clone();
                     let label = format!(
                         "slot-{}-ts-{}.json",
                         backup.slot, backup.captured_at_epoch_secs
@@ -1488,11 +1493,15 @@ impl WorkbenchController {
                 return;
             }
         };
-        match dev
-            .backend
-            .write_onboard_profile(&validated_profile, self.backup_store.as_mut(), ts)
-        {
-            Ok(safety_backup) => {
+        let write_result = {
+            let mut scoped =
+                DeviceIdScopedBackupStore::new(self.backup_store.as_mut(), &selected_id);
+            dev.backend
+                .write_onboard_profile(&validated_profile, &mut scoped, ts)
+        };
+        match write_result {
+            Ok(mut safety_backup) => {
+                safety_backup.device_id = selected_id.clone();
                 if let Some(slot) = dev
                     .panel
                     .slots
@@ -1682,6 +1691,8 @@ impl WorkbenchController {
             HitTarget::SelectLod(lod) => {
                 let theme = self.theme;
                 if let Some(dev) = self.active_device_mut() {
+                    let was_dirty = dev.panel.is_dirty;
+                    let prev_lod = dev.panel.lod;
                     if dev.panel.set_lod(lod).is_ok()
                         && dev.backend.has_feature(FeatureId::EXTENDED_ADJUSTABLE_DPI)
                     {
@@ -1691,9 +1702,16 @@ impl WorkbenchController {
                                     if !dev.panel.is_read_only {
                                         dev.panel.safety_banner = None;
                                     }
-                                    dev.panel.sync_committed_snapshot();
+                                    if !was_dirty {
+                                        dev.panel.sync_committed_snapshot();
+                                    }
                                 }
                                 Err(err) => {
+                                    if was_dirty {
+                                        dev.panel.lod = prev_lod;
+                                    } else {
+                                        dev.panel.revert();
+                                    }
                                     dev.panel.safety_banner = Some(SafetyBanner {
                                         severity: BannerSeverity::Error,
                                         title: "LOD update failed".to_string(),
@@ -3120,4 +3138,119 @@ fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{execute_cli, parse_args, SessionCliBackend, EXIT_OK};
+    use crate::selftest::profiles;
+    use domain::UsbId;
+    use hid_windows::{VirtualHidBus, VirtualUsbDevice};
+
+    #[test]
+    fn receiver_backup_device_id_scoped_to_canonical_id_for_workbench_and_cli() {
+        let mut bus = VirtualHidBus::new();
+        bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+            UsbId::logitech(0xC54D),
+            0xDEAD_C54D,
+        ));
+        let iface = &bus.enumerate_interfaces()[0];
+
+        let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+        rx.attach_slot(0x01, profiles::g_pro_x_superlight_2());
+        let transport = VirtualHidTransport::open(iface, 0x01, rx).expect("open virtual rx");
+        let transport_id = transport.device_info().id.clone();
+
+        let mut controller = WorkbenchController::new_mock();
+        controller.devices.clear();
+        controller.selected_device_id = None;
+        controller.set_backup_store(Box::new(InMemoryBackupStore::new()));
+        controller.add_hydrated_virtual_session(DeviceSession::new(transport));
+
+        let canonical_id = controller
+            .active_device()
+            .expect("hydrated sl2")
+            .summary
+            .id
+            .clone();
+        assert_ne!(
+            canonical_id, transport_id,
+            "test requires receiver transport id to differ from canonical device id"
+        );
+
+        controller
+            .active_device_mut()
+            .unwrap()
+            .panel
+            .set_polling_rate(PollingRate::Hz4000)
+            .expect("4kHz supported");
+        controller.commit_active_onboard();
+
+        let after_commit = controller.active_device().expect("sl2");
+        assert!(!after_commit.panel.is_dirty);
+        assert_eq!(after_commit.panel.backup_history.entries.len(), 1);
+        assert!(after_commit.panel.backup_history.can_restore);
+
+        controller.restore_latest_backup();
+        let after_restore = controller.active_device().expect("sl2");
+        assert!(
+            after_restore.panel.backup_history.entries.len() >= 2,
+            "restore must save pre-restore safety backup under canonical id"
+        );
+        assert!(
+            after_restore
+                .panel
+                .backup_history
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Restored slot 1")),
+            "unexpected status message: {:?}",
+            after_restore.panel.backup_history.status_message
+        );
+
+        let mut rx_cli = VirtualReceiverFirmware::lightspeed_20b();
+        rx_cli.attach_slot(0x01, profiles::g_pro_x_superlight_2());
+        let cli_transport = VirtualHidTransport::open(iface, 0x01, rx_cli).expect("open cli rx");
+        let mut cli_session = DeviceSession::new(cli_transport);
+        cli_session.discover().expect("discover");
+        let (raw, prof) = cli_session.read_onboard_profile(0).expect("read slot 0");
+        let cli_seed = ProfileBackup {
+            device_id: canonical_id.clone(),
+            slot: 0,
+            captured_at_epoch_secs: 1_735_230_120,
+            profile: prof,
+            raw_payload_hex: onboard_profiles::to_lower_hex(&raw),
+        };
+        let mut cli_store = InMemoryBackupStore::new();
+        cli_store.save_backup(&cli_seed).expect("seed backup");
+        let mut cli_backend = SessionCliBackend::from_sessions_with_backup_store(
+            "virtual",
+            vec![cli_session],
+            Box::new(cli_store),
+        );
+
+        let list_out = execute_cli(
+            &parse_args(&["backups", "--json"]).unwrap(),
+            &mut cli_backend,
+        );
+        assert_eq!(list_out.exit_code, EXIT_OK);
+        assert!(list_out.stdout.contains(&canonical_id));
+
+        let restore_out = execute_cli(
+            &parse_args(&["restore-backup", "--slot", "1", "--json"]).unwrap(),
+            &mut cli_backend,
+        );
+        assert_eq!(restore_out.exit_code, EXIT_OK, "{}", restore_out.stdout);
+        let list_after = execute_cli(
+            &parse_args(&["backups", "--json"]).unwrap(),
+            &mut cli_backend,
+        );
+        let parsed = data::parse_json(&list_after.stdout).expect("valid backups json");
+        let count = parsed
+            .get("backups")
+            .and_then(data::JsonValue::as_array)
+            .map(<[data::JsonValue]>::len);
+        assert_eq!(count, Some(2));
+    }
 }

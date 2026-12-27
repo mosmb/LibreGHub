@@ -41,7 +41,7 @@ Preconditions:
 - **Per-key RGB presets and overrides.** Drive `0x8081` RAM-only per-key lighting. Run `mac cargo run --quiet --bin libreghub-cli -- --mock set-keys --preset fps --json > "$PROOF_DIR/cli-set-keys-fps.json"` and `mac cargo run --quiet --bin libreghub-cli -- --mock set-keys ZQSD=#00FFAA ESC=#FF2244 --base "#101420" --json`. Each exits `0` with `"ok": true`.
 - **Usage error exit code (`2`).** Trigger argument validation. Run `mac cargo run --quiet --bin libreghub-cli -- --json set-dpi 99999 > "$PROOF_DIR/cli-usage-error.json"; echo "exit=$?"`. Exit code is `2`; stdout contains a JSON error envelope with `"ok": false`.
 - **Integration test safety suite.** Prove read-only 0-TX gating, LOD/asymmetric DPI rejection, ambiguity errors, and serial redaction. Run `mac cargo test -p app --test cli_tests`. Exit code is `0` with all tests in `cli_tests` passing.
-- **Live USB invocation (Windows-only check).** Omit `--mock` on a Windows 10/11 x64 host with attached Logitech G hardware. On macOS this path is `verified-unreachable`; running without `--mock` returns exit code `1` with an unsupported-platform transport error.
+- **Live USB invocation (hardware-dependent check).** Omit `--mock` on a host with attached Logitech G hardware. On macOS, `NativeHidTransport` dispatches to `IOKit` (returning 0 devices when no Logitech hardware is attached); physical USB control remains `verified-unreachable` without attached Logitech G hardware.
 
 ## Gotchas
 
