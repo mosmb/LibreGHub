@@ -2,10 +2,11 @@
 
 use core_designsystem::{ColorToken, DesignTheme};
 use domain::{
-    AppProfileRule, AutoSwitchConfig, BatteryStatus, ButtonAction, ButtonMapping, ChargingState,
-    ConnectionMode, DeviceCapability, DeviceInfo, DeviceKind, DomainError, DpiConfig, DpiStage,
-    ImportReport, ImportWarning, ImportedProfile, LightingConfig, LightingEffect, OnboardProfile,
-    PerKeyPreset, PollingRate, RgbColor, SidetoneLevel, UsbId,
+    AppProfileRule, AutoPowerOffTimeout, AutoSwitchConfig, BatteryStatus, ButtonAction,
+    ButtonMapping, ChargingState, ConnectionMode, DeviceCapability, DeviceInfo, DeviceKind,
+    DomainError, DpiConfig, DpiStage, HeadsetEqConfig, HeadsetEqInfo, HeadsetEqPreset,
+    ImportReport, ImportWarning, ImportedProfile, LiftOffDistance, LightingConfig, LightingEffect,
+    OnboardProfile, PerKeyPreset, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UsbId,
 };
 use ui::{
     AppViewState, AutoSwitchViewState, BannerSeverity, CommitBarState, ControlPanelState,
@@ -360,7 +361,9 @@ fn control_panel_rejects_high_speed_polling_without_capability_and_tracks_headse
     );
     let notice = headset.v2_notice.as_ref().unwrap();
     assert_eq!(notice.badge, "V2");
-    assert_eq!(notice.title, "Software EQ & Blue VO!CE · Planned for V2");
+    assert_eq!(notice.title, "Blue VO!CE & APO Mic FX · Planned for V2");
+    assert!(notice.body.contains("0x8310"));
+    assert!(notice.body.contains("0x1F20"));
 
     headset
         .set_sidetone(SidetoneLevel::new(50).unwrap())
@@ -1356,4 +1359,106 @@ fn control_panel_gates_per_key_preset_by_capability_and_read_only() {
         Err(DomainError::ReadOnlyMode { .. })
     ));
     assert_eq!(kb.per_key_preset, PerKeyPreset::FpsWasdZqsd);
+}
+
+#[test]
+fn control_panel_handles_extended_dpi_lod_eq_auto_off_and_backup_history() {
+    let theme = DesignTheme::dark_default();
+
+    // Mouse: extended DPI X/Y, LOD, and backup history.
+    let mut mouse =
+        ControlPanelState::from_device(&sample_mouse(true), mouse_slots(), 0, None, None, &theme);
+    mouse.hydrate_extended_dpi(true, true, Some(LiftOffDistance::Medium));
+    assert!(mouse.supports_independent_xy);
+    assert!(mouse.supports_lod);
+    assert_eq!(mouse.lod, Some(LiftOffDistance::Medium));
+
+    mouse.set_independent_xy_enabled(true).unwrap();
+    assert!(mouse.independent_xy_enabled);
+    mouse
+        .set_dpi(DpiConfig::new(0, vec![DpiStage::new(0, 1600, 1200).unwrap()]).unwrap())
+        .unwrap();
+    mouse.set_independent_xy_enabled(false).unwrap();
+    assert_eq!(mouse.dpi.as_ref().unwrap().current().unwrap().y, 1600);
+
+    mouse.set_lod(LiftOffDistance::High).unwrap();
+    assert_eq!(mouse.lod, Some(LiftOffDistance::High));
+    assert!(mouse.is_dirty);
+
+    let older = ProfileBackup {
+        device_id: "g-pro-x-lightspeed".into(),
+        slot: 0,
+        captured_at_epoch_secs: 100,
+        profile: mouse_slots()[0].clone(),
+        raw_payload_hex: "aa".into(),
+    };
+    let newer = ProfileBackup {
+        device_id: "g-pro-x-lightspeed".into(),
+        slot: 1,
+        captured_at_epoch_secs: 200,
+        profile: mouse_slots()[1].clone(),
+        raw_payload_hex: "bb".into(),
+    };
+    mouse.set_backup_entries(vec![older, newer]);
+    assert!(mouse.backup_history.can_restore);
+    assert_eq!(mouse.backup_history.entries.len(), 2);
+    assert_eq!(mouse.backup_history.entries[0].captured_at_epoch_secs, 200);
+    assert_eq!(mouse.backup_history.entries[0].slot, 1);
+
+    mouse.set_read_only("locked", &theme);
+    assert!(!mouse.backup_history.can_restore);
+    assert!(matches!(
+        mouse.set_lod(LiftOffDistance::Low),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        mouse.set_independent_xy_enabled(true),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+
+    // Headset: EQ bands/presets and auto-power-off (direct write, no dirty flag).
+    let mut hs_info = sample_headset();
+    hs_info
+        .capabilities
+        .push(DeviceCapability::HeadsetEqualizer);
+    hs_info
+        .capabilities
+        .push(DeviceCapability::HeadsetAutoPowerOff);
+    let mut headset = ControlPanelState::from_device(&hs_info, Vec::new(), 0, None, None, &theme);
+    let eq_info = HeadsetEqInfo::new(5, -12, 12, vec![64, 250, 1000, 4000, 16000]).unwrap();
+    headset.hydrate_headset_eq(HeadsetEqConfig::flat(eq_info));
+    headset.hydrate_auto_power_off(AutoPowerOffTimeout::new(15));
+    assert_eq!(headset.headset_eq_preset, Some(HeadsetEqPreset::Flat));
+
+    headset.set_headset_eq_band(0, 6).unwrap();
+    assert_eq!(headset.headset_eq.as_ref().unwrap().gains_db[0], 6);
+    assert_eq!(headset.headset_eq_preset, None);
+    assert!(headset.set_headset_eq_band(0, 20).is_err());
+
+    headset
+        .apply_headset_eq_preset(HeadsetEqPreset::VoiceClarity)
+        .unwrap();
+    assert_eq!(
+        headset.headset_eq_preset,
+        Some(HeadsetEqPreset::VoiceClarity)
+    );
+    headset
+        .set_auto_power_off(AutoPowerOffTimeout::disabled())
+        .unwrap();
+    assert!(headset.auto_power_off.unwrap().is_disabled());
+    assert!(!headset.is_dirty);
+
+    headset.set_read_only("locked", &theme);
+    assert!(matches!(
+        headset.set_headset_eq_band(1, 2),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        headset.apply_headset_eq_preset(HeadsetEqPreset::Flat),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        headset.set_auto_power_off(AutoPowerOffTimeout::new(5)),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
 }

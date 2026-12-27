@@ -12,13 +12,13 @@ pub struct V2ScopeNotice {
 }
 
 impl V2ScopeNotice {
-    /// Returns the factual V2 boundary notice for headset audio EQ and Blue VO!CE.
+    /// Returns the factual V2 boundary notice for headset software mic FX and Blue VO!CE.
     #[must_use]
     pub fn headset_audio() -> Self {
         Self {
             badge: "V2".to_string(),
-            title: "Software EQ & Blue VO!CE · Planned for V2".to_string(),
-            body: "V1 exposes verified native USB HID++ controls only. Software audio EQ and Blue VO!CE require a Windows APO audio driver and are scheduled for V2.".to_string(),
+            title: "Blue VO!CE & APO Mic FX · Planned for V2".to_string(),
+            body: "Hardware EQ (0x8310), sidetone (0x8300), and auto-power-off (0x1F20 v2) are supported where advertised by the headset. Blue VO!CE and software APO microphone effects require a Windows audio driver and remain planned for V2.".to_string(),
         }
     }
 }
