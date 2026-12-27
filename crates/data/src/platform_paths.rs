@@ -75,6 +75,12 @@ pub fn default_per_key_themes_path() -> PathBuf {
     default_libreghub_data_dir().join("per_key_themes.json")
 }
 
+/// Returns the default path for user application preferences (`preferences.json`).
+#[must_use]
+pub fn default_preferences_path() -> PathBuf {
+    default_libreghub_data_dir().join("preferences.json")
+}
+
 fn non_empty(value: Option<&OsStr>) -> Option<&OsStr> {
     value.filter(|v| !v.is_empty())
 }
