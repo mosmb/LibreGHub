@@ -2,12 +2,15 @@
 
 use core_designsystem::DesignTheme;
 use domain::{
-    ButtonMapping, DpiConfig, LightingConfig, LightingEffect, PerKeyPreset, SidetoneLevel,
+    ButtonMapping, DpiConfig, KeyLedColor, LightingConfig, LightingEffect, PerKeyPreset,
+    SidetoneLevel,
 };
 use win32_shell::{ShellColor, ShellRect, TextAlign};
 
 use crate::workbench::canvas::{rgb_to_shell, to_shell_color, Canvas};
-use crate::workbench::layout::{HitRegion, HitTarget, MouseZone, TKL_KEYS};
+use crate::workbench::layout::{
+    tkl_control_to_hid_usage, HitRegion, HitTarget, MouseZone, TKL_KEYS,
+};
 
 /// Colors used for DPI stage LED dots (matching `SPEC.md` semantic signal rule).
 pub const DPI_STAGE_COLORS: [ShellColor; 5] = [
@@ -429,6 +432,8 @@ pub fn draw_keyboard_schematic(
     mappings: &[ButtonMapping],
     selected_key_index: usize,
     per_key_preset: PerKeyPreset,
+    per_key_painted: &[KeyLedColor],
+    per_key_paint_mode: bool,
     animation_phase: f32,
     reduced_motion: bool,
     hits: &mut Vec<HitRegion>,
@@ -585,15 +590,25 @@ pub fn draw_keyboard_schematic(
         let key_rect = ShellRect::new(kx, ky, kw, kh);
 
         let is_selected = idx == selected_key_index;
-        let is_preset_key = !highlight_keys.is_empty()
-            && tkl_control_to_hid_usage(spec.control_id)
-                .is_some_and(|usage| highlight_keys.contains(&usage));
+        let hid_usage = tkl_control_to_hid_usage(spec.control_id);
+        let painted_color = hid_usage.and_then(|usage| {
+            per_key_painted
+                .iter()
+                .find(|entry| entry.key_code == usage)
+                .map(|entry| rgb_to_shell(entry.color.r, entry.color.g, entry.color.b))
+        });
+        let is_preset_key = painted_color.is_none()
+            && !highlight_keys.is_empty()
+            && hid_usage.is_some_and(|usage| highlight_keys.contains(&usage));
+        let key_accent = painted_color.unwrap_or(preset_accent);
         let has_bind = mappings.iter().any(|m| m.control_id == spec.control_id);
 
         canvas.fill_rounded_rect(
             key_rect,
             3.5 * scale,
-            if is_selected {
+            if let Some(paint) = painted_color {
+                paint.with_alpha(92)
+            } else if is_selected {
                 accent.with_alpha(58)
             } else if is_preset_key {
                 preset_accent.with_alpha(46)
@@ -604,21 +619,21 @@ pub fn draw_keyboard_schematic(
         canvas.stroke_rounded_rect(
             key_rect,
             3.5 * scale,
-            if is_selected || is_preset_key {
+            if is_selected || is_preset_key || painted_color.is_some() {
                 1.4 * scale
             } else {
                 0.9 * scale
             },
             if is_selected {
                 accent
-            } else if is_preset_key {
-                preset_accent
+            } else if painted_color.is_some() || is_preset_key {
+                key_accent
             } else {
                 ShellColor::rgba(255, 255, 255, 30)
             },
         );
 
-        if is_preset_key {
+        if painted_color.is_some() || is_preset_key {
             let bar_h = (2.4 * scale).max(1.8);
             canvas.fill_rect(
                 ShellRect::new(
@@ -627,7 +642,7 @@ pub fn draw_keyboard_schematic(
                     (kw - 4.0 * scale).max(1.0),
                     bar_h,
                 ),
-                preset_accent,
+                key_accent,
             );
         } else if rgb_alpha > 0.02 {
             let bar_h = (2.0 * scale).max(1.4);
@@ -691,7 +706,17 @@ pub fn draw_keyboard_schematic(
         Some(LightingEffect::ColorCycle { .. }) => "Mode: Color Cycle",
         Some(LightingEffect::Off) | None => "Mode: Off",
     };
-    let full_legend = if per_key_preset == PerKeyPreset::Off {
+    let full_legend = if per_key_paint_mode {
+        format!(
+            "{mode_label} · 0x8081: PAINT ({} keys)",
+            per_key_painted.len()
+        )
+    } else if !per_key_painted.is_empty() && per_key_preset == PerKeyPreset::Off {
+        format!(
+            "{mode_label} · 0x8081: Custom ({} keys)",
+            per_key_painted.len()
+        )
+    } else if per_key_preset == PerKeyPreset::Off {
         mode_label.to_string()
     } else {
         format!("{mode_label} · 0x8081: {}", per_key_preset.label())
@@ -706,37 +731,6 @@ pub fn draw_keyboard_schematic(
         TextAlign::Center,
         false,
     );
-}
-
-const fn tkl_control_to_hid_usage(control_id: u16) -> Option<u8> {
-    match control_id {
-        0x0112 => Some(0x1E),
-        0x0113 => Some(0x1F),
-        0x0114 => Some(0x20),
-        0x0115 => Some(0x21),
-        0x0123 => Some(0x14),
-        0x0124 => Some(0x1A),
-        0x0125 => Some(0x08),
-        0x0126 => Some(0x15),
-        0x0134 => Some(0x04),
-        0x0135 => Some(0x16),
-        0x0136 => Some(0x07),
-        0x0137 => Some(0x09),
-        0x0140 => Some(0xE1),
-        0x0145 => Some(0x05),
-        0x014B => Some(0xE5),
-        0x014C => Some(0x52),
-        0x014D => Some(0xE0),
-        0x014E => Some(0xE3),
-        0x014F => Some(0xE2),
-        0x0150 => Some(0x2C),
-        0x0151 => Some(0xE6),
-        0x0154 => Some(0xE4),
-        0x0155 => Some(0x50),
-        0x0156 => Some(0x51),
-        0x0157 => Some(0x4F),
-        _ => None,
-    }
 }
 
 fn resolve_lighting_glow(

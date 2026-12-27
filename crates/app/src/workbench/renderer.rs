@@ -3,7 +3,7 @@
 use core_designsystem::{ColorPalette, DesignTheme};
 use domain::{
     AutoPowerOffTimeout, DeviceKind, DpiStage, HeadsetEqPreset, LiftOffDistance, LightingEffect,
-    PerKeyPreset, PollingRate,
+    MacroStep, PerKeyPreset, PollingRate,
 };
 use ui::{BannerSeverity, CommitBarState, ImportModalPhase, ImportModalState, SafetyBanner};
 use win32_shell::{HostMetrics, RenderedFrame, ShellColor, ShellRect, TextAlign};
@@ -11,7 +11,7 @@ use win32_shell::{HostMetrics, RenderedFrame, ShellColor, ShellRect, TextAlign};
 use crate::workbench::canvas::{rgb_to_shell, to_shell_color, Canvas};
 use crate::workbench::controller::{format_button_action, ManagedDevice, WorkbenchController};
 use crate::workbench::layout::{
-    HitRegion, HitTarget, DPI_SLIDER_MAX, IMPORT_MODAL_MAX_WIDTH, RAIL_WIDTH,
+    ButtonActionPreset, HitRegion, HitTarget, DPI_SLIDER_MAX, IMPORT_MODAL_MAX_WIDTH, RAIL_WIDTH,
     STACK_BREAKPOINT_WIDTH, STACK_DPI_SCALE, TITLEBAR_HEIGHT, TKL_KEYS,
 };
 use crate::workbench::schematics::{
@@ -809,6 +809,8 @@ fn draw_device_workspace(
                 &device.panel.button_mappings,
                 controller.selected_key_index,
                 preset,
+                &device.panel.per_key_painted,
+                device.panel.per_key_paint_mode,
                 controller.animation_phase,
                 reduced_motion,
                 hits,
@@ -966,6 +968,20 @@ fn draw_device_workspace(
                 hits,
             );
             cy += 12.0 * scale;
+            if device.panel.supports_game_mode || device.panel.supports_fn_inversion {
+                cy = draw_keyboard_controls_card(
+                    canvas,
+                    controls_rect.x + cp,
+                    cy,
+                    cw,
+                    scale,
+                    theme,
+                    device,
+                    enabled,
+                    hits,
+                );
+                cy += 12.0 * scale;
+            }
             cy = draw_key_remap_card(
                 canvas,
                 controls_rect.x + cp,
@@ -1695,7 +1711,7 @@ fn draw_button_mapping_card(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    let card_h = 84.0 * scale;
+    let card_h = 152.0 * scale;
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
@@ -1821,6 +1837,61 @@ fn draw_button_mapping_card(
         HitTarget::CycleMouseButtonAction,
         enabled,
     ));
+
+    let presets = &ButtonActionPreset::MOUSE_PRESETS;
+    let pgap = 4.0 * scale;
+    let py = y + 80.0 * scale;
+    let ph = 24.0 * scale;
+    let pw =
+        ((w - 28.0 * scale - pgap * (presets.len() as f32 - 1.0)) / presets.len() as f32).max(26.0);
+    for (i, &preset) in presets.iter().enumerate() {
+        let pr = ShellRect::new(x + 14.0 * scale + i as f32 * (pw + pgap), py, pw, ph);
+        let active = action == Some(&preset.to_action());
+        draw_mini_pill(
+            canvas,
+            pr,
+            preset.short_label(),
+            active,
+            enabled,
+            scale,
+            theme,
+        );
+        hits.push(HitRegion::new(
+            pr,
+            HitTarget::SelectMouseActionPreset(preset),
+            enabled,
+        ));
+    }
+
+    let my = y + 114.0 * scale;
+    let mh = 26.0 * scale;
+    let mlabel_w = 108.0 * scale;
+    canvas.draw_text(
+        ShellRect::new(x + 14.0 * scale, my, mlabel_w, mh),
+        format!("MACRO ({} steps)", device.panel.macro_steps.len()),
+        9.5 * scale,
+        600,
+        true,
+        to_shell_color(theme.colors.text_tertiary),
+        TextAlign::Left,
+        false,
+    );
+    let macro_btns: [(&str, HitTarget); 5] = [
+        ("+A", HitTarget::AddMacroStep(MacroStep::KeyDown(0x04))),
+        ("+50ms", HitTarget::AddMacroStep(MacroStep::DelayMs(50))),
+        ("-A", HitTarget::AddMacroStep(MacroStep::KeyUp(0x04))),
+        ("CLEAR", HitTarget::ClearMacroSteps),
+        ("SAVE", HitTarget::SaveMacroSector),
+    ];
+    let mx_start = x + 14.0 * scale + mlabel_w + 6.0 * scale;
+    let mgap = 5.0 * scale;
+    let mw = ((w - 28.0 * scale - mlabel_w - 6.0 * scale - mgap * 4.0) / 5.0).max(34.0);
+    for (i, (label, target)) in macro_btns.into_iter().enumerate() {
+        let mr = ShellRect::new(mx_start + i as f32 * (mw + mgap), my, mw, mh);
+        let highlight = label == "SAVE" && !device.panel.macro_steps.is_empty();
+        draw_mini_pill(canvas, mr, label, highlight, enabled, scale, theme);
+        hits.push(HitRegion::new(mr, target, enabled));
+    }
     card.bottom()
 }
 
@@ -1838,7 +1909,7 @@ fn draw_lightsync_card(
 ) -> f32 {
     let show_per_key = device.panel.supports_per_key_rgb;
     let card_h = if show_per_key {
-        196.0 * scale
+        232.0 * scale
     } else {
         156.0 * scale
     };
@@ -2074,9 +2145,223 @@ fn draw_lightsync_card(
                 enabled,
             ));
         }
+
+        let ty = y + 188.0 * scale;
+        let th = 28.0 * scale;
+        let paint_rect = ShellRect::new(x + 14.0 * scale, ty, 64.0 * scale, th);
+        draw_mini_pill(
+            canvas,
+            paint_rect,
+            "PAINT",
+            device.panel.per_key_paint_mode,
+            enabled,
+            scale,
+            theme,
+        );
+        hits.push(HitRegion::new(
+            paint_rect,
+            HitTarget::TogglePerKeyPaintMode,
+            enabled,
+        ));
+
+        let save_rect = ShellRect::new(paint_rect.right() + 6.0 * scale, ty, 84.0 * scale, th);
+        let can_save = enabled && !device.panel.per_key_painted.is_empty();
+        draw_mini_pill(
+            canvas,
+            save_rect,
+            "SAVE THEME",
+            false,
+            can_save,
+            scale,
+            theme,
+        );
+        hits.push(HitRegion::new(
+            save_rect,
+            HitTarget::SaveCustomPerKeyTheme,
+            can_save,
+        ));
+
+        let mut tx = save_rect.right() + 6.0 * scale;
+        for custom in device.panel.custom_themes.iter().take(3) {
+            let tw = (measure_text_width(custom.name(), 9.5 * scale, false) + 16.0 * scale)
+                .clamp(52.0 * scale, 96.0 * scale);
+            if tx + tw > card.right() - 14.0 * scale {
+                break;
+            }
+            let tr = ShellRect::new(tx, ty, tw, th);
+            let active = device.panel.selected_custom_theme.as_deref() == Some(custom.name());
+            draw_mini_pill(canvas, tr, custom.name(), active, enabled, scale, theme);
+            hits.push(HitRegion::new(
+                tr,
+                HitTarget::SelectCustomPerKeyTheme(custom.name().to_string()),
+                enabled,
+            ));
+            tx += tw + 5.0 * scale;
+        }
     }
 
     card.bottom()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_keyboard_controls_card(
+    canvas: &mut Canvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    scale: f32,
+    theme: &DesignTheme,
+    device: &ManagedDevice,
+    enabled: bool,
+    hits: &mut Vec<HitRegion>,
+) -> f32 {
+    let card_h = if device.panel.supports_game_mode && device.panel.supports_fn_inversion {
+        112.0 * scale
+    } else {
+        76.0 * scale
+    };
+    let card = ShellRect::new(x, y, w, card_h);
+    draw_card_frame(canvas, card, scale, theme);
+
+    canvas.draw_text(
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.55, 20.0 * scale),
+        "GAME MODE & FN",
+        12.0 * scale,
+        700,
+        false,
+        to_shell_color(theme.colors.text_primary),
+        TextAlign::Left,
+        false,
+    );
+    canvas.draw_text(
+        ShellRect::new(
+            x + w * 0.50,
+            y + 10.0 * scale,
+            w * 0.50 - 14.0 * scale,
+            20.0 * scale,
+        ),
+        "0x4521/0x4522 · 0x40A3",
+        9.5 * scale,
+        500,
+        true,
+        to_shell_color(theme.colors.text_tertiary),
+        TextAlign::Right,
+        false,
+    );
+
+    let mut ry = y + 36.0 * scale;
+    if device.panel.supports_game_mode {
+        let items: [(&str, u8); 5] = [
+            ("WIN KEY", 0xE3),
+            ("MENU", 0x65),
+            ("CAPS", 0x39),
+            ("INS", 0x49),
+            ("TAB", 0x2B),
+        ];
+        let gap = 5.0 * scale;
+        let pw = ((w - 28.0 * scale - gap * 5.0) / 6.0).max(38.0);
+        let ph = 26.0 * scale;
+        for (i, (label, usage)) in items.into_iter().enumerate() {
+            let pr = ShellRect::new(x + 14.0 * scale + i as f32 * (pw + gap), ry, pw, ph);
+            let blocked = device.panel.game_mode.disabled_usages().contains(&usage);
+            draw_mini_pill(canvas, pr, label, blocked, enabled, scale, theme);
+            hits.push(HitRegion::new(
+                pr,
+                HitTarget::ToggleGameModeKey(usage),
+                enabled,
+            ));
+        }
+        let all_rect = ShellRect::new(x + 14.0 * scale + 5.0 * (pw + gap), ry, pw, ph);
+        draw_mini_pill(
+            canvas,
+            all_rect,
+            "ALL ON",
+            !device.panel.game_mode.is_enabled(),
+            enabled,
+            scale,
+            theme,
+        );
+        hits.push(HitRegion::new(
+            all_rect,
+            HitTarget::EnableAllGameModeKeys,
+            enabled,
+        ));
+        ry += 34.0 * scale;
+    }
+
+    if device.panel.supports_fn_inversion {
+        let inverted = device.panel.fn_inversion.is_some_and(|s| s.inverted);
+        let ph = 26.0 * scale;
+        canvas.draw_text(
+            ShellRect::new(x + 14.0 * scale, ry, w * 0.56, ph),
+            "FN LOCK (F1-F12 / MEDIA)",
+            10.5 * scale,
+            600,
+            false,
+            to_shell_color(theme.colors.text_secondary),
+            TextAlign::Left,
+            false,
+        );
+        let toggle_w = 104.0 * scale;
+        let tr = ShellRect::new(card.right() - toggle_w - 14.0 * scale, ry, toggle_w, ph);
+        draw_mini_pill(
+            canvas,
+            tr,
+            if inverted { "F1-F12 ON" } else { "MEDIA ON" },
+            inverted,
+            enabled,
+            scale,
+            theme,
+        );
+        hits.push(HitRegion::new(tr, HitTarget::ToggleFnInversion, enabled));
+    }
+
+    card.bottom()
+}
+
+fn draw_mini_pill(
+    canvas: &mut Canvas,
+    rect: ShellRect,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    scale: f32,
+    theme: &DesignTheme,
+) {
+    let alpha_mult = if enabled { 255 } else { 115 };
+    canvas.fill_rounded_rect(
+        rect,
+        6.0 * scale,
+        if active {
+            to_shell_color(theme.colors.accent_bg).mul_alpha_u8(alpha_mult)
+        } else {
+            to_shell_color(theme.colors.surface_muted).mul_alpha_u8(alpha_mult)
+        },
+    );
+    canvas.stroke_rounded_rect(
+        rect,
+        6.0 * scale,
+        1.0,
+        if active {
+            to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
+        } else {
+            to_shell_color(theme.colors.border_strong).mul_alpha_u8(alpha_mult)
+        },
+    );
+    canvas.draw_text(
+        rect,
+        label,
+        9.0 * scale,
+        700,
+        false,
+        if active {
+            to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
+        } else {
+            to_shell_color(theme.colors.text_secondary).mul_alpha_u8(alpha_mult)
+        },
+        TextAlign::Center,
+        false,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2092,7 +2377,7 @@ fn draw_key_remap_card(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    let card_h = 84.0 * scale;
+    let card_h = 116.0 * scale;
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
@@ -2219,6 +2504,31 @@ fn draw_key_remap_card(
         false,
     );
     hits.push(HitRegion::new(combo, HitTarget::CycleKeyAction, enabled));
+
+    let presets = &ButtonActionPreset::KEY_PRESETS;
+    let pgap = 4.0 * scale;
+    let py = y + 80.0 * scale;
+    let ph = 24.0 * scale;
+    let pw =
+        ((w - 28.0 * scale - pgap * (presets.len() as f32 - 1.0)) / presets.len() as f32).max(30.0);
+    for (i, &preset) in presets.iter().enumerate() {
+        let pr = ShellRect::new(x + 14.0 * scale + i as f32 * (pw + pgap), py, pw, ph);
+        let active = action == Some(&preset.to_action());
+        draw_mini_pill(
+            canvas,
+            pr,
+            preset.short_label(),
+            active,
+            enabled,
+            scale,
+            theme,
+        );
+        hits.push(HitRegion::new(
+            pr,
+            HitTarget::SelectKeyActionPreset(preset),
+            enabled,
+        ));
+    }
     card.bottom()
 }
 
