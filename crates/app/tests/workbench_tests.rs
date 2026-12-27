@@ -1428,3 +1428,220 @@ fn keyboard_per_key_preset_pills_apply_ram_only_and_respect_read_only_and_clippi
         .expect("kb mock requests")
         .is_empty());
 }
+
+#[test]
+fn lot_b_mouse_xy_lod_and_backup_restore_export_import() {
+    let mut controller = WorkbenchController::new_mock();
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+
+    let (_frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    let toggle_xy = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::ToggleLinkXy => Some(r.rect),
+            _ => None,
+        })
+        .expect("LINK X/Y toggle");
+    let lod_high = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SelectLod(domain::LiftOffDistance::High) => Some(r.rect),
+            _ => None,
+        })
+        .expect("LOD HIGH pill");
+    let restore_btn = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::RestoreLatestBackup if r.enabled => Some(r.rect),
+            _ => None,
+        })
+        .expect("enabled Restore Latest button");
+
+    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: toggle_xy.x + toggle_xy.w * 0.5,
+        y: toggle_xy.y + toggle_xy.h * 0.5,
+    });
+    assert!(
+        controller
+            .active_device()
+            .unwrap()
+            .panel
+            .independent_xy_enabled
+    );
+
+    let (_split_frame, split_hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    assert!(split_hits
+        .iter()
+        .any(|r| matches!(r.target, app::workbench::HitTarget::DpiYSlider { .. })));
+
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: lod_high.x + lod_high.w * 0.5,
+        y: lod_high.y + lod_high.h * 0.5,
+    });
+    assert_eq!(
+        controller.active_device().unwrap().panel.lod,
+        Some(domain::LiftOffDistance::High)
+    );
+
+    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: restore_btn.x + restore_btn.w * 0.5,
+        y: restore_btn.y + restore_btn.h * 0.5,
+    });
+    assert!(
+        controller
+            .active_device()
+            .unwrap()
+            .panel
+            .backup_history
+            .entries
+            .len()
+            >= 2
+    );
+
+    let dir = std::env::temp_dir().join(format!("libreghub-wb-lot-b-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("mouse-export.json");
+    controller.export_active_profile_to(&path).expect("export");
+    assert!(path.is_file());
+    controller.import_profile_json_from(&path).expect("import");
+
+    controller.lock_active_read_only("lot-b test lock");
+    controller.clear_mock_recorded_requests("g-pro-x-lightspeed");
+    controller.restore_latest_backup();
+    assert!(controller.import_profile_json_from(&path).is_err());
+    assert!(controller
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .unwrap()
+        .is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lot_b_headset_eq_and_auto_power_off_controls_and_ro_guard() {
+    let mut controller = WorkbenchController::new_mock();
+    controller.select_device("g-pro-x-headset");
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+
+    let (frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    assert!(frame
+        .texts
+        .iter()
+        .any(|t| t.text.contains("HARDWARE EQ (0x8310)")));
+    assert!(frame
+        .texts
+        .iter()
+        .any(|t| t.text.contains("AUTO POWER OFF (0x1F20)")));
+
+    let fps_pill = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SelectHeadsetEqPreset(
+                domain::HeadsetEqPreset::FpsFootsteps,
+            ) => Some(r.rect),
+            _ => None,
+        })
+        .expect("FPS EQ preset pill");
+    let off_pill = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SelectAutoPowerOff(t) if t.as_minutes() == 30 => {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("30m auto-off pill");
+    let band0_up = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::AdjustHeadsetEqBand {
+                band_index: 0,
+                delta_db: 1,
+            } => Some(r.rect),
+            _ => None,
+        })
+        .expect("band 0 +1 dB zone");
+
+    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: fps_pill.x + fps_pill.w * 0.5,
+        y: fps_pill.y + fps_pill.h * 0.5,
+    });
+    assert_eq!(
+        controller.active_device().unwrap().panel.headset_eq_preset,
+        Some(domain::HeadsetEqPreset::FpsFootsteps)
+    );
+
+    let gain_before = controller
+        .active_device()
+        .unwrap()
+        .panel
+        .headset_eq
+        .as_ref()
+        .unwrap()
+        .gains_db[0];
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: band0_up.x + band0_up.w * 0.5,
+        y: band0_up.y + band0_up.h * 0.5,
+    });
+    let gain_after = controller
+        .active_device()
+        .unwrap()
+        .panel
+        .headset_eq
+        .as_ref()
+        .unwrap()
+        .gains_db[0];
+    assert_eq!(gain_after, gain_before + 1);
+
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: off_pill.x + off_pill.w * 0.5,
+        y: off_pill.y + off_pill.h * 0.5,
+    });
+    assert_eq!(
+        controller
+            .active_device()
+            .unwrap()
+            .panel
+            .auto_power_off
+            .map(|t| t.as_minutes()),
+        Some(30)
+    );
+
+    controller.lock_active_read_only("headset test lock");
+    controller.clear_mock_recorded_requests("g-pro-x-headset");
+    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: fps_pill.x + fps_pill.w * 0.5,
+        y: fps_pill.y + fps_pill.h * 0.5,
+    });
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: off_pill.x + off_pill.w * 0.5,
+        y: off_pill.y + off_pill.h * 0.5,
+    });
+    assert!(controller
+        .mock_recorded_requests("g-pro-x-headset")
+        .unwrap()
+        .is_empty());
+}

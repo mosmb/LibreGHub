@@ -802,3 +802,180 @@ fn set_keys_parses_presets_bases_and_group_overrides_and_enforces_safety() {
     assert_eq!(no_per_key.exit_code, EXIT_RUNTIME);
     assert!(parse_err_json(&no_per_key.stdout).contains("does not support"));
 }
+
+#[test]
+fn parses_and_executes_lot_b_eq_and_auto_off_commands() {
+    let eq_neg = parse_args(&["set-eq", "-2,0,2,4,2", "--json"]).unwrap();
+    assert_eq!(
+        eq_neg.command,
+        CliCommand::SetEq {
+            preset: None,
+            gains_db: Some(vec![-2, 0, 2, 4, 2]),
+        }
+    );
+
+    let eq_flag = parse_args(&["set-eq", "--gains", "-3,-1,1,4,3"]).unwrap();
+    assert_eq!(
+        eq_flag.command,
+        CliCommand::SetEq {
+            preset: None,
+            gains_db: Some(vec![-3, -1, 1, 4, 3]),
+        }
+    );
+
+    let eq_preset = parse_args(&["set-eq", "--preset", "fps"]).unwrap();
+    assert_eq!(
+        eq_preset.command,
+        CliCommand::SetEq {
+            preset: Some(domain::HeadsetEqPreset::FpsFootsteps),
+            gains_db: None,
+        }
+    );
+
+    assert!(parse_args(&["set-eq", "--preset", "fps", "0,0,0,0,0"]).is_err());
+    assert!(parse_args(&["set-eq", "--base", "#FFFFFF", "0,0,0,0,0"]).is_err());
+    assert!(parse_args(&["set-auto-off", "300"]).is_err());
+    assert!(parse_args(&["restore-backup", "--slot", "6"]).is_err());
+
+    let get_out = run_cli_args(&["--mock", "get-eq", "--json"]);
+    assert_eq!(get_out.exit_code, EXIT_OK);
+    let get_json = parse_ok_json(&get_out.stdout);
+    assert_eq!(
+        get_json.get("band_count").and_then(JsonValue::as_i64),
+        Some(5)
+    );
+
+    let set_out = run_cli_args(&["--mock", "set-eq", "-2,0,2,4,2", "--json"]);
+    assert_eq!(set_out.exit_code, EXIT_OK);
+    let set_json = parse_ok_json(&set_out.stdout);
+    assert_eq!(
+        set_json
+            .get("gains_db")
+            .and_then(JsonValue::as_array)
+            .map(|arr| arr.iter().filter_map(JsonValue::as_i64).collect::<Vec<_>>()),
+        Some(vec![-2, 0, 2, 4, 2])
+    );
+
+    let preset_out = run_cli_args(&["--mock", "set-eq", "--preset", "voice", "--json"]);
+    assert_eq!(preset_out.exit_code, EXIT_OK);
+    assert_eq!(
+        parse_ok_json(&preset_out.stdout)
+            .get("preset")
+            .and_then(JsonValue::as_str),
+        Some("voice_clarity")
+    );
+
+    let auto_off = run_cli_args(&["--mock", "set-auto-off", "30", "--json"]);
+    assert_eq!(auto_off.exit_code, EXIT_OK);
+    let ao_json = parse_ok_json(&auto_off.stdout);
+    assert_eq!(ao_json.get("minutes").and_then(JsonValue::as_i64), Some(30));
+    assert_eq!(
+        ao_json.get("disabled").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let auto_never = run_cli_args(&["--mock", "set-auto-off", "never", "--json"]);
+    assert_eq!(auto_never.exit_code, EXIT_OK);
+    assert_eq!(
+        parse_ok_json(&auto_never.stdout)
+            .get("disabled")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let mut ro_hs =
+        MockCliBackend::from_sessions("mock", vec![DeviceSession::new(read_only_mock_headset())]);
+    ro_hs.clear_recorded_requests(0);
+    let ro_eq = execute_cli(
+        &parse_args(&["set-eq", "--preset", "bass", "--json"]).unwrap(),
+        &mut ro_hs,
+    );
+    assert_eq!(ro_eq.exit_code, EXIT_RUNTIME);
+    assert_eq!(ro_hs.recorded_requests(0).unwrap().len(), 0);
+
+    let ro_ao = execute_cli(
+        &parse_args(&["set-auto-off", "15", "--json"]).unwrap(),
+        &mut ro_hs,
+    );
+    assert_eq!(ro_ao.exit_code, EXIT_RUNTIME);
+    assert_eq!(ro_hs.recorded_requests(0).unwrap().len(), 0);
+
+    let bad_count = run_cli_args(&["--mock", "set-eq", "0,1", "--json"]);
+    assert_eq!(bad_count.exit_code, EXIT_USAGE);
+}
+
+#[test]
+fn executes_backup_restore_and_portable_profile_export_import_cli() {
+    let dir = std::env::temp_dir().join(format!("libreghub-cli-lot-b-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let export_path = dir.join("mouse-profile.json");
+    let export_str = export_path.display().to_string();
+
+    let list_bkp = run_cli_args(&["--mock", "backups", "--json"]);
+    assert_eq!(list_bkp.exit_code, EXIT_OK);
+    let bkp_json = parse_ok_json(&list_bkp.stdout);
+    assert_eq!(
+        bkp_json
+            .get("backups")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len),
+        Some(1)
+    );
+
+    let restore_out = run_cli_args(&[
+        "--mock",
+        "--device",
+        "mouse",
+        "restore-backup",
+        "--slot",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(restore_out.exit_code, EXIT_OK);
+    assert_eq!(
+        parse_ok_json(&restore_out.stdout)
+            .get("slot")
+            .and_then(JsonValue::as_i64),
+        Some(1)
+    );
+
+    let exp_out = run_cli_args(&[
+        "--mock",
+        "--device",
+        "mouse",
+        "export-profile",
+        &export_str,
+        "--json",
+    ]);
+    assert_eq!(exp_out.exit_code, EXIT_OK);
+    assert!(export_path.is_file());
+
+    let imp_out = run_cli_args(&[
+        "--mock",
+        "--device",
+        "mouse",
+        "import-profile",
+        &export_str,
+        "--json",
+    ]);
+    assert_eq!(imp_out.exit_code, EXIT_OK);
+    assert_eq!(
+        parse_ok_json(&imp_out.stdout)
+            .get("slot")
+            .and_then(JsonValue::as_i64),
+        Some(1)
+    );
+
+    let mut ro_mouse =
+        MockCliBackend::from_sessions("mock", vec![DeviceSession::new(read_only_mock_mouse())]);
+    ro_mouse.clear_recorded_requests(0);
+    let ro_imp = execute_cli(
+        &parse_args(&["import-profile", &export_str, "--json"]).unwrap(),
+        &mut ro_mouse,
+    );
+    assert_eq!(ro_imp.exit_code, EXIT_RUNTIME);
+    assert_eq!(ro_mouse.recorded_requests(0).unwrap().len(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

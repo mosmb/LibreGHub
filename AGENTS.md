@@ -4,9 +4,9 @@ Instructions for AI coding agents and automated contributors working in `mosmb/L
 
 ## Project overview
 
-LibreGHub is a Pre-V1, native Rust open-source replacement for Logitech G HUB on Windows. It talks directly to Logitech G mice and keyboards over USB HID++ 2.0 with no account, no cloud sync, and no telemetry.
+LibreGHub is a Pre-V1 (`v0.3.0`), native Rust open-source replacement for Logitech G HUB across Windows, macOS, and Linux. It talks directly to Logitech G mice, keyboards, and headsets over USB HID++ 2.0 with no account, no cloud sync, and no telemetry.
 
-No `Cargo.toml` or Rust crates exist on `main` yet. Do not invent fake benchmark results or claim released binaries exist. Label unmeasured goals clearly as design targets.
+Do not invent fake benchmark results or claim unverified physical-hardware tests passed. Label unmeasured goals clearly as design targets.
 
 ## Architecture boundaries
 

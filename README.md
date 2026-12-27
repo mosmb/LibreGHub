@@ -2,10 +2,10 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Language: Rust](https://img.shields.io/badge/language-Rust-orange.svg)
-![Target: Windows 10/11](https://img.shields.io/badge/target-Windows%2010%2F11-0078D4.svg)
-![Status: Pre-V1](https://img.shields.io/badge/status-Pre--V1%20%28WIP%29-yellow.svg)
+![Platforms: Windows | macOS | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)
+![Status: Pre-V1 v0.3.0](https://img.shields.io/badge/status-v0.3.0%20%28Pre--V1%29-yellow.svg)
 
-LibreGHub is an open-source, native Rust Logitech G HUB alternative for Windows. It communicates directly with Logitech G mice and keyboards over USB HID++ 2.0 to configure onboard memory profiles, DPI stages, polling rates up to 8 kHz, button remapping, macros, LIGHTSYNC RGB lighting, and battery status without an account, cloud sync, or telemetry.
+LibreGHub is an open-source, native Rust Logitech G HUB alternative for Windows, macOS, and Linux. It communicates directly with Logitech G mice, keyboards, and headsets over USB HID++ 2.0 to configure onboard memory profiles (with 1-click backup restore and portable JSON export/import), DPI stages (including HERO 2 independent X/Y and lift-off distance), polling rates up to 8 kHz, button remapping, macros, LIGHTSYNC & per-key `0x8081` RGB lighting, hardware headset EQ (`0x8310`), auto-power-off (`0x1F20` v2+), sidetone (`0x8300`), and battery status without an account, cloud sync, or telemetry.
 
 > **Project status:** LibreGHub is Pre-V1 and under active development. No official released binaries exist yet; the workspace cross-compiles locally to a standalone Windows GUI binary (`libreghub.exe`) and headless preview renderer (`--render-preview`) for verification prior to hardware testing on Windows 10/11.
 
@@ -34,15 +34,16 @@ LibreGHub ships in milestones. Features outside the V1 scope wait until the core
 
 | Scope | Feature | Status | Notes |
 | --- | --- | --- | --- |
-| V1 | HID++ 2.0 protocol engine and mock transport | In repo | Verified codecs (`0x0003`, `0x0005`, `0x1000`/`0x1001`/`0x1004`/`0x1F20`, `0x2201`/`0x2202`, `0x8060`/`0x8061`, `0x8070`/`0x8071` dynamic effect discovery, `0x8081` RAM-only per-key RGB, `0x8100` CRC-16 sector backup & format allow-list, `0x1B04`, `0x8300`) and deduplicated Windows split-collection USB HID transport; hardware smoke test pending |
-| V1 | DPI stages and polling rate up to 8 kHz | In repo | Hardware verification on Windows pending |
-| V1 | Onboard memory profiles | In repo | Automatic backup before every write |
+| V1 | HID++ 2.0 protocol engine and mock transport | In repo | Verified codecs (`0x0003`, `0x0005`, `0x1000`/`0x1001`/`0x1004`/`0x1F20` v2+ auto-power-off, `0x2201`/`0x2202` X/Y DPI & LOD, `0x8060`/`0x8061`, `0x8070`/`0x8071` dynamic effect discovery, `0x8081` RAM-only per-key RGB, `0x8100` CRC-16 sector backup & format allow-list, `0x1B04`, `0x8300` sidetone, `0x8310` hardware EQ) and cross-platform native USB HID transport (Win32 / macOS IOKit / Linux `hidraw`); physical hardware smoke test pending |
+| V1 | DPI stages, independent X/Y, LOD & polling up to 8 kHz | In repo | `LINK X/Y` toggle, split Y slider, and `LOW/MED/HIGH` LOD pills for `0x2202` sensors |
+| V1 | Onboard memory profiles & backup restore | In repo | Automatic backup before every write, 1-click `Restore Latest`, and portable JSON export/import (`libreghub-profile-v1`) |
 | V1 | Button remapping and macros | In repo | Stored locally or in supported onboard slots |
-| V1 | LIGHTSYNC RGB lighting | In repo | `0x8070`/`0x8071` zones plus `0x8081` RAM-only per-key RGB presets (`OFF`, `FPS`, `MOBA`, `ARROWS`) in Workbench and CLI; hardware verification on Windows pending |
+| V1 | LIGHTSYNC RGB lighting | In repo | `0x8070`/`0x8071` zones plus `0x8081` RAM-only per-key RGB presets (`OFF`, `FPS`, `MOBA`, `ARROWS`) in Workbench and CLI; hardware verification pending |
 | V1 | Battery status readout | In repo | Wireless LIGHTSPEED and Bluetooth devices |
+| V1 | Hardware headset EQ (`0x8310`) & auto-power-off (`0x1F20` v2+) | In repo | Presets (`FLAT`, `BASS`, `FPS`, `VOICE`), signed dB band controls, `OFF`/`5m`/`15m`/`30m` timeouts; `0x1F20` v1 fails closed with 0 TX |
 | V1 | G HUB `settings.db` importer | In repo | Read-only local SQLite parser |
-| V1 | Native Windows desktop app and system tray | In repo | Workbench UI, tray popover, `--mock`, `--minimized`, Start with Windows toggle, USB hot-plug rescan, per-app auto-switch rules, dynamic battery tray badge, and `--render-preview` |
-| V2+ | Headset and microphone EQ / Blue VO!CE | Deferred | Requires a signed Windows APO driver or Equalizer APO bridge |
+| V1 | Cross-platform desktop app & tray (`Windows` / `macOS` / `Linux`) | In repo | Win32 GUI/tray, macOS AppKit menu bar/LaunchAgent, Linux pure-Rust X11/XDG autostart, `--mock`, `--minimized`, Start at Login toggle, USB hot-plug rescan, per-app auto-switch rules, dynamic battery tray badge, and `--render-preview` |
+| V2+ | Software APO mic FX / Blue VO!CE | Deferred | Requires a signed Windows APO driver or Equalizer APO bridge |
 | V2+ | Additional peripheral classes | Deferred | Evaluated after V1 ships |
 | Never | Firmware updates and DFU flashing | Out of scope | Excluded permanently for hardware safety |
 | Never | Cloud accounts and telemetry | Out of scope | Excluded permanently by design |
@@ -131,8 +132,8 @@ Workspace crates:
 
 - `domain`: pure models and invariants for devices, DPI, polling rates, lighting, profiles, macros, and headset sidetone.
 - `hidpp`: HID++ 2.0 feature discovery, exact packet validation, read-before-write backups, priority device catalog, and deterministic mock transport.
-- `hid-windows`: isolated native Windows USB HID transport (`unsafe` strictly confined to `win32_ffi.rs`).
-- `win32-shell`: isolated native Windows window, DIB/ClearType surface, System Tray popover, and `GetOpenFileNameW` dialog shell (`unsafe` strictly confined to `win32_gui.rs`).
+- `hid-windows`: isolated native cross-platform USB HID transport (`NativeHidTransport` dispatching to Win32, macOS `IOKit`, and Linux `hidraw`/`sysfs`; `unsafe` strictly confined to `win32_ffi.rs`, `macos_iokit.rs`, and `linux_hidraw.rs`).
+- `win32-shell`: isolated native cross-platform desktop shell (Win32 GUI/tray, macOS AppKit/LaunchAgent, and 100% safe pure-Rust Linux X11/XDG autostart; `unsafe` strictly confined to `win32_gui.rs` and `macos_cocoa.rs`).
 - `data`: pure-Rust local JSON profile/backup persistence and read-only Logitech G HUB `settings.db` importer.
 - `core-designsystem`: Workbench Fluent 2 design tokens, theme, typography, spacing, radius, motion, and elevation (domain-free).
 - `ui`: presentation view models, commit bar state machine, import modal state, tray popover view, and safety banners assembled from `domain` and `core-designsystem`.
@@ -152,9 +153,22 @@ libreghub-cli set-dpi 1600x1200 --lod high
 libreghub-cli set-polling 4000
 libreghub-cli --device mouse set-profile 2
 
-# Global RGB, headset sidetone, and 0x8081 per-key RGB presets/overrides
+# Global RGB, headset sidetone, hardware EQ (0x8310), and auto-power-off (0x1F20 v2+)
 libreghub-cli set-rgb breathing "#00FF88" --period 2600 --brightness 80
 libreghub-cli set-sidetone 60
+libreghub-cli get-eq --json
+libreghub-cli set-eq --preset fps
+libreghub-cli set-eq -2,0,2,4,2
+libreghub-cli set-auto-off 30
+libreghub-cli set-auto-off never
+
+# Onboard profile backups and portable JSON export/import
+libreghub-cli backups --json
+libreghub-cli --device mouse restore-backup --slot 1
+libreghub-cli --device mouse export-profile mouse-profile.json
+libreghub-cli --device mouse import-profile mouse-profile.json
+
+# 0x8081 per-key RGB presets and overrides
 libreghub-cli set-keys --preset fps
 libreghub-cli set-keys --preset moba --accent "#FF3B5C" --base "#10121C" --brightness 80
 libreghub-cli set-keys WASD=#00FFAA ESC=#FF2244 --base "#101420"
@@ -163,10 +177,24 @@ libreghub-cli set-keys ZQSD=#00FFAA 0x2C=#FFFFFF
 
 Built-in presets use layout-independent physical HID keycodes (`off`, `fps`, `moba`, `arrows`). Group aliases (`WASD`, `ZQSD`, `ARROWS`, `FKEYS`, `MODIFIERS`) and single key names or raw `0xNN` codes layer on top of any `--preset` or `--base` color (last assignment wins).
 
-### Building `libreghub.exe` (cross-compile from macOS with `mingw-w64`)
+### Platform setup (Windows, macOS, Linux)
+
+- **Windows 10/11:** Run `libreghub.exe` (zero extra runtime DLLs) or `libreghub-cli.exe` / `libreghub-probe.exe`. Optional `Start with Windows` writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+- **macOS:** Grant **Input Monitoring** permission to LibreGHub (or your terminal when using `libreghub-cli` / `libreghub-probe`) in *System Settings → Privacy & Security → Input Monitoring* so `IOKit` can open HID++ vendor interfaces. `Start at Login` manages `~/Library/LaunchAgents/io.libreghub.app.plist`.
+- **Linux:** Install a `udev` rule so your user can access Logitech `hidraw` devices without `root` (`/etc/udev/rules.d/99-libreghub.rules`):
+
+```udev
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", MODE="0660", TAG+="uaccess"
+```
+
+Then reload rules with `sudo udevadm control --reload-rules && sudo udevadm trigger`. `Start at Login` manages `$XDG_CONFIG_HOME/autostart/libreghub.desktop`.
+
+### Building binaries (Windows, macOS, Linux musl)
 
 ```sh
 cargo build --release --target x86_64-pc-windows-gnu --bin libreghub --bin libreghub-probe --bin libreghub-cli
+cargo build --target x86_64-unknown-linux-musl --bins
+cargo build --target aarch64-unknown-linux-musl --bins
 cargo run --bin libreghub -- --render-preview /tmp/libreghub-preview
 ```
 
@@ -178,7 +206,7 @@ LibreGHub uses no GitHub Actions or paid CI minutes. Run all checks locally with
 ./scripts/pr-check.sh
 ```
 
-`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `libreghub-probe --self-test` (all 14 raw-wire virtual HID bus validation scenarios), and `libreghub-cli` `--mock list --json` / `--version` (`0.2.0`) checks.
+`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (host + Windows + Linux musl), `cargo test --workspace`, `libreghub-probe --self-test` (all 16 raw-wire virtual HID bus validation scenarios), and `libreghub-cli` `--mock list --json` / `--version` (`0.3.0`) checks.
 
 To run the raw-wire self-test directly (with optional machine-readable JSON):
 

@@ -1,9 +1,12 @@
 //! CLI command execution, device resolution, and text/JSON formatting.
 
-use data::{serialize_json, JsonValue};
+use std::path::Path;
+
+use data::{export_profile_to_file, serialize_json, JsonValue};
 use domain::{
-    tkl_matrix_keys, DeviceCapability, DeviceKind, DpiStage, KeyLedColor, LightingConfig,
-    LightingEffect, PerKeyLightingFrame, PerKeyPreset, RgbColor,
+    tkl_matrix_keys, AutoPowerOffTimeout, DeviceCapability, DeviceKind, DpiStage, HeadsetEqConfig,
+    HeadsetEqPreset, KeyLedColor, LightingConfig, LightingEffect, PerKeyLightingFrame,
+    PerKeyPreset, RgbColor,
 };
 use hid_windows::redact_sensitive_text;
 
@@ -117,6 +120,15 @@ pub fn execute_cli<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliO
             *brightness,
             overrides,
         ),
+        CliCommand::GetEq => run_get_eq(options, backend),
+        CliCommand::SetEq { preset, gains_db } => {
+            run_set_eq(options, backend, *preset, gains_db.as_deref())
+        }
+        CliCommand::SetAutoOff { timeout } => run_set_auto_off(options, backend, *timeout),
+        CliCommand::Backups => run_backups(options, backend),
+        CliCommand::RestoreBackup { slot } => run_restore_backup(options, backend, *slot),
+        CliCommand::ExportProfile { path } => run_export_profile(options, backend, path),
+        CliCommand::ImportProfile { path } => run_import_profile(options, backend, path),
     }
 }
 
@@ -726,6 +738,372 @@ fn run_set_keys<B: CliBackend>(
         dev.id,
         frame.len(),
         frame.brightness
+    ))
+}
+
+fn run_get_eq<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::HeadsetEqualizer,
+        "get-eq",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    let eq = match backend.read_equalizer(idx) {
+        Ok(cfg) => cfg,
+        Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    };
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let bands_json = eq
+            .bands()
+            .into_iter()
+            .map(|b| {
+                JsonValue::Object(vec![
+                    (
+                        "frequency_hz".into(),
+                        JsonValue::Int(i64::from(b.frequency_hz)),
+                    ),
+                    ("gain_db".into(), JsonValue::Int(i64::from(b.gain_db))),
+                ])
+            })
+            .collect();
+        let freqs_json = eq
+            .info
+            .frequencies_hz
+            .iter()
+            .map(|&f| JsonValue::Int(i64::from(f)))
+            .collect();
+        let gains_json = eq
+            .gains_db
+            .iter()
+            .map(|&g| JsonValue::Int(i64::from(g)))
+            .collect();
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("get-eq".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            (
+                "band_count".into(),
+                JsonValue::Int(i64::from(eq.info.band_count)),
+            ),
+            ("db_min".into(), JsonValue::Int(i64::from(eq.info.db_min))),
+            ("db_max".into(), JsonValue::Int(i64::from(eq.info.db_max))),
+            ("frequencies_hz".into(), JsonValue::Array(freqs_json)),
+            ("gains_db".into(), JsonValue::Array(gains_json)),
+            ("bands".into(), JsonValue::Array(bands_json)),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    let pairs: Vec<String> = eq
+        .bands()
+        .into_iter()
+        .map(|b| format!("{}Hz={:+}dB", b.frequency_hz, b.gain_db))
+        .collect();
+    CliOutput::ok_stdout(format!(
+        "{} ({}): EQ {} bands [{}..={} dB] {}\n",
+        dev.name,
+        dev.id,
+        eq.info.band_count,
+        eq.info.db_min,
+        eq.info.db_max,
+        pairs.join(", ")
+    ))
+}
+
+fn run_set_eq<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    preset: Option<HeadsetEqPreset>,
+    gains_db: Option<&[i8]>,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::HeadsetEqualizer,
+        "set-eq",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    {
+        let dev = &backend.list_devices()[idx];
+        if dev.read_only {
+            let reason = dev
+                .read_only_reason
+                .as_deref()
+                .unwrap_or("device is locked in read-only mode");
+            return CliOutput::error(EXIT_RUNTIME, options.json, reason);
+        }
+    }
+    let current = match backend.read_equalizer(idx) {
+        Ok(cfg) => cfg,
+        Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    };
+    let target_gains = match (preset, gains_db) {
+        (Some(p), None) => p.gains_for(&current.info),
+        (None, Some(list)) => list.to_vec(),
+        _ => {
+            return CliOutput::error(
+                EXIT_USAGE,
+                options.json,
+                "specify either --preset or explicit EQ gains",
+            )
+        }
+    };
+    let updated = match HeadsetEqConfig::new(current.info, target_gains) {
+        Ok(cfg) => cfg,
+        Err(err) => return CliOutput::error(EXIT_USAGE, options.json, &err.to_string()),
+    };
+    if let Err(err) = backend.set_equalizer(idx, &updated) {
+        return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string());
+    }
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let gains_json = updated
+            .gains_db
+            .iter()
+            .map(|&g| JsonValue::Int(i64::from(g)))
+            .collect();
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("set-eq".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            (
+                "preset".into(),
+                preset.map_or(JsonValue::Null, |p| JsonValue::String(p.as_str().into())),
+            ),
+            ("gains_db".into(), JsonValue::Array(gains_json)),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    let gains_label = updated
+        .gains_db
+        .iter()
+        .map(|g| format!("{g}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let preset_suffix = preset.map_or_else(String::new, |p| format!("preset={}, ", p.as_str()));
+    CliOutput::ok_stdout(format!(
+        "{} ({}): EQ set ({preset_suffix}gains=[{gains_label}] dB)\n",
+        dev.name, dev.id
+    ))
+}
+
+fn run_set_auto_off<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    timeout: AutoPowerOffTimeout,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::HeadsetAutoPowerOff,
+        "set-auto-off",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    if let Err(err) = backend.set_auto_power_off(idx, timeout) {
+        return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string());
+    }
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("set-auto-off".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            (
+                "minutes".into(),
+                JsonValue::Int(i64::from(timeout.as_minutes())),
+            ),
+            ("disabled".into(), JsonValue::Bool(timeout.is_disabled())),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    CliOutput::ok_stdout(format!(
+        "{} ({}): auto-power-off set to {timeout}\n",
+        dev.name, dev.id
+    ))
+}
+
+fn run_backups<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliOutput {
+    let filter_id = if let Some(sel) = options.device.as_deref() {
+        match resolve_device_selector(backend.list_devices(), sel) {
+            Ok(idx) => Some(backend.list_devices()[idx].id.clone()),
+            Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+        }
+    } else {
+        None
+    };
+    let backups = match backend.list_backups(filter_id.as_deref()) {
+        Ok(list) => list,
+        Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    };
+    if options.json {
+        let items = backups
+            .iter()
+            .map(|b| {
+                JsonValue::Object(vec![
+                    ("device_id".into(), JsonValue::String(b.device_id.clone())),
+                    ("slot".into(), JsonValue::Int(i64::from(b.slot + 1))),
+                    (
+                        "captured_at_epoch_secs".into(),
+                        JsonValue::Int(b.captured_at_epoch_secs as i64),
+                    ),
+                    (
+                        "profile_name".into(),
+                        JsonValue::String(b.profile.name.clone()),
+                    ),
+                ])
+            })
+            .collect();
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("backups".into())),
+            ("backups".into(), JsonValue::Array(items)),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    if backups.is_empty() {
+        return CliOutput::ok_stdout("No onboard profile backups found.\n".to_string());
+    }
+    let mut out = String::new();
+    for b in backups {
+        out.push_str(&format!(
+            "{} slot={} ts={} name={}\n",
+            b.device_id,
+            b.slot + 1,
+            b.captured_at_epoch_secs,
+            b.profile.name
+        ));
+    }
+    CliOutput::ok_stdout(out)
+}
+
+fn run_restore_backup<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    slot_one_based: Option<u8>,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::OnboardProfiles,
+        "restore-backup",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    let (safety_backup, restored) = match backend.restore_backup(idx, slot_one_based) {
+        Ok(pair) => pair,
+        Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    };
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("restore-backup".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            ("slot".into(), JsonValue::Int(i64::from(restored.slot + 1))),
+            (
+                "safety_backup_epoch_secs".into(),
+                JsonValue::Int(safety_backup.captured_at_epoch_secs as i64),
+            ),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    CliOutput::ok_stdout(format!(
+        "{} ({}): restored slot {} (pre-restore backup saved at ts={})\n",
+        dev.name,
+        dev.id,
+        restored.slot + 1,
+        safety_backup.captured_at_epoch_secs
+    ))
+}
+
+fn run_export_profile<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    raw_path: &str,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::OnboardProfiles,
+        "export-profile",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    let (slot, profile) = match backend.read_active_profile(idx) {
+        Ok(pair) => pair,
+        Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    };
+    let dev = &backend.list_devices()[idx];
+    let path = Path::new(raw_path);
+    if let Err(err) = export_profile_to_file(path, &dev.id, &profile) {
+        return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string());
+    }
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("export-profile".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            ("slot".into(), JsonValue::Int(i64::from(slot + 1))),
+            ("path".into(), JsonValue::String(raw_path.to_string())),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    CliOutput::ok_stdout(format!(
+        "{} ({}): exported slot {} to {raw_path}\n",
+        dev.name,
+        dev.id,
+        slot + 1
+    ))
+}
+
+fn run_import_profile<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    raw_path: &str,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::OnboardProfiles,
+        "import-profile",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    let (safety_backup, profile) = match backend.import_profile(idx, Path::new(raw_path)) {
+        Ok(pair) => pair,
+        Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    };
+    let dev = &backend.list_devices()[idx];
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("import-profile".into())),
+            ("device".into(), JsonValue::String(dev.id.clone())),
+            ("slot".into(), JsonValue::Int(i64::from(profile.slot + 1))),
+            ("path".into(), JsonValue::String(raw_path.to_string())),
+            (
+                "safety_backup_epoch_secs".into(),
+                JsonValue::Int(safety_backup.captured_at_epoch_secs as i64),
+            ),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    CliOutput::ok_stdout(format!(
+        "{} ({}): imported slot {} from {raw_path} (pre-import backup saved at ts={})\n",
+        dev.name,
+        dev.id,
+        profile.slot + 1,
+        safety_backup.captured_at_epoch_secs
     ))
 }
 
