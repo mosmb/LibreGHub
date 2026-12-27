@@ -1583,11 +1583,13 @@ fn run_set_battery_alert<B: CliBackend>(
 }
 
 fn run_daemon_once<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliOutput {
-    let foreground_app = if backend.mode() == "mock" {
-        None
-    } else {
+    let is_live = backend.mode() == "live";
+    let foreground_app = if is_live {
         win32_shell::query_foreground_process_name()
+    } else {
+        backend.foreground_process_override().map(str::to_string)
     };
+    let auto_switch_applied = backend.apply_auto_switch(foreground_app.as_deref());
     let alert_cfg = backend.battery_alert_config();
     let mut tracker = BatteryAlertTracker::new();
     let mut devices_checked = 0usize;
@@ -1598,7 +1600,7 @@ fn run_daemon_once<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliO
             devices_checked += 1;
             let dev = &backend.list_devices()[idx];
             if let Some(ev) = tracker.evaluate(&dev.id, &dev.name, status, &alert_cfg) {
-                if backend.mode() != "mock" {
+                if is_live {
                     let body = format!("{} is at {}% battery.", ev.device_name, ev.percentage);
                     let _ =
                         win32_shell::send_desktop_notification("LibreGHub — Low Battery", &body);
@@ -1607,7 +1609,6 @@ fn run_daemon_once<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliO
             }
         }
     }
-    let auto_switch_applied = false;
     if options.json {
         let alert_items = alerts_emitted
             .iter()

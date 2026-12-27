@@ -4,16 +4,18 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use data::{
-    default_backups_dir, default_per_key_themes_path, default_preferences_path,
-    import_profile_from_file, validate_backup_for_restore, AppPreferences, FileBackupStore,
-    FilePerKeyThemeStore, FilePreferencesStore, InMemoryBackupStore,
+    default_auto_switch_path, default_backups_dir, default_per_key_themes_path,
+    default_preferences_path, import_profile_from_file, validate_backup_for_restore,
+    AppPreferences, FileAutoSwitchStore, FileBackupStore, FilePerKeyThemeStore,
+    FilePreferencesStore, InMemoryBackupStore,
 };
 use domain::{
-    AutoPowerOffTimeout, BatteryAlertConfig, BatteryStatus, ButtonAction, ButtonMapping,
-    ConnectionMode, CustomPerKeyTheme, DeviceCapability, DeviceKind, DomainError, DpiStage,
-    FnInversionState, GameModeConfig, HeadsetEqConfig, LightingConfig, LightingEffect,
-    LightingSyncDeviceResult, LightingSyncReport, MacroStep, OnboardBackupStore, OnboardProfile,
-    PerKeyLightingFrame, PollingRate, ProfileBackup, SidetoneLevel, UsbId,
+    normalize_process_name, AppProfileRule, AutoPowerOffTimeout, AutoSwitchConfig, AutoSwitchStore,
+    BatteryAlertConfig, BatteryStatus, ButtonAction, ButtonMapping, ConnectionMode,
+    CustomPerKeyTheme, DeviceCapability, DeviceKind, DomainError, DpiStage, FnInversionState,
+    GameModeConfig, HeadsetEqConfig, LightingConfig, LightingEffect, LightingSyncDeviceResult,
+    LightingSyncReport, MacroStep, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame,
+    PollingRate, ProfileBackup, SidetoneLevel, UsbId,
 };
 use hid_windows::{redact_sensitive_text, sanitize_device_label, NativeHidTransport};
 use hidpp::{
@@ -190,6 +192,14 @@ pub trait CliBackend {
 
     /// Returns the active low-battery alert configuration.
     fn battery_alert_config(&self) -> BatteryAlertConfig;
+
+    /// Returns an explicit foreground process override for non-live backends.
+    fn foreground_process_override(&self) -> Option<&str> {
+        None
+    }
+
+    /// Evaluates auto-switch rules against `foreground_app`, skipping read-only devices (0 TX).
+    fn apply_auto_switch(&mut self, foreground_app: Option<&str>) -> bool;
 }
 
 struct ManagedSession<T: HidTransport> {
@@ -207,6 +217,8 @@ pub struct SessionCliBackend<T: HidTransport> {
     memory_themes: Vec<CustomPerKeyTheme>,
     preferences_store: Option<FilePreferencesStore>,
     preferences: AppPreferences,
+    auto_switch_config: AutoSwitchConfig,
+    foreground_process_override: Option<String>,
 }
 
 /// Deterministic mock CLI backend backed by the built-in Logitech G trio.
@@ -300,6 +312,9 @@ impl LiveCliBackend {
         let prefs_store = FilePreferencesStore::new(default_preferences_path());
         backend.preferences = prefs_store.load().unwrap_or_default();
         backend.preferences_store = Some(prefs_store);
+        backend.auto_switch_config = FileAutoSwitchStore::new(default_auto_switch_path())
+            .load_config()
+            .unwrap_or_default();
         Ok(backend)
     }
 }
@@ -334,12 +349,31 @@ impl<T: HidTransport> SessionCliBackend<T> {
             memory_themes: Vec::new(),
             preferences_store: None,
             preferences: AppPreferences::default(),
+            auto_switch_config: AutoSwitchConfig::default(),
+            foreground_process_override: None,
         }
     }
 
     /// Configures a file-backed custom per-key RGB theme store on any session backend.
     pub fn set_theme_store(&mut self, store: FilePerKeyThemeStore) {
         self.theme_store = Some(store);
+    }
+
+    /// Configures auto-switch rules evaluated by `daemon --once`.
+    pub fn set_auto_switch_config(&mut self, config: AutoSwitchConfig) {
+        self.auto_switch_config = config;
+    }
+
+    /// Configures a foreground process override for non-live `daemon --once` runs.
+    pub fn set_foreground_process_override(&mut self, process_name: Option<String>) {
+        self.foreground_process_override =
+            process_name.map(|raw| normalize_process_name(&raw).unwrap_or(raw));
+    }
+
+    /// Returns immutable access to the underlying [`DeviceSession`] at `index`.
+    #[must_use]
+    pub fn session(&self, index: usize) -> Option<&DeviceSession<T>> {
+        self.entries.get(index).map(|entry| &entry.session)
     }
 
     fn entry_mut(&mut self, index: usize) -> Result<&mut ManagedSession<T>, DomainError> {
@@ -954,6 +988,87 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
 
     fn battery_alert_config(&self) -> BatteryAlertConfig {
         self.preferences.battery_alert
+    }
+
+    fn foreground_process_override(&self) -> Option<&str> {
+        self.foreground_process_override.as_deref()
+    }
+
+    fn apply_auto_switch(&mut self, foreground_app: Option<&str>) -> bool {
+        if !self.auto_switch_config.enabled {
+            return false;
+        }
+        let Some(proc_name) = foreground_app else {
+            return false;
+        };
+        let matched: Vec<AppProfileRule> = self
+            .auto_switch_config
+            .matching_rules_for_process(proc_name)
+            .into_iter()
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            return false;
+        }
+
+        let mut applied_any = false;
+        for rule in &matched {
+            for idx in 0..self.entries.len() {
+                if rule.device_id != "*" && self.entries[idx].snapshot.id != rule.device_id {
+                    continue;
+                }
+                if self.entries[idx].snapshot.read_only || self.entries[idx].session.is_read_only()
+                {
+                    continue;
+                }
+                if let Some(slot) = rule.target_slot {
+                    if self.entries[idx]
+                        .snapshot
+                        .supports(DeviceCapability::OnboardProfiles)
+                        && self.set_profile_slot(idx, slot.saturating_add(1)).is_ok()
+                    {
+                        applied_any = true;
+                    }
+                }
+                if let Some(stage) = rule.target_dpi {
+                    if self.entries[idx].snapshot.supports(DeviceCapability::Dpi)
+                        && self.set_dpi(idx, stage, None).is_ok()
+                    {
+                        applied_any = true;
+                    }
+                }
+                if let Some(rate) = rule.target_polling_rate {
+                    if self.entries[idx]
+                        .snapshot
+                        .supports(DeviceCapability::PollingRate)
+                        && self.set_polling_rate(idx, rate).is_ok()
+                    {
+                        applied_any = true;
+                    }
+                }
+                if let Some(lighting) = rule.target_lighting {
+                    let has_rgb = self.entries[idx]
+                        .session
+                        .features()
+                        .index_of(FeatureId::RGB_EFFECTS)
+                        .is_some()
+                        || self.entries[idx]
+                            .session
+                            .features()
+                            .index_of(FeatureId::COLOR_LEDS)
+                            .is_some();
+                    if self.entries[idx]
+                        .snapshot
+                        .supports(DeviceCapability::RgbLighting)
+                        && has_rgb
+                        && self.entries[idx].session.set_lighting(&lighting).is_ok()
+                    {
+                        applied_any = true;
+                    }
+                }
+            }
+        }
+        applied_any
     }
 }
 
