@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 No release binaries exist yet. LibreGHub is Pre-V1.
 
+## [0.6.0] - 2026-12-27 (Lot F packaging)
+
+### Added
+
+- **1-click packaging, installers & package manager manifests (`packaging/`, `scripts/package-*.sh`):**
+  - Windows: Winget `1.6.0` manifests (`packaging/winget/`), Scoop manifest with `autoupdate` (`packaging/scoop/libreghub.json`), and zero-admin PowerShell installer/uninstaller supporting `-LocalDir`, SHA-256 verification, user `PATH`, and optional Start Menu shortcut (`packaging/windows/install.ps1`).
+  - macOS: `packaging/macos/Info.plist`, Homebrew formula (`packaging/homebrew/libreghub.rb`), and `scripts/package-macos-app.sh` assembling `LibreGHub.app` and `LibreGHub-<version>-macos-<arch>.dmg` (with `--app-only` and `plutil -lint`).
+  - Linux: `packaging/linux/libreghub.desktop`, `packaging/linux/install.sh` (supporting `--local-dir`, `--with-systemd`, SHA-256 verification, udev rule install, and `--uninstall`), portable `ar`+`tar` Debian packager (`scripts/package-linux-deb.sh`), and AppDir stager (`scripts/package-linux-appdir.sh`).
+  - Preserved `packaging/linux/99-libreghub.rules` at its canonical path.
+- **Automated packaging validation in `scripts/pr-check.sh`:** validates Winget YAML, Scoop JSON, `Info.plist` XML (`plutil -lint` on macOS), `.desktop` entry, `install.ps1` safety checks, Homebrew formula syntax (`ruby -c` when available), and `bash -n` / `set -euo pipefail` / zero-`eval` checks across all packaging shell scripts.
+- Workspace version bumped from `0.5.0` to `0.6.0`; `README.md` updated with the 1-click install table and Lot F CLI docs (`--bug-report` and `check-update`).
+
 ## [0.5.0] - 2026-12-27 (Lot E ready)
 
 ### Added

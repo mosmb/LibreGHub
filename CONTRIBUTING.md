@@ -1,6 +1,6 @@
 # Contributing to LibreGHub
 
-Thank you for helping build an open-source, native Rust replacement for Logitech G HUB on Windows. LibreGHub is Pre-V1, so documentation, device compatibility reports, protocol notes, and clean pull requests all help move the project toward `v0.1.0`.
+Thank you for helping build an open-source, native Rust replacement for Logitech G HUB on Windows, macOS, and Linux. LibreGHub is Pre-V1 (`v0.6.0`), so documentation, device compatibility reports, packaging improvements, protocol notes, and clean pull requests all help move the project toward `v1.0.0`.
 
 Read [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before participating and [SECURITY.md](SECURITY.md) before investigating hardware protocol behavior.
 
