@@ -2,6 +2,7 @@
 
 pub mod app_view_state;
 pub mod auto_switch_view;
+pub mod backup_history_view;
 pub mod commit_bar_state;
 pub mod control_panel_state;
 pub mod device_summary_view;
@@ -13,6 +14,7 @@ pub mod v2_scope_notice;
 
 pub use app_view_state::AppViewState;
 pub use auto_switch_view::{AutoSwitchRuleView, AutoSwitchViewState};
+pub use backup_history_view::{BackupEntryView, BackupHistoryViewState};
 pub use commit_bar_state::CommitBarState;
 pub use control_panel_state::ControlPanelState;
 pub use device_summary_view::DeviceSummaryView;

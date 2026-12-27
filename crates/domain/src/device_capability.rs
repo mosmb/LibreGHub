@@ -21,6 +21,10 @@ pub enum DeviceCapability {
     PerKeyRgb,
     /// Battery charge percentage and charging status.
     BatteryStatus,
-    /// Native USB HID headset sidetone control.
+    /// Native USB HID headset sidetone control (`0x8300`).
     HeadsetSidetone,
+    /// Hardware headset equalizer control (`0x8310`).
+    HeadsetEqualizer,
+    /// Headset auto-power-off timeout control (`0x1F20` v2+).
+    HeadsetAutoPowerOff,
 }

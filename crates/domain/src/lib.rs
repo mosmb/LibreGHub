@@ -1,6 +1,7 @@
 //! Pure domain models, invariants, and ports for LibreGHub.
 
 pub mod app_profile_rule;
+pub mod auto_power_off;
 pub mod auto_switch_config;
 pub mod auto_switch_store;
 pub mod battery_status;
@@ -14,10 +15,12 @@ pub mod device_kind;
 pub mod domain_error;
 pub mod dpi_config;
 pub mod dpi_stage;
+pub mod headset_eq;
 pub mod import_report;
 pub mod import_warning;
 pub mod imported_profile;
 pub mod key_led_color;
+pub mod lift_off_distance;
 pub mod lighting_config;
 pub mod lighting_effect;
 pub mod macro_definition;
@@ -34,6 +37,7 @@ pub mod sidetone_level;
 pub mod usb_id;
 
 pub use app_profile_rule::{normalize_process_name, AppProfileRule};
+pub use auto_power_off::AutoPowerOffTimeout;
 pub use auto_switch_config::AutoSwitchConfig;
 pub use auto_switch_store::AutoSwitchStore;
 pub use battery_status::BatteryStatus;
@@ -47,6 +51,7 @@ pub use device_kind::DeviceKind;
 pub use domain_error::DomainError;
 pub use dpi_config::DpiConfig;
 pub use dpi_stage::DpiStage;
+pub use headset_eq::{HeadsetEqBand, HeadsetEqConfig, HeadsetEqInfo, HeadsetEqPreset};
 pub use import_report::ImportReport;
 pub use import_warning::{ImportWarning, ImportWarningCode};
 pub use imported_profile::ImportedProfile;
@@ -54,6 +59,7 @@ pub use key_led_color::{
     expand_key_group, format_key_code, key_name, parse_key_code, parse_key_selector,
     tkl_matrix_keys, validate_key_code, KeyLedColor,
 };
+pub use lift_off_distance::LiftOffDistance;
 pub use lighting_config::LightingConfig;
 pub use lighting_effect::LightingEffect;
 pub use macro_definition::MacroDefinition;
