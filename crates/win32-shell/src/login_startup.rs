@@ -150,6 +150,7 @@ fn escape_systemd_exec_arg(arg: &str) -> Result<String, String> {
     for ch in arg.chars() {
         match ch {
             '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
             '\\' if needs_quote => out.push_str("\\\\"),
             '"' if needs_quote => out.push_str("\\\""),
             other => out.push(other),

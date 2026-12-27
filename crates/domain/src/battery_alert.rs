@@ -100,6 +100,9 @@ impl BatteryAlertTracker {
         status: BatteryStatus,
         config: &BatteryAlertConfig,
     ) -> Option<BatteryAlertEvent> {
+        if status.charging_state == ChargingState::Error {
+            return None;
+        }
         if is_charging_or_full(status.charging_state) || status.percentage >= config.rearm_percent()
         {
             self.alerted_devices.remove(device_id);
@@ -293,5 +296,99 @@ mod tests {
                 &cfg
             )
             .is_some());
+    }
+
+    #[test]
+    fn error_state_does_not_rearm_already_alerted_device() {
+        let cfg = BatteryAlertConfig::new(true, 15);
+        let mut tracker = BatteryAlertTracker::new();
+
+        assert!(tracker
+            .evaluate(
+                "mouse-1",
+                "G PRO X",
+                status(10, ChargingState::Discharging),
+                &cfg
+            )
+            .is_some());
+        assert!(tracker.is_alerted("mouse-1"));
+
+        assert_eq!(
+            tracker.evaluate(
+                "mouse-1",
+                "G PRO X",
+                status(100, ChargingState::Error),
+                &cfg
+            ),
+            None
+        );
+        assert!(tracker.is_alerted("mouse-1"));
+
+        assert_eq!(
+            tracker.evaluate(
+                "mouse-1",
+                "G PRO X",
+                status(10, ChargingState::Discharging),
+                &cfg
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn tracker_isolates_simultaneous_devices() {
+        let cfg = BatteryAlertConfig::new(true, 15);
+        let mut tracker = BatteryAlertTracker::new();
+
+        assert!(tracker
+            .evaluate(
+                "mouse-1",
+                "G PRO X",
+                status(12, ChargingState::Discharging),
+                &cfg
+            )
+            .is_some());
+        assert!(tracker
+            .evaluate(
+                "kb-1",
+                "G915 X TKL",
+                status(14, ChargingState::Discharging),
+                &cfg
+            )
+            .is_some());
+        assert!(tracker.is_alerted("mouse-1"));
+        assert!(tracker.is_alerted("kb-1"));
+
+        assert_eq!(
+            tracker.evaluate(
+                "kb-1",
+                "G915 X TKL",
+                status(25, ChargingState::Discharging),
+                &cfg
+            ),
+            None
+        );
+        assert!(tracker.is_alerted("mouse-1"));
+        assert!(!tracker.is_alerted("kb-1"));
+
+        assert_eq!(
+            tracker.evaluate(
+                "mouse-1",
+                "G PRO X",
+                status(10, ChargingState::Discharging),
+                &cfg
+            ),
+            None
+        );
+        let re_alert = tracker
+            .evaluate(
+                "kb-1",
+                "G915 X TKL",
+                status(10, ChargingState::Discharging),
+                &cfg,
+            )
+            .expect("kb-1 must re-alert independently");
+        assert_eq!(re_alert.device_id, "kb-1");
+        assert_eq!(re_alert.percentage, 10);
     }
 }

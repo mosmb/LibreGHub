@@ -177,7 +177,7 @@ extern "C" {
         c_str: *const c_char,
         encoding: u32,
     ) -> *mut c_void;
-    fn CFNumberGetValue(number: *const c_void, the_type: CfIndex, value_ptr: *mut c_void) -> bool;
+    fn CFNumberGetValue(number: *const c_void, the_type: CfIndex, value_ptr: *mut c_void) -> u8;
     fn CFGetTypeID(cf: *const c_void) -> usize;
     fn CFNumberGetTypeID() -> usize;
     fn CFRelease(cf: *const c_void);
@@ -807,11 +807,12 @@ unsafe fn read_iokit_i32_property(entry: u32, key: *const c_void) -> Option<i32>
         return None;
     }
     let mut out = 0i32;
-    if CFNumberGetValue(
+    let ok = CFNumberGetValue(
         val.0,
         K_CF_NUMBER_SINT32_TYPE,
         (&mut out as *mut i32).cast::<c_void>(),
-    ) {
+    );
+    if ok != 0 {
         Some(out)
     } else {
         None
