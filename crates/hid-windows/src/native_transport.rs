@@ -313,6 +313,11 @@ impl NativeHidTransport {
         self.inner.write_output_report(&padded)?;
 
         loop {
+            if let Some(matched) =
+                drain_iokit_queues(&self.inner, self.sibling_short.as_ref(), request)
+            {
+                return Ok(matched);
+            }
             let now = Instant::now();
             if now >= deadline {
                 return Err(DomainError::Transport(
@@ -321,32 +326,45 @@ impl NativeHidTransport {
             }
             let remaining = deadline.saturating_duration_since(now);
             let remaining_ms = remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32;
-            let mut got_any = false;
             if let Some(raw) = self.inner.wait_for_report(remaining_ms)? {
-                got_any = true;
                 if let Ok(candidate) = decode_iokit_input_frame(&raw) {
                     if frame_codec::is_matching_response(request, &candidate) {
                         return Ok(candidate);
                     }
                 }
             }
-            if let Some(ref short_handle) = self.sibling_short {
-                if let Some(raw) = short_handle.wait_for_report(0)? {
-                    got_any = true;
-                    if let Ok(candidate) = decode_iokit_input_frame(&raw) {
-                        if frame_codec::is_matching_response(request, &candidate) {
-                            return Ok(candidate);
-                        }
-                    }
-                }
-            }
-            if !got_any && Instant::now() >= deadline {
-                return Err(DomainError::Transport(
-                    "timed out waiting for matching HID++ response".into(),
-                ));
+            if let Some(matched) =
+                drain_iokit_queues(&self.inner, self.sibling_short.as_ref(), request)
+            {
+                return Ok(matched);
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn drain_iokit_queues(
+    primary: &macos_iokit::MacOsHidHandle,
+    secondary: Option<&macos_iokit::MacOsHidHandle>,
+    request: &HidppPacket,
+) -> Option<HidppPacket> {
+    while let Some(raw) = primary.pop_buffered_report() {
+        if let Ok(candidate) = decode_iokit_input_frame(&raw) {
+            if frame_codec::is_matching_response(request, &candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(sec) = secondary {
+        while let Some(raw) = sec.pop_buffered_report() {
+            if let Ok(candidate) = decode_iokit_input_frame(&raw) {
+                if frame_codec::is_matching_response(request, &candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]
