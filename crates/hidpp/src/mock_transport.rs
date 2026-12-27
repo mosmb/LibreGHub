@@ -114,6 +114,22 @@ pub struct MockDeviceState {
     pub headset_eq: Option<HeadsetEqConfig>,
     /// Headset auto-power-off timeout (`0x1F20` v2+).
     pub auto_power_off: Option<AutoPowerOffTimeout>,
+    /// Supported `0x4521` Game Mode disable mask.
+    pub disable_keys_mask_caps: u8,
+    /// Active `0x4521` disabled key mask.
+    pub disable_keys_mask: u8,
+    /// Maximum simultaneously disabled usages reported by `0x4522` fn `0x00`.
+    pub disable_keys_max_usages: u8,
+    /// Currently disabled 8-bit HID usages tracked by `0x4522`.
+    pub disabled_key_usages: Vec<u8>,
+    /// Active Fn inversion state (`0x40A0`, `0x40A2`, `0x40A3`).
+    pub fn_inversion: bool,
+    /// Default Fn inversion state (`0x40A3`).
+    pub fn_inversion_default: bool,
+    /// Capability flags byte (`0x40A3`).
+    pub fn_inversion_caps: u8,
+    /// Host index echoed by `0x40A3` when queried with `0xFF`.
+    pub fn_inversion_host_index: u8,
     /// Optional forced raw response error code.
     pub inject_protocol_error: Option<u8>,
 }
@@ -198,8 +214,11 @@ impl MockTransport {
         let mut onboard_sectors = BTreeMap::new();
         let sector1 = build_mouse_profile_sector(256, 1, 0, &[800, 1600, 3200, 0, 0]);
         let sector2 = build_mouse_profile_sector(256, 2, 0, &[400, 800, 1200, 0, 0]);
+        let mut macro_sector = vec![0xFFu8; 256];
+        let _ = update_sector_crc(&mut macro_sector);
         onboard_sectors.insert(1, sector1);
         onboard_sectors.insert(2, sector2);
+        onboard_sectors.insert(6, macro_sector);
 
         let onboard_desc = OnboardProfilesDescription {
             memory_model_id: 1,
@@ -271,6 +290,14 @@ impl MockTransport {
             sidetone: None,
             headset_eq: None,
             auto_power_off: None,
+            disable_keys_mask_caps: 0x1F,
+            disable_keys_mask: 0,
+            disable_keys_max_usages: 0,
+            disabled_key_usages: Vec::new(),
+            fn_inversion: false,
+            fn_inversion_default: false,
+            fn_inversion_caps: 0,
+            fn_inversion_host_index: 0,
             inject_protocol_error: None,
         })
     }
@@ -298,7 +325,10 @@ impl MockTransport {
         let mut onboard_sectors = BTreeMap::new();
         let mut sector1 = vec![0x55u8; 256];
         let _ = update_sector_crc(&mut sector1);
+        let mut macro_sector = vec![0xFFu8; 256];
+        let _ = update_sector_crc(&mut macro_sector);
         onboard_sectors.insert(1, sector1);
+        onboard_sectors.insert(4, macro_sector);
 
         let onboard_desc = OnboardProfilesDescription {
             memory_model_id: 1,
@@ -326,6 +356,8 @@ impl MockTransport {
                 FeatureId::RGB_EFFECTS,
                 FeatureId::ONBOARD_PROFILES,
                 FeatureId::PER_KEY_LIGHTING,
+                FeatureId::DISABLE_KEYS_BY_USAGE,
+                FeatureId::FN_INVERSION_MULTI_HOST,
             ],
             feature_versions: BTreeMap::new(),
             battery: Some(BatteryStatus {
@@ -364,6 +396,14 @@ impl MockTransport {
             sidetone: None,
             headset_eq: None,
             auto_power_off: None,
+            disable_keys_mask_caps: 0x1F,
+            disable_keys_mask: 0,
+            disable_keys_max_usages: 32,
+            disabled_key_usages: Vec::new(),
+            fn_inversion: false,
+            fn_inversion_default: false,
+            fn_inversion_caps: 0x01,
+            fn_inversion_host_index: 0,
             inject_protocol_error: None,
         })
     }
@@ -425,6 +465,14 @@ impl MockTransport {
             sidetone: SidetoneLevel::new(40).ok(),
             headset_eq: Some(HeadsetEqConfig::flat(eq_info)),
             auto_power_off: Some(AutoPowerOffTimeout::new(15)),
+            disable_keys_mask_caps: 0,
+            disable_keys_mask: 0,
+            disable_keys_max_usages: 0,
+            disabled_key_usages: Vec::new(),
+            fn_inversion: false,
+            fn_inversion_default: false,
+            fn_inversion_caps: 0,
+            fn_inversion_host_index: 0,
             inject_protocol_error: None,
         })
     }
@@ -1349,6 +1397,141 @@ impl MockTransport {
             _ => self.error_packet(req, 0x07),
         }
     }
+
+    fn handle_disable_keys(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        match req.function_id() {
+            0x00 => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x00,
+                req.software_id(),
+                &[self.state.disable_keys_mask_caps],
+            ),
+            0x01 => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x01,
+                req.software_id(),
+                &[self.state.disable_keys_mask],
+            ),
+            0x02 => {
+                let mask = req.payload()[0];
+                if mask & !self.state.disable_keys_mask_caps != 0 {
+                    return self.error_packet(req, 0x02);
+                }
+                self.state.disable_keys_mask = mask;
+                Ok(req.clone())
+            }
+            _ => self.error_packet(req, 0x07),
+        }
+    }
+
+    fn handle_disable_keys_by_usage(
+        &mut self,
+        req: &HidppPacket,
+    ) -> Result<HidppPacket, DomainError> {
+        let p = req.payload();
+        match req.function_id() {
+            0x00 => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x00,
+                req.software_id(),
+                &[self.state.disable_keys_max_usages],
+            ),
+            0x01 => {
+                let mut incoming = Vec::new();
+                for &usage in p {
+                    if usage == 0 {
+                        continue;
+                    }
+                    if !self.state.disabled_key_usages.contains(&usage)
+                        && !incoming.contains(&usage)
+                    {
+                        incoming.push(usage);
+                    }
+                }
+                if self.state.disabled_key_usages.len() + incoming.len()
+                    > usize::from(self.state.disable_keys_max_usages)
+                {
+                    return self.error_packet(req, 0x02);
+                }
+                self.state.disabled_key_usages.extend(incoming);
+                Ok(req.clone())
+            }
+            0x02 => {
+                let remove: Vec<u8> = p.iter().copied().filter(|&u| u != 0).collect();
+                self.state
+                    .disabled_key_usages
+                    .retain(|u| !remove.contains(u));
+                Ok(req.clone())
+            }
+            0x03 => {
+                self.state.disabled_key_usages.clear();
+                Ok(req.clone())
+            }
+            _ => self.error_packet(req, 0x07),
+        }
+    }
+
+    fn handle_fn_inversion(
+        &mut self,
+        id: FeatureId,
+        req: &HidppPacket,
+    ) -> Result<HidppPacket, DomainError> {
+        let p = req.payload();
+        if id == FeatureId::FN_INVERSION_MULTI_HOST {
+            match req.function_id() {
+                0x00 => {
+                    let host = if p[0] == 0xFF {
+                        self.state.fn_inversion_host_index
+                    } else {
+                        p[0]
+                    };
+                    HidppPacket::new(
+                        ReportId::Long,
+                        self.state.device_index,
+                        req.feature_index(),
+                        0x00,
+                        req.software_id(),
+                        &[
+                            host,
+                            u8::from(self.state.fn_inversion),
+                            u8::from(self.state.fn_inversion_default),
+                            self.state.fn_inversion_caps,
+                        ],
+                    )
+                }
+                0x01 => {
+                    if p[0] != 0xFF {
+                        self.state.fn_inversion_host_index = p[0];
+                    }
+                    self.state.fn_inversion = p[1] & 0x01 != 0;
+                    Ok(req.clone())
+                }
+                _ => self.error_packet(req, 0x07),
+            }
+        } else {
+            match req.function_id() {
+                0x00 => HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x00,
+                    req.software_id(),
+                    &[u8::from(self.state.fn_inversion)],
+                ),
+                0x01 => {
+                    self.state.fn_inversion = p[0] & 0x01 != 0;
+                    Ok(req.clone())
+                }
+                _ => self.error_packet(req, 0x07),
+            }
+        }
+    }
 }
 
 impl HidTransport for MockTransport {
@@ -1416,6 +1599,11 @@ impl HidTransport for MockTransport {
             FeatureId::PER_KEY_LIGHTING => self.handle_per_key_lighting(request),
             FeatureId::SIDETONE => self.handle_sidetone(request),
             FeatureId::EQUALIZER => self.handle_equalizer(request),
+            FeatureId::DISABLE_KEYS => self.handle_disable_keys(request),
+            FeatureId::DISABLE_KEYS_BY_USAGE => self.handle_disable_keys_by_usage(request),
+            FeatureId::FN_INVERSION
+            | FeatureId::NEW_FN_INVERSION
+            | FeatureId::FN_INVERSION_MULTI_HOST => self.handle_fn_inversion(feature_id, request),
             _ => self.error_packet(request, 0x09),
         }
     }
