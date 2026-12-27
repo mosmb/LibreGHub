@@ -156,7 +156,7 @@ pub fn escape_desktop_exec_arg(arg: &str) -> Result<String, String> {
         match ch {
             '%' => out.push_str("%%"),
             '"' | '`' | '$' | '\\' if needs_quote => {
-                out.push('\\');
+                out.push_str("\\\\");
                 out.push(ch);
             }
             other => out.push(other),
