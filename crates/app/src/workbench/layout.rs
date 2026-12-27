@@ -303,8 +303,6 @@ pub enum HitTarget {
     SelectPerKeyPreset(PerKeyPreset),
     /// Toggle interactive per-key RGB paint mode (`0x8081`).
     TogglePerKeyPaintMode,
-    /// Select a paint swatch color for interactive per-key RGB painting.
-    SelectPerKeyPaintSwatch(usize),
     /// Save the currently painted per-key RGB map as a custom theme.
     SaveCustomPerKeyTheme,
     /// Apply a saved custom per-key RGB theme by name.

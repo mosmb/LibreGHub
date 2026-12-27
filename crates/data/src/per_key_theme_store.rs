@@ -1,7 +1,7 @@
 //! Atomic local JSON file store for user-authored [`CustomPerKeyTheme`] presets.
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use domain::{CustomPerKeyTheme, DomainError};
@@ -34,28 +34,35 @@ impl FilePerKeyThemeStore {
     /// Loads and validates all saved custom per-key themes; returns empty when absent.
     pub fn load_themes(&self) -> Result<Vec<CustomPerKeyTheme>, DomainError> {
         validate_store_path(&self.path)?;
-        let metadata = match fs::metadata(&self.path) {
-            Ok(meta) => meta,
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => {
                 return Err(DomainError::Storage(format!(
-                    "stat per-key themes failed: {err}"
+                    "open per-key themes failed: {err}"
                 )));
             }
         };
+        let metadata = file
+            .metadata()
+            .map_err(|err| DomainError::Storage(format!("stat per-key themes failed: {err}")))?;
         if !metadata.is_file() {
             return Err(DomainError::Storage(
                 "per-key themes path is not a regular file".into(),
             ));
         }
-        if metadata.len() > MAX_PER_KEY_THEMES_BYTES {
+        let mut buf = Vec::new();
+        file.take(MAX_PER_KEY_THEMES_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|err| DomainError::Storage(format!("read per-key themes failed: {err}")))?;
+        if buf.len() as u64 > MAX_PER_KEY_THEMES_BYTES {
             return Err(DomainError::Storage(format!(
-                "per-key themes file ({} bytes) exceeds maximum {MAX_PER_KEY_THEMES_BYTES} bytes",
-                metadata.len()
+                "per-key themes file exceeds maximum {MAX_PER_KEY_THEMES_BYTES} bytes"
             )));
         }
-        let raw = fs::read_to_string(&self.path)
-            .map_err(|err| DomainError::Storage(format!("read per-key themes failed: {err}")))?;
+        let raw = String::from_utf8(buf).map_err(|err| {
+            DomainError::Storage(format!("per-key themes file is not valid UTF-8: {err}"))
+        })?;
         deserialize_per_key_themes(&raw)
     }
 
@@ -72,6 +79,13 @@ impl FilePerKeyThemeStore {
                 )));
             }
         }
+        let encoded = serialize_per_key_themes(themes);
+        if encoded.len() as u64 > MAX_PER_KEY_THEMES_BYTES {
+            return Err(DomainError::Storage(format!(
+                "encoded per-key themes ({} bytes) exceed maximum {MAX_PER_KEY_THEMES_BYTES} bytes",
+                encoded.len()
+            )));
+        }
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|err| {
@@ -79,7 +93,6 @@ impl FilePerKeyThemeStore {
                 })?;
             }
         }
-        let encoded = serialize_per_key_themes(themes);
         write_file_atomic(&self.path, encoded.as_bytes(), DomainError::Storage)
     }
 

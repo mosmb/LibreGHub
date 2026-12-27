@@ -627,10 +627,11 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
             }
             Some(slot) => Some(slot - 1),
         };
+        let profile_count = entry.snapshot.profile_count.unwrap_or(5);
         let candidate = backups
             .iter()
             .filter(|b| match slot_filter {
-                None => true,
+                None => b.slot < profile_count,
                 Some(slot) => b.slot == slot,
             })
             .max_by_key(|b| b.captured_at_epoch_secs)
@@ -761,9 +762,7 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
                 .ok()
                 .is_some_and(|d| d.is_writable_format());
 
-        if has_writable_onboard
-            && !matches!(action, ButtonAction::Default | ButtonAction::MacroRef(_))
-        {
+        if has_writable_onboard && !matches!(action, ButtonAction::Default) {
             let active_slot = entry
                 .snapshot
                 .active_profile_slot

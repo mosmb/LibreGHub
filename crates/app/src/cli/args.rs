@@ -669,6 +669,11 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                 None => None,
             };
             let overrides = parse_key_overrides(rest).map_err(err)?;
+            if theme_name.is_some() && has_per_key_flags {
+                return Err(err(
+                    "--theme cannot be combined with --preset, --base, or --accent".to_string(),
+                ));
+            }
             if preset.is_none() && overrides.is_empty() && theme_name.is_none() {
                 return Err(err(
                     "usage: set-keys [--preset off|fps|moba|arrows] [--theme <name>] [--save-theme <name>] [--base <#RRGGBB>] [--accent <#RRGGBB>] [--brightness <0..=100>] [KEY=#RRGGBB ...]".to_string(),

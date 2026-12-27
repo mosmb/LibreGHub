@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use data::{
     default_per_key_themes_path, deserialize_per_key_themes, serialize_per_key_themes,
-    FilePerKeyThemeStore,
+    FilePerKeyThemeStore, MAX_PER_KEY_THEMES_BYTES,
 };
 use domain::{CustomPerKeyTheme, DomainError, KeyLedColor, RgbColor};
 
@@ -107,6 +107,40 @@ fn file_per_key_theme_store_crud_and_path_safety() {
     assert!(store.remove_theme("Arena").expect("remove"));
     assert!(!store.remove_theme("Arena").expect("remove missing"));
     assert!(store.load_themes().expect("empty after remove").is_empty());
+
+    if let Some(dir) = path.parent() {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn file_per_key_theme_store_enforces_size_cap_on_read_and_write() {
+    let path = temp_store_path("size-cap");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("dir");
+    }
+    let mut store = FilePerKeyThemeStore::new(&path);
+
+    let oversized = vec![b' '; (MAX_PER_KEY_THEMES_BYTES + 1) as usize];
+    fs::write(&path, oversized).expect("write oversized file");
+    assert!(matches!(store.load_themes(), Err(DomainError::Storage(_))));
+    fs::remove_file(&path).expect("remove oversized");
+
+    let entries: Vec<KeyLedColor> = (1u8..=100u8)
+        .map(|code| KeyLedColor::new(code, RgbColor::new(56, 189, 248)).expect("key"))
+        .collect();
+    let themes: Vec<CustomPerKeyTheme> = (0..180)
+        .map(|i| CustomPerKeyTheme::new(format!("Theme {i}"), entries.clone()).expect("theme"))
+        .collect();
+    assert!(
+        serialize_per_key_themes(&themes).len() as u64 > MAX_PER_KEY_THEMES_BYTES,
+        "fixture must exceed 1 MiB"
+    );
+    assert!(matches!(
+        store.save_themes(&themes),
+        Err(DomainError::Storage(_))
+    ));
+    assert!(!path.exists(), "oversized save must not write file");
 
     if let Some(dir) = path.parent() {
         let _ = fs::remove_dir_all(dir);

@@ -1069,6 +1069,9 @@ fn executes_lot_d_button_gamemode_fn_inversion_and_themes_cli() {
         &["set-gamemode", "--disable", "win", "--enable-all"][..],
         &["set-fn-inversion", "maybe"][..],
         &["set-keys", "--theme"][..],
+        &["set-keys", "--theme", "Raid", "--preset", "fps"][..],
+        &["set-keys", "--theme", "Raid", "--base", "#101420"][..],
+        &["set-keys", "--theme", "Raid", "--accent", "#38BDF8"][..],
     ] {
         assert_eq!(
             run_cli_args(invalid).exit_code,
@@ -1210,4 +1213,48 @@ fn executes_lot_d_button_gamemode_fn_inversion_and_themes_cli() {
         assert_eq!(out.exit_code, EXIT_RUNTIME, "expected exit 1 for {argv:?}");
         assert_eq!(ro_kb.recorded_requests(0).unwrap().len(), 0);
     }
+
+    let mut macro_ptr_backend = MockCliBackend::new_mock();
+    let ptr_out = execute_cli(
+        &parse_args(&[
+            "--device",
+            "mouse",
+            "set-button",
+            "g5",
+            "macro:6:0",
+            "--json",
+        ])
+        .unwrap(),
+        &mut macro_ptr_backend,
+    );
+    assert_eq!(ptr_out.exit_code, EXIT_OK, "{}", ptr_out.stdout);
+
+    let mut restore_backend = MockCliBackend::new_mock();
+    let macro_btn = execute_cli(
+        &parse_args(&[
+            "--device",
+            "mouse",
+            "set-button",
+            "g5",
+            "dpi-shift",
+            "--macro",
+            "key:0x04,delay:50,key-up:0x04",
+            "--json",
+        ])
+        .unwrap(),
+        &mut restore_backend,
+    );
+    assert_eq!(macro_btn.exit_code, EXIT_OK, "{}", macro_btn.stdout);
+    let restore_out = execute_cli(
+        &parse_args(&["--device", "mouse", "restore-backup", "--json"]).unwrap(),
+        &mut restore_backend,
+    );
+    assert_eq!(restore_out.exit_code, EXIT_OK, "{}", restore_out.stdout);
+    assert_ne!(
+        parse_ok_json(&restore_out.stdout)
+            .get("slot")
+            .and_then(JsonValue::as_i64),
+        Some(7),
+        "restore-backup without --slot must skip macro sector backups"
+    );
 }

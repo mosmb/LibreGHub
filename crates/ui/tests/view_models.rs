@@ -1517,6 +1517,15 @@ fn lot_d_control_panel_game_mode_fn_inversion_painter_and_macro_editor() {
     let gm_off = panel.toggle_game_mode_usage(0xE3).expect("toggle back off");
     assert!(!gm_off.is_enabled());
 
+    panel.hydrate_game_mode(domain::GameModeConfig::from_mask(0x10).expect("mask-only win"));
+    assert!(panel.is_game_mode_usage_disabled(0xE3));
+    let mask_off = panel
+        .toggle_game_mode_usage(0xE3)
+        .expect("toggle mask-only win off");
+    assert_eq!(mask_off.disabled_mask(), 0x00);
+    assert!(mask_off.disabled_usages().is_empty());
+    assert!(!panel.is_game_mode_usage_disabled(0xE3));
+
     panel.hydrate_fn_inversion(domain::FnInversionState::multi_host(1, false, false, 0x01));
     let next_fn = panel.set_fn_inversion(true).expect("enable fn lock");
     assert!(next_fn.inverted);
