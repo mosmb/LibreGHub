@@ -22,10 +22,8 @@ pub const GAME_MODE_ALL_KNOWN_MASK: u8 = GAME_MODE_CAPS_LOCK
 /// Validated set of disabled keys for keyboard Game Mode (`0x4521` mask and/or `0x4522` usages).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameModeConfig {
-    /// Fixed lock/system key disable bitmask (`0x4521`, subset of `0x1F`).
-    pub disabled_mask: u8,
-    /// Deduplicated non-zero 8-bit USB HID usages (`0x4522`).
-    pub disabled_usages: Vec<u8>,
+    disabled_mask: u8,
+    disabled_usages: Vec<u8>,
 }
 
 impl GameModeConfig {
@@ -81,6 +79,18 @@ impl GameModeConfig {
             disabled_mask: GAME_MODE_WINDOWS,
             disabled_usages: vec![0xE3, 0xE7],
         }
+    }
+
+    /// Returns the validated `0x4521` lock/system key disable bitmask (subset of `0x1F`).
+    #[must_use]
+    pub const fn disabled_mask(&self) -> u8 {
+        self.disabled_mask
+    }
+
+    /// Returns the validated, deduplicated non-zero `0x4522` USB HID usages.
+    #[must_use]
+    pub fn disabled_usages(&self) -> &[u8] {
+        &self.disabled_usages
     }
 
     /// Returns `true` when at least one mask bit or HID usage is disabled.
