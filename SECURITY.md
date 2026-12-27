@@ -4,12 +4,13 @@ LibreGHub interacts directly with USB HID hardware. Both software vulnerabilitie
 
 ## Supported versions
 
-LibreGHub is Pre-V1. No release binaries have shipped yet.
+LibreGHub is Pre-V1 (`v0.6.0`). Security and hardware-safety fixes target `main` and the latest Pre-V1 release.
 
 | Branch or version | Supported |
 | --- | --- |
 | `main` (Pre-V1 development) | Yes |
-| Tagged releases | None yet |
+| `v0.6.0` (latest Pre-V1 release) | Yes |
+| `< 0.6.0` | No |
 
 ## Reporting a vulnerability
 
@@ -40,4 +41,4 @@ Every change to LibreGHub must preserve these hard invariants:
 
 - Never experiment with undocumented bootloader, DFU, or raw flash commands on consumer hardware.
 - Strip serial numbers and host metadata before sharing USB descriptors or logs.
-- Use the planned deterministic HID++ mock transport for automated tests and protocol edge cases.
+- Use the built-in deterministic HID++ mock transport (`--mock`) and raw-wire self-test (`libreghub-probe --self-test`) for automated tests and protocol edge cases.

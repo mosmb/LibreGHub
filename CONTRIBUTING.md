@@ -23,7 +23,7 @@ Do not push directly to `main`. Write all repository files, code, docs, and comm
 
 - Include exact verification output from `./scripts/pr-check.sh` in the pull request description.
 - Label performance, memory, and latency targets as targets unless you include reproducible measurements from real runs.
-- Respect the clean crate boundaries described in [AGENTS.md](AGENTS.md) once the Rust workspace lands.
+- Respect the clean crate boundaries described in [AGENTS.md](AGENTS.md).
 - Do not add firmware update commands, DFU flashing code, telemetry, or cloud account integrations.
 - Do not commit secrets, personal device serial numbers, or raw capture files containing host metadata.
 

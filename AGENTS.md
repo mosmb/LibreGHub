@@ -4,13 +4,13 @@ Instructions for AI coding agents and automated contributors working in `mosmb/L
 
 ## Project overview
 
-LibreGHub is a Pre-V1 (`v0.3.0`), native Rust open-source replacement for Logitech G HUB across Windows, macOS, and Linux. It talks directly to Logitech G mice, keyboards, and headsets over USB HID++ 2.0 with no account, no cloud sync, and no telemetry.
+LibreGHub is a Pre-V1 (`v0.6.0`), native Rust open-source replacement for Logitech G HUB across Windows, macOS, and Linux. It talks directly to Logitech G mice, keyboards, and headsets over USB HID++ 2.0 with no account, no cloud sync, and no telemetry.
 
 Do not invent fake benchmark results or claim unverified physical-hardware tests passed. Label unmeasured goals clearly as design targets.
 
 ## Architecture boundaries
 
-When the Rust workspace lands, follow strict layered dependencies:
+The Rust workspace enforces strict layered dependencies:
 
 - `ui -> domain <- data`
 - `hidpp -> domain`
@@ -36,7 +36,7 @@ Run the local check script before committing or opening a pull request:
 ./scripts/pr-check.sh
 ```
 
-`scripts/pr-check.sh` runs fast local validation today (required files, absence of `.github/workflows`, YAML issue template checks, relative markdown links) and automatically runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` once `Cargo.toml` exists.
+`scripts/pr-check.sh` runs fast local validation (required files, absence of `.github/workflows`, YAML issue templates, packaging manifests/scripts, relative markdown links, crate boundary and hardware-safety static guards, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `libreghub-probe --self-test`, and `libreghub-cli` smoke checks).
 
 ## Git and pull request rules
 
