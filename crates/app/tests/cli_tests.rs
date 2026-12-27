@@ -977,5 +977,50 @@ fn executes_backup_restore_and_portable_profile_export_import_cli() {
     assert_eq!(ro_imp.exit_code, EXIT_RUNTIME);
     assert_eq!(ro_mouse.recorded_requests(0).unwrap().len(), 0);
 
+    let ro_restore = execute_cli(
+        &parse_args(&["restore-backup", "--slot", "1", "--json"]).unwrap(),
+        &mut ro_mouse,
+    );
+    assert_eq!(ro_restore.exit_code, EXIT_RUNTIME);
+    assert_eq!(ro_mouse.recorded_requests(0).unwrap().len(), 0);
+
+    let mut writable_mouse = MockCliBackend::from_sessions(
+        "mock",
+        vec![DeviceSession::new(MockTransport::g_pro_x_lightspeed())],
+    );
+    assert!(matches!(
+        writable_mouse.restore_backup(0, Some(0)),
+        Err(domain::DomainError::Validation(_))
+    ));
+
+    let slot_zero = run_cli_args(&["--mock", "restore-backup", "--slot", "0", "--json"]);
+    assert_eq!(slot_zero.exit_code, EXIT_USAGE);
+
+    let auto_off_oob = run_cli_args(&["--mock", "set-auto-off", "256", "--json"]);
+    assert_eq!(auto_off_oob.exit_code, EXIT_USAGE);
+
+    let eq_gains_eq = run_cli_args(&["--mock", "set-eq", "--gains=-2,0,2,4,2", "--json"]);
+    assert_eq!(eq_gains_eq.exit_code, EXIT_OK);
+    assert_eq!(
+        parse_ok_json(&eq_gains_eq.stdout)
+            .get("gains_db")
+            .and_then(JsonValue::as_array)
+            .map(|arr| arr.iter().filter_map(JsonValue::as_i64).collect::<Vec<_>>()),
+        Some(vec![-2, 0, 2, 4, 2])
+    );
+
+    let mut kb_only = MockCliBackend::from_sessions(
+        "mock",
+        vec![DeviceSession::new(MockTransport::g915_x_lightspeed_tkl())],
+    );
+    kb_only.clear_recorded_requests(0);
+    let cross_dev = execute_cli(
+        &parse_args(&["import-profile", &export_str, "--json"]).unwrap(),
+        &mut kb_only,
+    );
+    assert_eq!(cross_dev.exit_code, EXIT_RUNTIME);
+    assert_eq!(kb_only.recorded_requests(0).unwrap().len(), 0);
+    assert!(parse_err_json(&cross_dev.stdout).contains("targets device"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

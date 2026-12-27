@@ -18,6 +18,7 @@ use hidpp::{
     DeviceSession, FeatureId, HidTransport, MockTransport,
 };
 
+use crate::backup_scope::DeviceIdScopedBackupStore;
 use crate::cli::args::{LodLevel, DEFAULT_RGB_BRIGHTNESS};
 
 /// Read-only snapshot of a discovered peripheral exposed to CLI commands.
@@ -564,7 +565,15 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
             .backup_store
             .list_backups(&device_id)
             .map_err(sanitize_domain_error)?;
-        let slot_filter = slot_one_based.and_then(|s| s.checked_sub(1));
+        let slot_filter = match slot_one_based {
+            None => None,
+            Some(0) => {
+                return Err(DomainError::Validation(
+                    "backup slot must be in 1..=5".to_string(),
+                ));
+            }
+            Some(slot) => Some(slot - 1),
+        };
         let candidate = backups
             .iter()
             .filter(|b| match slot_filter {
@@ -580,10 +589,12 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
             })?;
         let profile =
             validate_backup_for_restore(candidate, &device_id).map_err(sanitize_domain_error)?;
-        let safety_backup = entry
+        let mut scoped = DeviceIdScopedBackupStore::new(self.backup_store.as_mut(), &device_id);
+        let mut safety_backup = entry
             .session
-            .write_onboard_profile(&profile, self.backup_store.as_mut(), ts)
+            .write_onboard_profile(&profile, &mut scoped, ts)
             .map_err(sanitize_domain_error)?;
+        safety_backup.device_id = device_id;
         Ok((safety_backup, profile))
     }
 
@@ -614,16 +625,18 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
         Self::ensure_writable(entry)?;
         let (target_device_id, profile) =
             import_profile_from_file(path).map_err(sanitize_domain_error)?;
-        if target_device_id != entry.snapshot.id {
+        let device_id = entry.snapshot.id.clone();
+        if target_device_id != device_id {
             return Err(DomainError::Validation(format!(
-                "profile targets device '{target_device_id}', expected '{}'",
-                entry.snapshot.id
+                "profile targets device '{target_device_id}', expected '{device_id}'"
             )));
         }
-        let safety_backup = entry
+        let mut scoped = DeviceIdScopedBackupStore::new(self.backup_store.as_mut(), &device_id);
+        let mut safety_backup = entry
             .session
-            .write_onboard_profile(&profile, self.backup_store.as_mut(), ts)
+            .write_onboard_profile(&profile, &mut scoped, ts)
             .map_err(sanitize_domain_error)?;
+        safety_backup.device_id = device_id;
         Ok((safety_backup, profile))
     }
 }
