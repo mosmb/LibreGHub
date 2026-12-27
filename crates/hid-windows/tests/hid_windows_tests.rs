@@ -874,9 +874,9 @@ fn transport_open_rejects_non_hidpp_collections() {
     assert!(matches!(reject, Err(DomainError::Transport(_))));
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 #[test]
-fn non_windows_stub_returns_transport_error() {
+fn unsupported_os_stub_returns_transport_error() {
     let err = WindowsHidTransport::enumerate_interfaces().expect_err("stub should fail");
     assert!(matches!(err, DomainError::Transport(_)));
 
