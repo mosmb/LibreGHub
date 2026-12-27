@@ -1,9 +1,10 @@
 //! Zero-dependency CLI argument parser and command model for `libreghub-cli`.
 
 use domain::{
-    AutoPowerOffTimeout, ButtonAction, DpiStage, HeadsetEqPreset, KeyLedColor, LightingEffect,
-    MacroStep, PerKeyPreset, PollingRate, RgbColor, SidetoneLevel, GAME_MODE_CAPS_LOCK,
-    GAME_MODE_INSERT, GAME_MODE_NUM_LOCK, GAME_MODE_SCROLL_LOCK, GAME_MODE_WINDOWS,
+    AutoPowerOffTimeout, BatteryAlertConfig, ButtonAction, DpiStage, HeadsetEqPreset, KeyLedColor,
+    LightingEffect, MacroStep, PerKeyPreset, PollingRate, RgbColor, SidetoneLevel,
+    GAME_MODE_CAPS_LOCK, GAME_MODE_INSERT, GAME_MODE_NUM_LOCK, GAME_MODE_SCROLL_LOCK,
+    GAME_MODE_WINDOWS,
 };
 
 /// Exit code for successful command execution.
@@ -220,6 +221,20 @@ pub enum CliCommand {
         /// Source JSON file path.
         path: String,
     },
+    /// Synchronize LIGHTSYNC RGB across all writable RGB peripherals (0 TX on read-only).
+    SyncRgb {
+        /// Target lighting effect.
+        effect: LightingEffect,
+        /// Optional brightness override (`0..=100`).
+        brightness: Option<u8>,
+    },
+    /// Configure local low-battery alert threshold (`off` or `5..=50`).
+    SetBatteryAlert {
+        /// Validated low-battery alert configuration.
+        config: BatteryAlertConfig,
+    },
+    /// Run a single headless automation pass (`daemon --once`).
+    DaemonOnce,
 }
 
 /// Structured error returned by argument parsing.
@@ -288,6 +303,11 @@ COMMANDS:
   restore-backup [--slot <1..=5>]       Restore latest validated onboard backup safely
   export-profile <path>                 Export active onboard profile to portable JSON
   import-profile <path>                 Import portable JSON profile safely (with backup)
+  sync-rgb <color|off> [options]        Sync LIGHTSYNC RGB across all writable RGB devices:
+                                        Options: --mode <solid|breathing|cycle|off>
+                                                 --brightness <0..=100> --period <ms>
+  set-battery-alert <off|5..=50>        Configure low-battery alert threshold
+  daemon --once                         Run one headless automation pass (auto-switch + battery)
 
 EXIT CODES:
   0  Success
@@ -341,6 +361,8 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
     let mut disable_raw: Option<&str> = None;
     let mut enable_all = false;
     let mut host_flag: Option<u8> = None;
+    let mut mode_raw: Option<&str> = None;
+    let mut once_flag = false;
     let mut positionals: Vec<&str> = Vec::new();
 
     let mut idx = 0usize;
@@ -461,6 +483,13 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             disable_raw = Some(val);
         } else if token == "--enable-all" {
             enable_all = true;
+        } else if token == "--once" {
+            once_flag = true;
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--mode").map_err(err)? {
+            if mode_raw.is_some() {
+                return Err(err("--mode may only be specified once".to_string()));
+            }
+            mode_raw = Some(val);
         } else if let Some(val) = take_flag_value(&raw, &mut idx, "--host").map_err(err)? {
             if host_flag.is_some() {
                 return Err(err("--host may only be specified once".to_string()));
@@ -512,6 +541,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
         || disable_raw.is_some()
         || enable_all
         || host_flag.is_some();
+    let has_lot_e_flags = mode_raw.is_some() || once_flag;
 
     if has_lot_d_flags
         && !matches!(
@@ -520,6 +550,11 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
         )
     {
         return Err(err(format!("Lot D flags are not valid with `{subcmd}`")));
+    }
+    if has_lot_e_flags && !matches!(subcmd, "sync-rgb" | "daemon") {
+        return Err(err(format!(
+            "--mode/--once flags are not valid with `{subcmd}`"
+        )));
     }
 
     let command = match subcmd {
@@ -955,6 +990,65 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             }
             let timeout = parse_auto_off(rest[0]).map_err(err)?;
             CliCommand::SetAutoOff { timeout }
+        }
+        "sync-rgb" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            if lod.is_some() || zone.is_some() || once_flag {
+                return Err(err(
+                    "--lod, --zone, and --once are not valid with `sync-rgb`".to_string(),
+                ));
+            }
+            let effect = parse_sync_rgb_args(rest, mode_raw, period_ms).map_err(err)?;
+            CliCommand::SyncRgb { effect, brightness }
+        }
+        "set-battery-alert" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if rest.len() != 1 {
+                return Err(err(format!(
+                    "usage: set-battery-alert <off|{}..={}>",
+                    BatteryAlertConfig::MIN_THRESHOLD_PERCENT,
+                    BatteryAlertConfig::MAX_THRESHOLD_PERCENT
+                )));
+            }
+            let config = parse_battery_alert_arg(rest[0]).map_err(err)?;
+            CliCommand::SetBatteryAlert { config }
+        }
+        "daemon" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if mode_raw.is_some() {
+                return Err(err("--mode is not valid with `daemon`".to_string()));
+            }
+            if !rest.is_empty() {
+                return Err(err(format!(
+                    "unexpected argument '{}' for `daemon`",
+                    rest[0]
+                )));
+            }
+            if !once_flag {
+                return Err(err(
+                    "usage: daemon --once [--mock] [--json] (use `libreghub --daemon` for persistent daemon mode)".to_string(),
+                ));
+            }
+            CliCommand::DaemonOnce
         }
         "backups" => {
             reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
@@ -1530,4 +1624,95 @@ fn parse_u16_auto(raw: &str) -> Result<u16, String> {
             .parse::<u16>()
             .map_err(|_| format!("invalid u16 value '{trimmed}'"))
     }
+}
+
+fn parse_sync_rgb_args(
+    args: &[&str],
+    mode_raw: Option<&str>,
+    period_ms: Option<u16>,
+) -> Result<LightingEffect, String> {
+    let mode = mode_raw
+        .map(|m| m.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if args.len() > 1 {
+        return Err(
+            "usage: sync-rgb <color|off> [--mode solid|breathing|cycle|off] [--brightness 0..=100]"
+                .to_string(),
+        );
+    }
+    let first = args.first().copied().map(str::trim);
+    if mode == "off" || first.is_some_and(|s| s.eq_ignore_ascii_case("off")) {
+        if period_ms.is_some() {
+            return Err("--period is not valid with mode `off`".to_string());
+        }
+        if !mode.is_empty() && mode != "off" {
+            return Err(format!("color 'off' conflicts with --mode '{mode}'"));
+        }
+        if mode == "off" && first.is_some_and(|s| !s.eq_ignore_ascii_case("off")) {
+            return Err(format!(
+                "unexpected argument '{}' for `sync-rgb --mode off`",
+                first.unwrap_or_default()
+            ));
+        }
+        return Ok(LightingEffect::Off);
+    }
+    if mode == "cycle" || first.is_some_and(|s| s.eq_ignore_ascii_case("cycle")) {
+        if !mode.is_empty() && mode != "cycle" {
+            return Err(format!("mode 'cycle' conflicts with --mode '{mode}'"));
+        }
+        if mode == "cycle" && first.is_some_and(|s| !s.eq_ignore_ascii_case("cycle")) {
+            return Err(format!(
+                "unexpected argument '{}' for `sync-rgb --mode cycle`",
+                first.unwrap_or_default()
+            ));
+        }
+        return Ok(LightingEffect::ColorCycle {
+            period_ms: period_ms.unwrap_or(DEFAULT_CYCLE_PERIOD_MS),
+        });
+    }
+    let Some(color_str) = first else {
+        return Err(
+            "usage: sync-rgb <color|off> [--mode solid|breathing|cycle|off] [--brightness 0..=100]"
+                .to_string(),
+        );
+    };
+    let color = RgbColor::parse_hex(color_str).map_err(|e| e.to_string())?;
+    match mode.as_str() {
+        "" | "solid" | "static" => {
+            if period_ms.is_some() {
+                return Err("--period is only valid with `breathing` or `cycle`".to_string());
+            }
+            Ok(LightingEffect::Static { color })
+        }
+        "breathing" => Ok(LightingEffect::Breathing {
+            color,
+            period_ms: period_ms.unwrap_or(DEFAULT_BREATHING_PERIOD_MS),
+        }),
+        other => Err(format!(
+            "invalid --mode '{other}' (expected solid, breathing, cycle, or off)"
+        )),
+    }
+}
+
+fn parse_battery_alert_arg(raw: &str) -> Result<BatteryAlertConfig, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("disable") {
+        return Ok(BatteryAlertConfig::new(
+            false,
+            BatteryAlertConfig::DEFAULT_THRESHOLD_PERCENT,
+        ));
+    }
+    let pct = trimmed.parse::<u8>().map_err(|_| {
+        format!(
+            "invalid battery alert threshold '{trimmed}' (expected off or {}..={})",
+            BatteryAlertConfig::MIN_THRESHOLD_PERCENT,
+            BatteryAlertConfig::MAX_THRESHOLD_PERCENT
+        )
+    })?;
+    let cfg = BatteryAlertConfig {
+        enabled: true,
+        threshold_percent: pct,
+    };
+    cfg.validate().map_err(|e| e.to_string())?;
+    Ok(cfg)
 }

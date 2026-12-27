@@ -374,6 +374,10 @@ pub enum HitTarget {
     ToggleAutoSwitchRule(String),
     /// Automation card `Start with Windows (tray)` ON/OFF toggle.
     ToggleStartWithWindows,
+    /// Multi-device LIGHTSYNC RGB sync trigger (`SYNC ALL RGB`).
+    SyncLightingAllDevices,
+    /// Low-battery alert threshold pill (`None` = OFF, `Some(pct)` = enabled at `pct`).
+    SelectBatteryAlertThreshold(Option<u8>),
 }
 
 /// Clickable region emitted by the renderer for pointer hit-testing.

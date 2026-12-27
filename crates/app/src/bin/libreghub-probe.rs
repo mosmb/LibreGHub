@@ -177,7 +177,7 @@ fn print_help() {
     println!();
     println!("FLAGS:");
     println!("  --mock       Inspect the 3 built-in mock devices instead of live USB HID.");
-    println!("  --self-test  Run all 18 raw-wire virtual HID bus self-validation scenarios.");
+    println!("  --self-test  Run all 20 raw-wire virtual HID bus self-validation scenarios.");
     println!("  --json       Emit shareable JSON with serial numbers and usernames omitted.");
     println!("  --help       Show this help message.");
 }
@@ -1282,14 +1282,14 @@ mod tests {
         );
         assert_eq!(
             parsed.get("total_scenarios").and_then(JsonValue::as_i64),
-            Some(18)
+            Some(20)
         );
         assert_eq!(
             parsed
                 .get("scenarios")
                 .and_then(JsonValue::as_array)
                 .map(<[JsonValue]>::len),
-            Some(18)
+            Some(20)
         );
     }
 }

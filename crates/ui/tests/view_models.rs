@@ -1579,3 +1579,44 @@ fn lot_d_control_panel_game_mode_fn_inversion_painter_and_macro_editor() {
         Err(DomainError::ReadOnlyMode { .. })
     ));
 }
+
+#[test]
+fn lot_e_synced_lighting_does_not_dirty_panel_or_clear_unrelated_edits() {
+    let theme = DesignTheme::dark_default();
+    let kb_info = sample_keyboard();
+    let mut panel =
+        ControlPanelState::from_device(&kb_info, keyboard_slots(), 0, None, None, &theme);
+    assert!(!panel.is_dirty);
+
+    let synced = LightingConfig::new(
+        panel.lighting[0].zone_id,
+        LightingEffect::Static {
+            color: RgbColor::new(56, 189, 248),
+        },
+        75,
+    )
+    .expect("valid lighting");
+    panel.apply_synced_lighting(synced);
+    assert!(!panel.is_dirty);
+    assert_eq!(panel.lighting[0], synced);
+    assert_eq!(panel.active_profile().unwrap().lighting[0], synced);
+
+    let mut mouse =
+        ControlPanelState::from_device(&sample_mouse(true), mouse_slots(), 0, None, None, &theme);
+    mouse.supports_rgb_lighting = true;
+    mouse
+        .set_polling_rate(PollingRate::Hz2000)
+        .expect("dirty polling");
+    assert!(mouse.is_dirty);
+    mouse.apply_synced_lighting(synced);
+    assert!(mouse.is_dirty);
+    assert_eq!(mouse.polling_rate, Some(PollingRate::Hz2000));
+    assert_eq!(mouse.lighting[0], synced);
+
+    let app_state = AppViewState::empty(theme);
+    assert_eq!(
+        app_state.battery_alert,
+        domain::BatteryAlertConfig::default()
+    );
+    assert_eq!(app_state.last_lighting_sync_summary, None);
+}

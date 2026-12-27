@@ -4,9 +4,10 @@ use std::path::Path;
 
 use data::{export_profile_to_file, serialize_json, JsonValue};
 use domain::{
-    tkl_matrix_keys, AutoPowerOffTimeout, ButtonAction, CustomPerKeyTheme, DeviceCapability,
-    DeviceKind, DpiStage, GameModeConfig, HeadsetEqConfig, HeadsetEqPreset, KeyLedColor,
-    LightingConfig, LightingEffect, MacroStep, PerKeyLightingFrame, PerKeyPreset, RgbColor,
+    tkl_matrix_keys, AutoPowerOffTimeout, BatteryAlertConfig, BatteryAlertTracker, ButtonAction,
+    CustomPerKeyTheme, DeviceCapability, DeviceKind, DpiStage, GameModeConfig, HeadsetEqConfig,
+    HeadsetEqPreset, KeyLedColor, LightingConfig, LightingEffect, LightingSyncOutcome, MacroStep,
+    PerKeyLightingFrame, PerKeyPreset, RgbColor,
 };
 use hid_windows::redact_sensitive_text;
 
@@ -162,6 +163,11 @@ pub fn execute_cli<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliO
         CliCommand::RestoreBackup { slot } => run_restore_backup(options, backend, *slot),
         CliCommand::ExportProfile { path } => run_export_profile(options, backend, path),
         CliCommand::ImportProfile { path } => run_import_profile(options, backend, path),
+        CliCommand::SyncRgb { effect, brightness } => {
+            run_sync_rgb(options, backend, *effect, *brightness)
+        }
+        CliCommand::SetBatteryAlert { config } => run_set_battery_alert(options, backend, *config),
+        CliCommand::DaemonOnce => run_daemon_once(options, backend),
     }
 }
 
@@ -1431,6 +1437,223 @@ fn run_import_profile<B: CliBackend>(
         dev.id,
         profile.slot + 1,
         safety_backup.captured_at_epoch_secs
+    ))
+}
+
+fn run_sync_rgb<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    effect: LightingEffect,
+    brightness: Option<u8>,
+) -> CliOutput {
+    let report = backend.sync_lighting_all(effect, brightness);
+    let synced = report.synced_count();
+    let skipped = report.skipped_count();
+    let failed = report.failed_count();
+    let ok = synced > 0 && failed == 0;
+    let exit_code = if ok { EXIT_OK } else { EXIT_RUNTIME };
+    let sample_cfg = LightingConfig {
+        zone_id: 0,
+        effect,
+        brightness: brightness.unwrap_or(if matches!(effect, LightingEffect::Off) {
+            0
+        } else {
+            DEFAULT_RGB_BRIGHTNESS
+        }),
+    };
+    let (eff_name, color_val, period_val) = describe_effect(&sample_cfg);
+
+    if options.json {
+        let items = report
+            .results
+            .iter()
+            .map(|r| {
+                let mut fields = vec![
+                    ("id".into(), JsonValue::String(r.device_id.clone())),
+                    ("name".into(), JsonValue::String(r.device_name.clone())),
+                ];
+                match &r.outcome {
+                    LightingSyncOutcome::Synced => {
+                        fields.push(("outcome".into(), JsonValue::String("synced".into())));
+                    }
+                    LightingSyncOutcome::Skipped { reason } => {
+                        fields.push(("outcome".into(), JsonValue::String("skipped".into())));
+                        fields.push(("reason".into(), JsonValue::String(reason.clone())));
+                    }
+                    LightingSyncOutcome::Failed { error } => {
+                        fields.push(("outcome".into(), JsonValue::String("failed".into())));
+                        fields.push(("error".into(), JsonValue::String(error.clone())));
+                    }
+                }
+                JsonValue::Object(fields)
+            })
+            .collect();
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(ok)),
+            ("command".into(), JsonValue::String("sync-rgb".into())),
+            ("mode".into(), JsonValue::String(backend.mode().into())),
+            ("effect".into(), JsonValue::String(eff_name.into())),
+            (
+                "color".into(),
+                color_val.map_or(JsonValue::Null, JsonValue::String),
+            ),
+            (
+                "period_ms".into(),
+                period_val.map_or(JsonValue::Null, |p| JsonValue::Int(i64::from(p))),
+            ),
+            (
+                "brightness".into(),
+                JsonValue::Int(i64::from(sample_cfg.brightness)),
+            ),
+            ("synced".into(), JsonValue::Int(synced as i64)),
+            ("skipped".into(), JsonValue::Int(skipped as i64)),
+            ("failed".into(), JsonValue::Int(failed as i64)),
+            ("results".into(), JsonValue::Array(items)),
+        ]);
+        return CliOutput {
+            exit_code,
+            stdout: serialize_json(&root),
+            stderr: String::new(),
+        };
+    }
+
+    let mut out = format!(
+        "Synced LIGHTSYNC RGB ({eff_name}) across {synced} device(s) ({skipped} skipped, {failed} failed)\n"
+    );
+    for r in &report.results {
+        match &r.outcome {
+            LightingSyncOutcome::Synced => {
+                out.push_str(&format!("  [synced] {} ({})\n", r.device_name, r.device_id));
+            }
+            LightingSyncOutcome::Skipped { reason } => {
+                out.push_str(&format!(
+                    "  [skipped] {} ({}): {reason}\n",
+                    r.device_name, r.device_id
+                ));
+            }
+            LightingSyncOutcome::Failed { error } => {
+                out.push_str(&format!(
+                    "  [failed] {} ({}): {error}\n",
+                    r.device_name, r.device_id
+                ));
+            }
+        }
+    }
+    CliOutput {
+        exit_code,
+        stdout: out,
+        stderr: String::new(),
+    }
+}
+
+fn run_set_battery_alert<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    config: BatteryAlertConfig,
+) -> CliOutput {
+    let persisted = match backend.set_battery_alert(config) {
+        Ok(p) => p,
+        Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    };
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            (
+                "command".into(),
+                JsonValue::String("set-battery-alert".into()),
+            ),
+            ("mode".into(), JsonValue::String(backend.mode().into())),
+            ("enabled".into(), JsonValue::Bool(config.enabled)),
+            (
+                "threshold_percent".into(),
+                JsonValue::Int(i64::from(config.threshold_percent)),
+            ),
+            ("persisted".into(), JsonValue::Bool(persisted)),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    if config.enabled {
+        CliOutput::ok_stdout(format!(
+            "Battery alert enabled at {}% (persisted={persisted})\n",
+            config.threshold_percent
+        ))
+    } else {
+        CliOutput::ok_stdout(format!("Battery alert disabled (persisted={persisted})\n"))
+    }
+}
+
+fn run_daemon_once<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliOutput {
+    let is_live = backend.mode() == "live";
+    let foreground_app = if is_live {
+        win32_shell::query_foreground_process_name()
+    } else {
+        backend.foreground_process_override().map(str::to_string)
+    };
+    let auto_switch_applied = backend.apply_auto_switch(foreground_app.as_deref());
+    let alert_cfg = backend.battery_alert_config();
+    let mut tracker = BatteryAlertTracker::new();
+    let mut devices_checked = 0usize;
+    let mut alerts_emitted = Vec::new();
+    let count = backend.list_devices().len();
+    for idx in 0..count {
+        if let Ok(Some(status)) = backend.read_battery(idx) {
+            devices_checked += 1;
+            let dev = &backend.list_devices()[idx];
+            if let Some(ev) = tracker.evaluate(&dev.id, &dev.name, status, &alert_cfg) {
+                if is_live {
+                    let body = format!("{} is at {}% battery.", ev.device_name, ev.percentage);
+                    let _ =
+                        win32_shell::send_desktop_notification("LibreGHub — Low Battery", &body);
+                }
+                alerts_emitted.push(ev);
+            }
+        }
+    }
+    if options.json {
+        let alert_items = alerts_emitted
+            .iter()
+            .map(|ev| {
+                JsonValue::Object(vec![
+                    ("id".into(), JsonValue::String(ev.device_id.clone())),
+                    ("name".into(), JsonValue::String(ev.device_name.clone())),
+                    (
+                        "battery_percent".into(),
+                        JsonValue::Int(i64::from(ev.percentage)),
+                    ),
+                    (
+                        "threshold_percent".into(),
+                        JsonValue::Int(i64::from(ev.threshold_percent)),
+                    ),
+                ])
+            })
+            .collect();
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("daemon".into())),
+            ("mode".into(), JsonValue::String(backend.mode().into())),
+            (
+                "foreground_app".into(),
+                foreground_app.map_or(JsonValue::Null, JsonValue::String),
+            ),
+            (
+                "auto_switch_applied".into(),
+                JsonValue::Bool(auto_switch_applied),
+            ),
+            (
+                "devices_checked".into(),
+                JsonValue::Int(devices_checked as i64),
+            ),
+            (
+                "alerts_emitted".into(),
+                JsonValue::Int(alerts_emitted.len() as i64),
+            ),
+            ("alerts".into(), JsonValue::Array(alert_items)),
+        ]);
+        return CliOutput::ok_stdout(serialize_json(&root));
+    }
+    CliOutput::ok_stdout(format!(
+        "Daemon tick complete: devices_checked={devices_checked} auto_switch={auto_switch_applied} alerts_emitted={}\n",
+        alerts_emitted.len()
     ))
 }
 

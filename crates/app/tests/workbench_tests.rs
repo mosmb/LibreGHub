@@ -2000,3 +2000,101 @@ fn lot_d_review_regressions_backup_filter_theme_sync_painter_and_macro_sector() 
     assert_eq!(new_kb.panel.macro_sector, 4);
     assert_eq!(new_kb.panel.custom_themes.len(), 2);
 }
+
+#[test]
+fn lot_e_workbench_lightsync_sync_button_and_battery_alert_pills_with_notifier() {
+    let mut controller = WorkbenchController::new_mock();
+    let prefs_path =
+        std::env::temp_dir().join(format!("libreghub-wb-prefs-{}.json", std::process::id()));
+    let _ = fs::remove_file(&prefs_path);
+    controller.set_preferences_store(data::FilePreferencesStore::new(&prefs_path));
+
+    controller.select_device("g915-x-lightspeed-tkl");
+    let metrics = HostMetrics {
+        memory_mb: Some(12.0),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 1280, metrics);
+    assert!(frame.texts.iter().any(|t| t.text.contains("SYNC ALL RGB")));
+    assert!(frame
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Low Battery Alert")));
+
+    let sync_btn = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SyncLightingAllDevices if r.enabled => Some(r.rect),
+            _ => None,
+        })
+        .expect("SYNC ALL RGB hit region");
+    let alert_20_btn = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SelectBatteryAlertThreshold(Some(20)) => Some(r.rect),
+            _ => None,
+        })
+        .expect("20% battery alert pill");
+
+    let _ = controller.render_main(1040, 1280, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: sync_btn.x + sync_btn.w * 0.5,
+        y: sync_btn.y + sync_btn.h * 0.5,
+    });
+    assert!(controller
+        .last_lighting_sync_summary
+        .as_deref()
+        .is_some_and(|s| s.contains("Synced LIGHTSYNC RGB across")));
+
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: alert_20_btn.x + alert_20_btn.w * 0.5,
+        y: alert_20_btn.y + alert_20_btn.h * 0.5,
+    });
+    assert!(controller.preferences.battery_alert.enabled);
+    assert_eq!(controller.preferences.battery_alert.threshold_percent, 20);
+    let loaded = data::FilePreferencesStore::new(&prefs_path).load().unwrap();
+    assert_eq!(loaded.battery_alert.threshold_percent, 20);
+    let _ = fs::remove_file(&prefs_path);
+
+    let fired = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let fired_clone = std::sync::Arc::clone(&fired);
+    controller.set_notifier(Box::new(move |title, body| {
+        fired_clone
+            .lock()
+            .unwrap()
+            .push((title.to_string(), body.to_string()));
+        Ok(())
+    }));
+
+    controller.set_mock_battery_status(
+        "g915-x-lightspeed-tkl",
+        Some(domain::BatteryStatus::new(15, None, domain::ChargingState::Discharging).unwrap()),
+    );
+    let _ = controller.handle_event(ShellEvent::BatteryRefreshTick);
+    assert_eq!(fired.lock().unwrap().len(), 1);
+
+    controller.set_mock_battery_status(
+        "g915-x-lightspeed-tkl",
+        Some(domain::BatteryStatus::new(14, None, domain::ChargingState::Discharging).unwrap()),
+    );
+    let _ = controller.handle_event(ShellEvent::BatteryRefreshTick);
+    assert_eq!(fired.lock().unwrap().len(), 1);
+
+    controller.set_mock_battery_status(
+        "g915-x-lightspeed-tkl",
+        Some(domain::BatteryStatus::new(30, None, domain::ChargingState::Discharging).unwrap()),
+    );
+    let _ = controller.handle_event(ShellEvent::BatteryRefreshTick);
+    assert_eq!(fired.lock().unwrap().len(), 1);
+
+    controller.set_mock_battery_status(
+        "g915-x-lightspeed-tkl",
+        Some(domain::BatteryStatus::new(12, None, domain::ChargingState::Discharging).unwrap()),
+    );
+    let _ = controller.handle_event(ShellEvent::BatteryRefreshTick);
+    assert_eq!(fired.lock().unwrap().len(), 2);
+}

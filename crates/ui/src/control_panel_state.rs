@@ -99,6 +99,8 @@ pub struct ControlPanelState {
     pub is_dirty: bool,
     /// Last backup timestamp/filename label displayed in the commit bar.
     pub last_backup_label: Option<String>,
+    /// Concise summary of the latest multi-device LIGHTSYNC RGB sync pass.
+    pub last_lighting_sync_summary: Option<String>,
     /// Persistent bottom commit bar state.
     pub commit_bar: CommitBarState,
     /// Optional factual notice for capabilities deferred to V2 (for example headsets).
@@ -226,6 +228,7 @@ impl ControlPanelState {
             read_only_reason: effective_reason,
             is_dirty: false,
             last_backup_label: None,
+            last_lighting_sync_summary: None,
             commit_bar,
             v2_notice,
             safety_banner,
@@ -1024,6 +1027,34 @@ impl ControlPanelState {
         }
     }
 
+    /// Updates displayed lighting state from a RAM-only multi-device sync without dirtying onboard edits.
+    pub fn apply_synced_lighting(&mut self, config: LightingConfig) {
+        if let Some(existing) = self
+            .lighting
+            .iter_mut()
+            .find(|z| z.zone_id == config.zone_id)
+        {
+            *existing = config;
+        } else if let Some(first) = self.lighting.first_mut() {
+            *first = config;
+        } else {
+            self.lighting.push(config);
+        }
+        let updated = self.lighting.clone();
+        self.committed_lighting.clone_from(&updated);
+        if let Some(slot) = self.active_slot_mut() {
+            slot.lighting.clone_from(&updated);
+        }
+        if let Some(committed_slot) = self
+            .committed_slots
+            .iter_mut()
+            .find(|profile| profile.slot == self.active_slot)
+        {
+            committed_slot.lighting = updated;
+        }
+        self.recompute_dirty_state();
+    }
+
     fn recompute_dirty_state(&mut self) {
         let dirty = self.slots != self.committed_slots
             || self.active_slot != self.committed_active_slot
@@ -1099,6 +1130,7 @@ impl Default for ControlPanelState {
             read_only_reason: None,
             is_dirty: false,
             last_backup_label: None,
+            last_lighting_sync_summary: None,
             commit_bar: CommitBarState::default(),
             v2_notice: None,
             safety_banner: None,

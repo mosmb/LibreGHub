@@ -1934,7 +1934,7 @@ fn draw_lightsync_card(
     };
 
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.55, 20.0 * scale),
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.42, 20.0 * scale),
         "LIGHTSYNC RGB",
         13.0 * scale,
         600,
@@ -1943,11 +1943,33 @@ fn draw_lightsync_card(
         TextAlign::Left,
         false,
     );
+    let sync_w = 88.0 * scale;
+    let sync_h = 20.0 * scale;
+    let sync_rect = ShellRect::new(
+        card.right() - 14.0 * scale - 74.0 * scale - 8.0 * scale - sync_w,
+        y + 10.0 * scale,
+        sync_w,
+        sync_h,
+    );
+    draw_mini_pill(
+        canvas,
+        sync_rect,
+        "SYNC ALL RGB",
+        false,
+        enabled && zone.is_some(),
+        scale,
+        theme,
+    );
+    hits.push(HitRegion::new(
+        sync_rect,
+        HitTarget::SyncLightingAllDevices,
+        enabled && zone.is_some(),
+    ));
     canvas.draw_text(
         ShellRect::new(
-            x + w * 0.55,
+            card.right() - 14.0 * scale - 74.0 * scale,
             y + 10.0 * scale,
-            w * 0.45 - 14.0 * scale,
+            74.0 * scale,
             20.0 * scale,
         ),
         hex_label,
@@ -2917,7 +2939,7 @@ fn draw_automation_card(
     } else {
         visible_rules as f32 * row_h + (visible_rules.saturating_sub(1)) as f32 * row_gap
     };
-    let card_h = 62.0 * scale + rules_h + 44.0 * scale;
+    let card_h = 62.0 * scale + rules_h + 78.0 * scale;
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
@@ -3076,6 +3098,51 @@ fn draw_automation_card(
             ));
             ry += row_h + row_gap;
         }
+    }
+
+    let alert_div_y = card.bottom() - 72.0 * scale;
+    canvas.draw_hline(
+        x + 14.0 * scale,
+        alert_div_y,
+        w - 28.0 * scale,
+        to_shell_color(theme.colors.border),
+    );
+    let alert_y = alert_div_y + 7.0 * scale;
+    let alert_h = 20.0 * scale;
+    canvas.draw_text(
+        ShellRect::new(x + 14.0 * scale, alert_y, w * 0.42, alert_h),
+        "Low Battery Alert",
+        10.5 * scale,
+        500,
+        false,
+        to_shell_color(theme.colors.text_primary),
+        TextAlign::Left,
+        false,
+    );
+    let alert_cfg = controller.preferences.battery_alert;
+    let alert_options: [(&str, Option<u8>); 4] = [
+        ("OFF", None),
+        ("10%", Some(10)),
+        ("15%", Some(15)),
+        ("20%", Some(20)),
+    ];
+    let pill_w = 40.0 * scale;
+    let pill_gap = 4.0 * scale;
+    let total_pills_w = pill_w * 4.0 + pill_gap * 3.0;
+    let mut px = card.right() - 14.0 * scale - total_pills_w;
+    for (label, value) in alert_options {
+        let pr = ShellRect::new(px, alert_y, pill_w, alert_h);
+        let active = match value {
+            None => !alert_cfg.enabled,
+            Some(pct) => alert_cfg.enabled && alert_cfg.threshold_percent == pct,
+        };
+        draw_mini_pill(canvas, pr, label, active, true, scale, theme);
+        hits.push(HitRegion::new(
+            pr,
+            HitTarget::SelectBatteryAlertThreshold(value),
+            true,
+        ));
+        px += pill_w + pill_gap;
     }
 
     let div_y = card.bottom() - 38.0 * scale;
