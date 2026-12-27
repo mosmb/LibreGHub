@@ -16,7 +16,7 @@ Many Logitech G users want direct control over hardware settings without running
 | Attribute | LibreGHub | Logitech G HUB |
 | --- | --- | --- |
 | Implementation | Native Rust (zero external crates) | Web-based desktop suite |
-| Idle memory usage | Design target: under 30 MB (not yet measured on real hardware) | Varies by version and active modules |
+| Idle memory usage | `1.44 MiB` Linux `VmRSS` / `1.94 MiB` macOS `phys_footprint` (`--daemon`); GUI target `< 30 MB` (Windows GUI & G HUB side-by-side pending host run) | Varies by version and active modules |
 | Account requirement | None | Optional for some features, prompted for others |
 | Cloud sync | None by design | Supported |
 | Telemetry | Zero by design | Included with opt-out settings |
@@ -26,7 +26,55 @@ Many Logitech G users want direct control over hardware settings without running
 | G HUB profile import | Read-only `settings.db` import | Native |
 | License | MIT open-source | Proprietary |
 
-All LibreGHub resource and latency figures are design targets, not measured benchmarks. Published measurements will appear after verification against real hardware.
+macOS and Linux `--daemon` figures, CLI/self-test/render latencies, and release binary sizes below are measured on `v0.6.0` in `--mock` mode. Windows GUI/daemon RAM and side-by-side Logitech G HUB numbers remain pending a live Windows host run via `.\scripts\bench-windows.ps1 -Markdown`.
+
+## Measured performance (`v0.6.0`)
+
+All runtime figures below were captured with [`scripts/bench.sh`](scripts/bench.sh) (`--runs 5 --idle-secs 1`, `--mock` mode, `0` errors) on `v0.6.0` release binaries.
+
+### Runtime measurements (macOS ARM64 & Linux `aarch64`)
+
+| Metric | macOS `arm64` (`Apple M1 Pro`, Darwin `27.2.0`) | Linux `aarch64` (`musl` static, kernel `7.2.12`) | Notes |
+| --- | --- | --- | --- |
+| Idle `--daemon` memory (1 s) | **1.94 MiB `phys_footprint`** (`7.44 MiB` RSS) | **1.44 MiB `VmRSS`** (`1.44 MiB` `VmHWM`) | `1` thread, `0.0%` CPU |
+| CLI `list --json` latency | **5.73 ms** median (`5.47–5.85 ms`) | **0.44 ms** median (`0.41–1.03 ms`) | `5` runs, `0` errors, `3` devices, `1.92 MiB` macOS peak footprint |
+| `probe --self-test --json` | **9.46 ms** median (`9.21–11.42 ms`) | **4.25 ms** median (`4.18–4.82 ms`) | `5` runs, `0` errors, `21/21` scenarios, `1,513` frames, `315` checks |
+| `--render-preview` (7 PNGs) | **208.16 ms** median (`204.72–212.00 ms`) | **202.12 ms** median (`201.23–218.20 ms`) | `5` runs, `0` errors, `19.73 MiB` total output |
+
+macOS CLI and `self-test` medians sit ~5 ms higher than static Linux `musl` because of per-process dynamic loader (`dyld`) and code-signature startup overhead; subtracting that fixed spawn cost yields ~4 ms of protocol work on both platforms. On macOS, `phys_footprint` (`footprint` / Activity Monitor) excludes shared `dyld` cache pages included in `ps` RSS.
+
+Run context: macOS host load average `[2.51, 3.47, 4.07]` (10 cores); Linux container load average `[0.14, 0.13, 0.12]` (10 cores). Physical USB hardware latencies (`--live`) have not been benchmarked yet.
+
+### Release binary sizes (`v0.6.0`)
+
+| Target | `libreghub` | `libreghub-cli` | `libreghub-probe` | Combined total |
+| --- | --- | --- | --- | --- |
+| macOS `arm64` | `2.04 MiB` (`2,136,432` B) | `1.69 MiB` (`1,771,232` B) | `2.84 MiB` (`2,981,216` B) | `6.57 MiB` |
+| Linux `aarch64` (`musl` static) | `2.55 MiB` (`2,671,048` B) | `2.18 MiB` (`2,282,064` B) | `3.34 MiB` (`3,498,136` B) | `8.06 MiB` |
+| Linux `x86_64` (`musl` static) | `2.66 MiB` (`2,784,832` B) | `2.27 MiB` (`2,376,088` B) | `3.59 MiB` (`3,765,384` B) | `8.51 MiB` |
+| Windows `x86_64` (zero extra MinGW DLLs) | `4.29 MiB` (`4,499,527` B) | `4.67 MiB` (`4,900,734` B) | `4.44 MiB` (`4,651,473` B) | `13.40 MiB` |
+
+### Windows side-by-side comparison (Logitech G HUB vs LibreGHub)
+
+Live Windows GUI/daemon RAM and Logitech G HUB process/disk measurements are **not yet published** because they must be captured on a Windows 10/11 host with both apps available. No G HUB or Windows runtime numbers are estimated here.
+
+### Reproduce benchmarks
+
+macOS / Linux ([`scripts/bench.sh`](scripts/bench.sh)):
+
+```sh
+./scripts/bench.sh --bin-dir <dir-with-v0.6.0-binaries> --runs 10 --idle-secs 2 --markdown
+./scripts/bench.sh --bin-dir target/release --runs 10 --idle-secs 2 --json
+./scripts/bench.sh --bin-dir target/release --live --runs 5
+```
+
+Windows 10/11 PowerShell 5.1 / 7+ ([`scripts/bench-windows.ps1`](scripts/bench-windows.ps1)):
+
+```powershell
+.\scripts\bench-windows.ps1 -BinDir . -Markdown
+.\scripts\bench-windows.ps1 -BinDir . -Json
+.\scripts\bench-windows.ps1 -BinDir . -Live -Runs 10
+```
 
 ## Feature roadmap
 
@@ -243,7 +291,7 @@ LibreGHub uses no GitHub Actions or paid CI minutes. Run all checks locally with
 ./scripts/pr-check.sh
 ```
 
-`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, validates packaging manifests (Winget, Scoop, `Info.plist`, `.desktop`, `install.ps1`, Homebrew formula syntax, and `bash -n` on packaging scripts), checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (host + Windows + Linux musl), `cargo test --workspace`, `libreghub-probe --self-test` (raw-wire virtual HID bus validation scenarios), and `libreghub-cli` `--mock list --json` / `--version` (`0.6.0`) checks.
+`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, validates packaging manifests (Winget, Scoop, `Info.plist`, `.desktop`, `install.ps1`, Homebrew formula syntax, and `bash -n` on packaging scripts), validates benchmark scripts (`scripts/bench.sh` and `scripts/bench-windows.ps1`), checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (host + Windows + Linux musl), `cargo test --workspace`, `libreghub-probe --self-test` (raw-wire virtual HID bus validation scenarios), and `libreghub-cli` `--mock list --json` / `--version` (`0.6.0`) checks.
 
 To run the raw-wire self-test directly (with optional machine-readable JSON):
 
