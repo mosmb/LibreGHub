@@ -594,9 +594,8 @@ impl ControlPanelState {
             ));
         }
         self.per_key_preset = preset;
-        if preset != PerKeyPreset::Off {
-            self.selected_custom_theme = None;
-        }
+        self.per_key_painted.clear();
+        self.selected_custom_theme = None;
         Ok(())
     }
 
@@ -737,6 +736,15 @@ impl ControlPanelState {
         Ok(())
     }
 
+    /// Returns whether `usage` is disabled via either `0x4522` usages or its `0x4521` mask bit.
+    #[must_use]
+    pub fn is_game_mode_usage_disabled(&self, usage: u8) -> bool {
+        if self.game_mode.disabled_usages().contains(&usage) {
+            return true;
+        }
+        game_mode_mask_bit(usage).is_some_and(|bit| (self.game_mode.disabled_mask() & bit) != 0)
+    }
+
     /// Toggles a single USB HID usage in the Game Mode disable set and returns the next config.
     pub fn toggle_game_mode_usage(&mut self, usage: u8) -> Result<GameModeConfig, DomainError> {
         self.ensure_writable()?;
@@ -752,13 +760,19 @@ impl ControlPanelState {
         }
         let mut mask = self.game_mode.disabled_mask();
         let mut usages = self.game_mode.disabled_usages().to_vec();
-        if let Some(pos) = usages.iter().position(|&item| item == usage) {
-            usages.remove(pos);
+        let mask_bit = game_mode_mask_bit(usage);
+        if self.is_game_mode_usage_disabled(usage) {
+            usages.retain(|&item| item != usage);
+            if let Some(bit) = mask_bit {
+                mask &= !bit;
+            }
         } else {
-            usages.push(usage);
-        }
-        if let Some(bit) = game_mode_mask_bit(usage) {
-            mask ^= bit;
+            if !usages.contains(&usage) {
+                usages.push(usage);
+            }
+            if let Some(bit) = mask_bit {
+                mask |= bit;
+            }
         }
         let next = GameModeConfig::new(mask, usages)?;
         self.game_mode = next.clone();

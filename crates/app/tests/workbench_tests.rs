@@ -1892,3 +1892,111 @@ fn lot_d_workbench_button_macro_gamemode_fn_and_per_key_painter() {
 
     let _ = fs::remove_file(&theme_path);
 }
+
+#[test]
+fn lot_d_review_regressions_backup_filter_theme_sync_painter_and_macro_sector() {
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let mut controller = WorkbenchController::new_mock();
+
+    controller.select_device("g-pro-x-lightspeed");
+    controller
+        .active_device_mut()
+        .unwrap()
+        .panel
+        .add_macro_step(domain::MacroStep::KeyDown(0x04))
+        .unwrap();
+    controller
+        .save_active_macro_sector()
+        .expect("save macro sector 6");
+    let mouse_entries = &controller
+        .active_device()
+        .unwrap()
+        .panel
+        .backup_history
+        .entries;
+    assert!(
+        mouse_entries.iter().all(|b| b.slot < 5),
+        "macro sector backup must not appear in profile restore history"
+    );
+    controller.restore_latest_backup();
+    assert_ne!(
+        controller
+            .active_device()
+            .unwrap()
+            .panel
+            .backup_history
+            .status_message
+            .as_deref(),
+        Some("Restored slot 7 (pre-restore backup saved)")
+    );
+
+    controller.select_device("g915-x-lightspeed-tkl");
+    assert_eq!(controller.active_device().unwrap().panel.macro_sector, 4);
+
+    let kb = controller.active_device_mut().unwrap();
+    kb.panel.set_per_key_paint_mode(true).unwrap();
+    kb.panel.paint_key(0x1A).unwrap();
+    controller
+        .save_current_per_key_theme("Custom 2".into())
+        .expect("save Custom 2");
+    let (_f, hits) = app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    let save_btn = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SaveCustomPerKeyTheme if r.enabled => Some(r.rect),
+            _ => None,
+        })
+        .expect("save custom theme button");
+    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: save_btn.x + save_btn.w * 0.5,
+        y: save_btn.y + save_btn.h * 0.5,
+    });
+    assert!(controller
+        .active_device()
+        .unwrap()
+        .panel
+        .custom_themes
+        .iter()
+        .any(|t| t.name() == "Custom 1"));
+    assert_eq!(
+        controller
+            .active_device()
+            .unwrap()
+            .panel
+            .custom_themes
+            .len(),
+        2
+    );
+
+    controller
+        .active_device_mut()
+        .unwrap()
+        .panel
+        .set_per_key_preset(domain::PerKeyPreset::FpsWasdZqsd)
+        .unwrap();
+    assert!(controller
+        .active_device()
+        .unwrap()
+        .panel
+        .per_key_painted
+        .is_empty());
+    assert!(controller
+        .active_device()
+        .unwrap()
+        .panel
+        .selected_custom_theme
+        .is_none());
+
+    let before_count = controller.devices.len();
+    let hydrated_kb = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
+    controller.add_hydrated_mock_session(hydrated_kb);
+    let new_kb = &controller.devices[before_count];
+    assert_eq!(new_kb.panel.macro_sector, 4);
+    assert_eq!(new_kb.panel.custom_themes.len(), 2);
+}

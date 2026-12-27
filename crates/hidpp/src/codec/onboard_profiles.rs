@@ -138,13 +138,28 @@ pub const fn decode_button_binding(bytes: [u8; 4]) -> Option<OnboardButtonBindin
 
 /// Converts a domain [`ButtonAction`] into a verified [`OnboardButtonBinding`].
 ///
-/// Returns `Ok(None)` for `Default` and `MacroRef` so untouched bindings are preserved
-/// unless a caller supplies an explicit macro pointer.
+/// Returns `Ok(None)` for `Default` and non-pointer `MacroRef` values so untouched bindings
+/// are preserved. Pointer refs formatted as `page<u8>:off<u8>` encode directly to
+/// [`OnboardButtonBinding::MacroPointer`].
 pub fn button_action_to_binding(
     action: &ButtonAction,
 ) -> Result<Option<OnboardButtonBinding>, DomainError> {
     match action {
-        ButtonAction::Default | ButtonAction::MacroRef(_) => Ok(None),
+        ButtonAction::Default => Ok(None),
+        ButtonAction::MacroRef(spec) => {
+            if let Some((page_part, off_part)) =
+                spec.strip_prefix("page").and_then(|s| s.split_once(":off"))
+            {
+                let page = page_part.parse::<u8>().map_err(|_| {
+                    DomainError::Validation(format!("invalid macro pointer page '{page_part}'"))
+                })?;
+                let offset = off_part.parse::<u8>().map_err(|_| {
+                    DomainError::Validation(format!("invalid macro pointer offset '{off_part}'"))
+                })?;
+                return Ok(Some(OnboardButtonBinding::MacroPointer { page, offset }));
+            }
+            Ok(None)
+        }
         ButtonAction::Disabled => Ok(Some(OnboardButtonBinding::Disabled)),
         ButtonAction::MouseButton(btn) => {
             if !(1..=16).contains(btn) {

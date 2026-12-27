@@ -2181,10 +2181,15 @@ fn scenario_onboard_buttons_and_macro_bytecode_8100(
         ro_res.is_ok(),
         "erased sector 6 should remain writable independently",
     )?;
+    let ro_writes_before = ro_session.transport().responder().total_write_commands;
     let ro_prof_res = ro_session.write_onboard_profile(&profile, &mut backups, 1_735_231_031);
     ctx.check(
         matches!(ro_prof_res, Err(DomainError::ReadOnlyMode { .. })),
         "corrupt sector 1 CRC must fail closed on profile write",
+    )?;
+    ctx.check(
+        ro_session.transport().responder().total_write_commands == ro_writes_before,
+        "rejected corrupt-CRC sector 1 write must emit 0 TX",
     )?;
     ctx.count_frames(session.transport());
     ctx.count_frames(ro_session.transport());
@@ -2327,6 +2332,12 @@ fn scenario_gamemode_fn_inversion_and_custom_per_key_themes(
         .to_frame(80)
         .map_err(|e| e.to_string())?;
     let flash_before = session.transport().responder().total_onboard_flash_writes;
+    let commits_before = session
+        .transport()
+        .responder()
+        .slot(0x01)
+        .expect("slot 1")
+        .per_key_commit_count;
     session
         .set_per_key_lighting(&frame)
         .map_err(|e| e.to_string())?;
@@ -2334,8 +2345,60 @@ fn scenario_gamemode_fn_inversion_and_custom_per_key_themes(
         session.transport().responder().total_onboard_flash_writes == flash_before,
         "0x8081 custom per-key theme must perform 0 onboard flash writes",
     )?;
+    let slot1 = session.transport().responder().slot(0x01).expect("slot 1");
+    ctx.check(
+        slot1.per_key_commit_count > commits_before,
+        "0x8081 custom per-key theme must commit at least once to RAM",
+    )?;
+    let expected_w = scale_color(RgbColor::new(56, 189, 248), 80);
+    let expected_a = scale_color(RgbColor::new(52, 211, 153), 80);
+    ctx.check(
+        slot1.per_key_leds.get(&0x1A).copied() == Some((expected_w.r, expected_w.g, expected_w.b))
+            && slot1.per_key_leds.get(&0x04).copied()
+                == Some((expected_a.r, expected_a.g, expected_a.b)),
+        "0x8081 virtual firmware slot 1 must store painted custom theme colors",
+    )?;
+
+    let ro_iface = single_rx_iface(UsbId::logitech(0xC548), 0x8888_0018)?;
+    let mut ro_kb_rx = VirtualReceiverFirmware::lightspeed_20b();
+    ro_kb_rx.attach_slot(0x01, profiles::g915_x_lightspeed_tkl());
+    let mut ro_kb_session = DeviceSession::new(
+        VirtualHidTransport::open(&ro_iface, 0x01, ro_kb_rx).map_err(|e| e.to_string())?,
+    );
+    ro_kb_session.discover().map_err(|e| e.to_string())?;
+    ctx.check(
+        ro_kb_session.is_read_only(),
+        "uncataloged Bolt receiver keyboard must latch read-only",
+    )?;
+    let ro_frames_before = ro_kb_session.transport().recorded_exchanges().len();
+    ctx.check(
+        matches!(
+            ro_kb_session.set_game_mode(&gm_win_caps),
+            Err(DomainError::ReadOnlyMode { .. })
+        ),
+        "read-only device must reject set_game_mode with ReadOnlyMode",
+    )?;
+    ctx.check(
+        matches!(
+            ro_kb_session.set_fn_inversion(true, Some(1)),
+            Err(DomainError::ReadOnlyMode { .. })
+        ),
+        "read-only device must reject set_fn_inversion with ReadOnlyMode",
+    )?;
+    ctx.check(
+        matches!(
+            ro_kb_session.set_per_key_lighting(&frame),
+            Err(DomainError::ReadOnlyMode { .. })
+        ),
+        "read-only device must reject set_per_key_lighting with ReadOnlyMode",
+    )?;
+    ctx.check(
+        ro_kb_session.transport().recorded_exchanges().len() == ro_frames_before,
+        "read-only rejections must emit 0 TX frames",
+    )?;
     ctx.count_frames(session.transport());
     ctx.count_frames(mask_session.transport());
+    ctx.count_frames(ro_kb_session.transport());
 
     let mut cli_backend = MockCliBackend::new_mock();
     cli_backend.set_per_key_theme_store(FilePerKeyThemeStore::new(&tmp_path));

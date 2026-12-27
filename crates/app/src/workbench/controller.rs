@@ -524,6 +524,14 @@ impl WorkbenchController {
                 .and_then(|st| LiftOffDistance::from_wire_byte(st.lod).ok());
             mouse_panel.hydrate_extended_dpi(caps.supports_independent_y, caps.supports_lod, lod);
         }
+        let mouse_profile_count = mouse_session
+            .read_onboard_description()
+            .ok()
+            .map(|desc| {
+                mouse_panel.macro_sector = u16::from(desc.profile_count) + 1;
+                desc.profile_count
+            })
+            .unwrap_or(5);
         let seed_hex = mouse_session
             .read_onboard_profile(0)
             .ok()
@@ -537,11 +545,12 @@ impl WorkbenchController {
             raw_payload_hex: seed_hex,
         };
         let _ = self.backup_store.save_backup(&seed_backup);
-        mouse_panel.set_backup_entries(
+        mouse_panel.set_backup_entries(filter_profile_backups(
             self.backup_store
                 .list_backups(&mouse_info.id)
                 .unwrap_or_default(),
-        );
+            mouse_profile_count,
+        ));
         mouse_panel.last_backup_label = Some("slot-0-ts-1735230120.json".to_string());
         let mouse_summary = DeviceSummaryView::from_device(
             &mouse_info,
@@ -612,6 +621,9 @@ impl WorkbenchController {
         if let Ok(state) = kb_session.read_fn_inversion(None) {
             kb_panel.hydrate_fn_inversion(state);
         }
+        if let Ok(desc) = kb_session.read_onboard_description() {
+            kb_panel.macro_sector = u16::from(desc.profile_count) + 1;
+        }
         kb_panel.set_custom_themes(self.custom_per_key_themes.clone());
         let kb_summary = DeviceSummaryView::from_device(
             &kb_info,
@@ -675,6 +687,7 @@ impl WorkbenchController {
             session,
             &self.devices,
             self.backup_store.as_ref(),
+            &self.custom_per_key_themes,
             &self.theme,
             |s| DeviceBackend::Mock(Box::new(s)),
         );
@@ -692,6 +705,7 @@ impl WorkbenchController {
             session,
             &self.devices,
             self.backup_store.as_ref(),
+            &self.custom_per_key_themes,
             &self.theme,
             |s| DeviceBackend::Virtual(Box::new(s)),
         );
@@ -801,7 +815,25 @@ impl WorkbenchController {
                     .unwrap_or_else(|| "device is locked in read-only mode".into()),
             });
         }
-        let sector = dev.panel.macro_sector;
+        let profile_count = if dev.backend.has_feature(FeatureId::ONBOARD_PROFILES) {
+            dev.backend
+                .read_onboard_description()
+                .ok()
+                .map(|d| d.profile_count)
+                .unwrap_or(5)
+        } else {
+            5
+        };
+        let sector = if dev.backend.has_feature(FeatureId::ONBOARD_PROFILES) {
+            dev.backend
+                .read_onboard_description()
+                .ok()
+                .map(|d| u16::from(d.profile_count) + 1)
+                .unwrap_or(dev.panel.macro_sector)
+        } else {
+            dev.panel.macro_sector
+        };
+        dev.panel.macro_sector = sector;
         let steps = dev.panel.macro_steps.clone();
         let result = {
             let mut scoped =
@@ -817,7 +849,8 @@ impl WorkbenchController {
                 );
                 dev.panel.last_backup_label = Some(label);
                 if let Ok(list) = self.backup_store.list_backups(&selected_id) {
-                    dev.panel.set_backup_entries(list);
+                    dev.panel
+                        .set_backup_entries(filter_profile_backups(list, profile_count));
                 }
                 dev.panel.backup_history.status_message =
                     Some(format!("Macro saved to sector {sector}"));
@@ -845,7 +878,9 @@ impl WorkbenchController {
             .list_backups(device_id)
             .unwrap_or_default();
         if let Some(dev) = self.devices.iter_mut().find(|d| d.summary.id == device_id) {
-            dev.panel.set_backup_entries(entries);
+            let profile_count = device_profile_count(&mut dev.backend);
+            dev.panel
+                .set_backup_entries(filter_profile_backups(entries, profile_count));
         }
     }
 
@@ -1172,6 +1207,7 @@ impl WorkbenchController {
                     session,
                     &self.devices,
                     self.backup_store.as_ref(),
+                    &self.custom_per_key_themes,
                     &self.theme,
                     |s| DeviceBackend::Live(Box::new(s)),
                 );
@@ -1557,8 +1593,10 @@ impl WorkbenchController {
 
                     dev.panel.complete_write(label);
                     let dev_id = dev.summary.id.clone();
+                    let profile_count = onboard_desc.as_ref().map_or(5, |d| d.profile_count);
                     if let Ok(list) = self.backup_store.list_backups(&dev_id) {
-                        dev.panel.set_backup_entries(list);
+                        dev.panel
+                            .set_backup_entries(filter_profile_backups(list, profile_count));
                     }
                 }
                 Err(err) => {
@@ -1631,7 +1669,18 @@ impl WorkbenchController {
                 };
                 if changed {
                     if let Err(err) = dev.backend.set_button_mapping(mapping) {
-                        dev.panel.fail_write(&err, &theme);
+                        let surfaced = match (&onboard_desc, &err) {
+                            (Some(desc), DomainError::UnsupportedFeature(_))
+                                if !desc.is_writable_format() =>
+                            {
+                                DomainError::UnsupportedFeature(format!(
+                                    "onboard profile format {} is read-only; this binding requires diversion or a writable 0x8100 format",
+                                    desc.profile_format_id
+                                ))
+                            }
+                            _ => err,
+                        };
+                        dev.panel.fail_write(&surfaced, &theme);
                         return;
                     }
                 }
@@ -1640,8 +1689,10 @@ impl WorkbenchController {
 
         dev.panel.complete_write(label);
         let dev_id = dev.summary.id.clone();
+        let profile_count = onboard_desc.as_ref().map_or(5, |d| d.profile_count);
         if let Ok(list) = self.backup_store.list_backups(&dev_id) {
-            dev.panel.set_backup_entries(list);
+            dev.panel
+                .set_backup_entries(filter_profile_backups(list, profile_count));
         }
     }
 
@@ -1675,7 +1726,12 @@ impl WorkbenchController {
         if dev.panel.is_read_only || !dev.panel.backup_history.can_restore {
             return;
         }
-        let Some(latest) = backups.iter().max_by_key(|b| b.captured_at_epoch_secs) else {
+        let profile_count = device_profile_count(&mut dev.backend);
+        let Some(latest) = backups
+            .iter()
+            .filter(|b| b.slot < profile_count)
+            .max_by_key(|b| b.captured_at_epoch_secs)
+        else {
             dev.panel.backup_history.status_message = Some("No backups available".to_string());
             return;
         };
@@ -1719,7 +1775,8 @@ impl WorkbenchController {
                 );
                 dev.panel.last_backup_label = Some(label);
                 if let Ok(updated_list) = self.backup_store.list_backups(&selected_id) {
-                    dev.panel.set_backup_entries(updated_list);
+                    dev.panel
+                        .set_backup_entries(filter_profile_backups(updated_list, profile_count));
                 }
                 dev.panel.backup_history.status_message = Some(format!(
                     "Restored slot {} (pre-restore backup saved)",
@@ -2204,22 +2261,40 @@ impl WorkbenchController {
                 }
                 ShellAction::Redraw
             }
-            HitTarget::SelectPerKeyPaintSwatch(idx) => {
-                if let Some(&token) = ColorPalette::LIGHTSYNC_SWATCHES.get(idx) {
-                    if let Some(dev) = self.active_device_mut() {
-                        let _ = dev
-                            .panel
-                            .set_per_key_paint_color(RgbColor::new(token.r, token.g, token.b));
-                    }
-                }
-                ShellAction::Redraw
-            }
             HitTarget::SaveCustomPerKeyTheme => {
                 let next_name = self
                     .active_device()
-                    .map(|dev| format!("Custom {}", dev.panel.custom_themes.len() + 1))
+                    .map(|dev| {
+                        let mut n = 1usize;
+                        loop {
+                            let candidate = format!("Custom {n}");
+                            let exists = dev
+                                .panel
+                                .custom_themes
+                                .iter()
+                                .any(|t| t.name().eq_ignore_ascii_case(&candidate))
+                                || self
+                                    .custom_per_key_themes
+                                    .iter()
+                                    .any(|t| t.name().eq_ignore_ascii_case(&candidate));
+                            if !exists {
+                                return candidate;
+                            }
+                            n += 1;
+                        }
+                    })
                     .unwrap_or_else(|| "Custom 1".to_string());
-                let _ = self.save_current_per_key_theme(next_name);
+                if let Err(err) = self.save_current_per_key_theme(next_name) {
+                    let theme = self.theme;
+                    if let Some(dev) = self.active_device_mut() {
+                        dev.panel.safety_banner = Some(SafetyBanner {
+                            severity: BannerSeverity::Error,
+                            title: "Per-key theme save failed".to_string(),
+                            detail: err.to_string(),
+                            accent_color: theme.colors.danger,
+                        });
+                    }
+                }
                 ShellAction::Redraw
             }
             HitTarget::SelectCustomPerKeyTheme(name) => {
@@ -3071,6 +3146,7 @@ fn build_managed_device_from_session<T: HidTransport>(
     mut session: DeviceSession<T>,
     existing: &[ManagedDevice],
     backup_store: &dyn OnboardBackupStore,
+    custom_themes: &[CustomPerKeyTheme],
     theme: &DesignTheme,
     wrap_backend: impl FnOnce(DeviceSession<T>) -> DeviceBackend,
 ) -> ManagedDevice {
@@ -3296,8 +3372,22 @@ fn build_managed_device_from_session<T: HidTransport>(
             panel.hydrate_fn_inversion(state);
         }
     }
+    let mut onboard_profile_count = 5u8;
+    if session
+        .features()
+        .index_of(FeatureId::ONBOARD_PROFILES)
+        .is_some()
+    {
+        if let Ok(desc) = session.read_onboard_description() {
+            onboard_profile_count = desc.profile_count;
+            panel.macro_sector = u16::from(desc.profile_count) + 1;
+        }
+    }
+    if panel.supports_per_key_rgb {
+        panel.set_custom_themes(custom_themes.to_vec());
+    }
     if let Ok(backups) = backup_store.list_backups(&info.id) {
-        panel.set_backup_entries(backups);
+        panel.set_backup_entries(filter_profile_backups(backups, onboard_profile_count));
     }
     let summary =
         DeviceSummaryView::from_device(&info, battery, is_read_only, theme).with_sidetone(sidetone);
@@ -3309,6 +3399,24 @@ fn build_managed_device_from_session<T: HidTransport>(
         protocol_guard_label,
         identity_pill,
         backend: wrap_backend(session),
+    }
+}
+
+fn filter_profile_backups(backups: Vec<ProfileBackup>, profile_count: u8) -> Vec<ProfileBackup> {
+    backups
+        .into_iter()
+        .filter(|b| b.slot < profile_count)
+        .collect()
+}
+
+fn device_profile_count(backend: &mut DeviceBackend) -> u8 {
+    if backend.has_feature(FeatureId::ONBOARD_PROFILES) {
+        backend
+            .read_onboard_description()
+            .ok()
+            .map_or(5, |d| d.profile_count)
+    } else {
+        5
     }
 }
 

@@ -2011,12 +2011,17 @@ fn draw_lightsync_card(
     let sy = y + 76.0 * scale;
     let sz = 28.0 * scale;
     let mut sx = x + 14.0 * scale;
+    let swatch_rgb = if show_per_key && device.panel.per_key_paint_mode {
+        Some(device.panel.per_key_paint_color)
+    } else {
+        active_rgb
+    };
     for (i, token) in ColorPalette::LIGHTSYNC_SWATCHES.iter().enumerate() {
         let sr = ShellRect::new(sx, sy, sz, sz);
         let col = rgb_to_shell(token.r, token.g, token.b).mul_alpha_u8(alpha_mult);
         canvas.fill_rounded_rect(sr, 7.0 * scale, col);
         let selected =
-            active_rgb.is_some_and(|c| c.r == token.r && c.g == token.g && c.b == token.b);
+            swatch_rgb.is_some_and(|c| c.r == token.r && c.g == token.g && c.b == token.b);
         if selected {
             canvas.stroke_rounded_rect(
                 sr.inset(-1.5 * scale),
@@ -2263,7 +2268,7 @@ fn draw_keyboard_controls_card(
         let ph = 26.0 * scale;
         for (i, (label, usage)) in items.into_iter().enumerate() {
             let pr = ShellRect::new(x + 14.0 * scale + i as f32 * (pw + gap), ry, pw, ph);
-            let blocked = device.panel.game_mode.disabled_usages().contains(&usage);
+            let blocked = device.panel.is_game_mode_usage_disabled(usage);
             draw_mini_pill(canvas, pr, label, blocked, enabled, scale, theme);
             hits.push(HitRegion::new(
                 pr,
