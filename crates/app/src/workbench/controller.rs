@@ -18,7 +18,7 @@ use domain::{
     DpiConfig, DpiStage, GameModeConfig, HeadsetEqConfig, ImportReport, ImportWarning,
     LiftOffDistance, LightingConfig, LightingEffect, LightingSyncDeviceResult, LightingSyncReport,
     MacroStep, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame, PerKeyPreset, PollingRate,
-    ProfileBackup, RgbColor, SidetoneLevel,
+    ProfileBackup, RgbColor, SidetoneLevel, UpdateStatus,
 };
 use hid_windows::{NativeHidTransport, VirtualHidTransport};
 use hidpp::{
@@ -40,6 +40,9 @@ use win32_shell::{
 
 use crate::backup_scope::DeviceIdScopedBackupStore;
 use crate::selftest::VirtualReceiverFirmware;
+use crate::update_check::{
+    current_package_version, CurlUpdateChecker, MockUpdateChecker, UpdateChecker,
+};
 use crate::workbench::canvas::to_shell_color;
 use crate::workbench::layout::{
     default_tkl_key_index, hit_test, tkl_control_to_hid_usage, HitRegion, HitTarget, MouseZone,
@@ -415,6 +418,10 @@ pub struct WorkbenchController {
     battery_alert_tracker: BatteryAlertTracker,
     /// Optional summary of the most recent multi-device LIGHTSYNC sync pass.
     pub last_lighting_sync_summary: Option<String>,
+    /// Result of the most recent manual opt-in update check (`None` until requested).
+    pub update_status: Option<UpdateStatus>,
+    /// Injectable manual update checker (never called automatically or in the background).
+    update_checker: Box<dyn UpdateChecker>,
     /// Optional custom notifier override; `None` records in mock mode or sends natively in live mode.
     notifier: Option<NotificationSink>,
     /// Notifications recorded when running in mock mode with no custom notifier.
@@ -462,6 +469,8 @@ impl WorkbenchController {
             preferences_store: None,
             battery_alert_tracker: BatteryAlertTracker::new(),
             last_lighting_sync_summary: None,
+            update_status: None,
+            update_checker: Box::new(MockUpdateChecker::up_to_date(&current_package_version())),
             notifier: None,
             recorded_notifications: Vec::new(),
             main_hits: Vec::new(),
@@ -516,6 +525,8 @@ impl WorkbenchController {
             preferences_store: Some(preferences_store),
             battery_alert_tracker: BatteryAlertTracker::new(),
             last_lighting_sync_summary: None,
+            update_status: None,
+            update_checker: Box::new(CurlUpdateChecker),
             notifier: None,
             recorded_notifications: Vec::new(),
             main_hits: Vec::new(),
@@ -1490,7 +1501,21 @@ impl WorkbenchController {
             active_panel,
             battery_alert: self.preferences.battery_alert,
             last_lighting_sync_summary: self.last_lighting_sync_summary.clone(),
+            update_status: self.update_status.clone(),
         }
+    }
+
+    /// Replaces the manual update checker implementation (used by tests).
+    pub fn set_update_checker(&mut self, checker: Box<dyn UpdateChecker>) {
+        self.update_checker = checker;
+    }
+
+    /// Performs a single explicit opt-in update check without touching HID or overwriting read-only banners.
+    pub fn check_for_updates(&mut self) -> UpdateStatus {
+        let current = current_package_version();
+        let status = self.update_checker.check_latest(&current);
+        self.update_status = Some(status.clone());
+        status
     }
 
     /// Builds a [`TrayPopoverView`] covering every connected device.
@@ -2852,6 +2877,10 @@ impl WorkbenchController {
                         }
                     }
                 }
+                ShellAction::Redraw
+            }
+            HitTarget::CheckForUpdates => {
+                let _ = self.check_for_updates();
                 ShellAction::Redraw
             }
         }

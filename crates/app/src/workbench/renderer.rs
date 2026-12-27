@@ -3,7 +3,7 @@
 use core_designsystem::{ColorPalette, DesignTheme};
 use domain::{
     AutoPowerOffTimeout, DeviceKind, DpiStage, HeadsetEqPreset, LiftOffDistance, LightingEffect,
-    MacroStep, PerKeyPreset, PollingRate,
+    MacroStep, PerKeyPreset, PollingRate, UpdateStatus,
 };
 use ui::{BannerSeverity, CommitBarState, ImportModalPhase, ImportModalState, SafetyBanner};
 use win32_shell::{HostMetrics, RenderedFrame, ShellColor, ShellRect, TextAlign};
@@ -2939,7 +2939,7 @@ fn draw_automation_card(
     } else {
         visible_rules as f32 * row_h + (visible_rules.saturating_sub(1)) as f32 * row_gap
     };
-    let card_h = 62.0 * scale + rules_h + 78.0 * scale;
+    let card_h = 62.0 * scale + rules_h + 112.0 * scale;
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
@@ -3100,7 +3100,7 @@ fn draw_automation_card(
         }
     }
 
-    let alert_div_y = card.bottom() - 72.0 * scale;
+    let alert_div_y = card.bottom() - 106.0 * scale;
     canvas.draw_hline(
         x + 14.0 * scale,
         alert_div_y,
@@ -3145,7 +3145,7 @@ fn draw_automation_card(
         px += pill_w + pill_gap;
     }
 
-    let div_y = card.bottom() - 38.0 * scale;
+    let div_y = card.bottom() - 72.0 * scale;
     canvas.draw_hline(
         x + 14.0 * scale,
         div_y,
@@ -3185,6 +3185,57 @@ fn draw_automation_card(
         HitTarget::ToggleStartWithWindows,
         true,
     ));
+
+    let update_div_y = card.bottom() - 38.0 * scale;
+    canvas.draw_hline(
+        x + 14.0 * scale,
+        update_div_y,
+        w - 28.0 * scale,
+        to_shell_color(theme.colors.border),
+    );
+    let update_y = update_div_y + 7.0 * scale;
+    let update_h = 22.0 * scale;
+    let btn_label = "CHECK UPDATES";
+    let btn_w = measure_text_width(btn_label, 9.5 * scale, false) + 18.0 * scale;
+    let btn_rect = ShellRect::new(
+        card.right() - btn_w - 14.0 * scale,
+        update_y,
+        btn_w,
+        update_h,
+    );
+    draw_ghost_button(canvas, btn_rect, btn_label, 9.5 * scale, scale, theme, true);
+    hits.push(HitRegion::new(btn_rect, HitTarget::CheckForUpdates, true));
+
+    let (update_text, update_color) = match &controller.update_status {
+        None => (
+            "Updates: manual only".to_string(),
+            theme.colors.text_tertiary,
+        ),
+        Some(UpdateStatus::UpToDate { current }) => {
+            (format!("Up to date (v{current})"), theme.colors.success)
+        }
+        Some(UpdateStatus::UpdateAvailable { latest, .. }) => {
+            (format!("Update v{latest} available"), theme.colors.accent)
+        }
+        Some(UpdateStatus::CheckFailed { .. }) => {
+            ("Update check failed".to_string(), theme.colors.warning)
+        }
+    };
+    canvas.draw_text(
+        ShellRect::new(
+            x + 14.0 * scale,
+            update_y,
+            (w - btn_w - 38.0 * scale).max(40.0 * scale),
+            update_h,
+        ),
+        update_text,
+        10.5 * scale,
+        500,
+        false,
+        to_shell_color(update_color),
+        TextAlign::Left,
+        false,
+    );
 
     card.bottom()
 }

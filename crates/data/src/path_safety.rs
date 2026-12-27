@@ -57,17 +57,18 @@ where
 }
 
 /// Atomically replaces `final_path` with `bytes`, cleaning up the temp file on any error.
-pub(crate) fn write_file_atomic<F>(
-    final_path: &Path,
-    bytes: &[u8],
-    map_err: F,
-) -> Result<(), DomainError>
+pub fn write_file_atomic<F>(final_path: &Path, bytes: &[u8], map_err: F) -> Result<(), DomainError>
 where
     F: Fn(String) -> DomainError,
 {
-    let dir = final_path
+    let parent = final_path
         .parent()
         .ok_or_else(|| map_err("target path has no parent directory".into()))?;
+    let dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let stem = final_path
         .file_name()
         .and_then(|name| name.to_str())

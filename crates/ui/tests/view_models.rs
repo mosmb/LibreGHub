@@ -1619,4 +1619,17 @@ fn lot_e_synced_lighting_does_not_dirty_panel_or_clear_unrelated_edits() {
         domain::BatteryAlertConfig::default()
     );
     assert_eq!(app_state.last_lighting_sync_summary, None);
+    assert_eq!(app_state.update_status, None);
+    assert_eq!(app_state.update_status_label(), None);
+
+    let mut updated = app_state;
+    updated.update_status = Some(domain::UpdateStatus::UpdateAvailable {
+        current: domain::SemVer::parse("0.5.0").unwrap(),
+        latest: domain::SemVer::parse("0.6.0").unwrap(),
+        release_url: "https://github.com/mosmb/LibreGHub/releases/tag/v0.6.0".into(),
+    });
+    assert_eq!(
+        updated.update_status_label().as_deref(),
+        Some("Update v0.6.0 available")
+    );
 }
