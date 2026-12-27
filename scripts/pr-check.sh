@@ -43,6 +43,8 @@ required_files=(
   "scripts/package-macos-app.sh"
   "scripts/package-linux-deb.sh"
   "scripts/package-linux-appdir.sh"
+  "scripts/bench.sh"
+  "scripts/bench-windows.ps1"
   "scripts/pr-check.sh"
 )
 
@@ -448,7 +450,76 @@ for req_param in ("-LocalDir", "-Uninstall"):
     if req_param.lstrip("-") not in ps1_text:
         sys.exit(f"FAIL: {ps1_path}: missing parameter {req_param}")
 
-print(f"OK: Winget (3), Scoop (1), Info.plist (1), .desktop (1), and install.ps1 (1) validated against v{workspace_version}.")
+bench_ps1_path = pathlib.Path("scripts/bench-windows.ps1")
+bench_ps1_text = bench_ps1_path.read_text(encoding="utf-8")
+if re.search(r"\b(?:Invoke-Expression|iex)\b", bench_ps1_text, re.IGNORECASE):
+    sys.exit(f"FAIL: {bench_ps1_path}: forbidden Invoke-Expression/iex usage")
+for req_param in ("-BinDir", "-Markdown", "-Json"):
+    if not re.search(rf"\${re.escape(req_param.lstrip('-'))}\b", bench_ps1_text):
+        sys.exit(f"FAIL: {bench_ps1_path}: missing parameter {req_param}")
+
+
+def check_ps1_balanced(path: pathlib.Path, text: str):
+    stack = []
+    pairs = {"{": "}", "(": ")"}
+    i = 0
+    n = len(text)
+    in_single = False
+    in_double = False
+    in_block_comment = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_block_comment:
+            if ch == "#" and nxt == ">":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_single:
+            if ch == "'" and nxt == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "<" and nxt == "#":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "#":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in ("}", ")"):
+            if not stack or stack.pop() != ch:
+                sys.exit(f"FAIL: {path}: unbalanced '{ch}'")
+        i += 1
+    if in_single or in_double or in_block_comment:
+        sys.exit(f"FAIL: {path}: unterminated string or comment")
+    if stack:
+        sys.exit(f"FAIL: {path}: unclosed delimiter expecting {stack[-1]!r}")
+
+
+check_ps1_balanced(bench_ps1_path, bench_ps1_text)
+
+print(f"OK: Winget (3), Scoop (1), Info.plist (1), .desktop (1), install.ps1 (1), and bench-windows.ps1 (1) validated against v{workspace_version}.")
 PY
 
 echo "==> Validating packaging scripts"
@@ -457,6 +528,7 @@ packaging_scripts=(
   "scripts/package-macos-app.sh"
   "scripts/package-linux-deb.sh"
   "scripts/package-linux-appdir.sh"
+  "scripts/bench.sh"
 )
 for script in "${packaging_scripts[@]}"; do
   bash -n "$script"
