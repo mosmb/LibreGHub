@@ -169,3 +169,73 @@ fn mock_controller_daemon_host_never_sends_os_notifications() {
     assert!(report.alerts_emitted.is_empty());
     assert!(runner.host().recorded_notifications().is_empty());
 }
+
+struct ControllerHotplugHost {
+    controller: app::workbench::WorkbenchController,
+    now_ms: u64,
+    foreground: Option<String>,
+    topology: Option<String>,
+}
+
+impl DaemonHost for ControllerHotplugHost {
+    fn now_ms(&mut self) -> u64 {
+        self.now_ms
+    }
+
+    fn foreground_process(&mut self) -> Option<String> {
+        self.foreground.clone()
+    }
+
+    fn usb_topology_signature(&mut self) -> Option<String> {
+        self.topology.clone()
+    }
+
+    fn rescan_devices(&mut self) {
+        let prev = self.controller.selected_device_id.clone();
+        self.controller.reconcile_after_hotplug(prev.as_deref());
+    }
+
+    fn evaluate_auto_switch(&mut self, foreground_app: Option<&str>) -> bool {
+        self.controller.update_foreground_process(foreground_app)
+    }
+
+    fn poll_batteries(&mut self) -> Vec<(String, String, BatteryStatus)> {
+        self.controller.battery_readings()
+    }
+
+    fn battery_alert_config(&self) -> BatteryAlertConfig {
+        self.controller.preferences.battery_alert
+    }
+
+    fn notify(&mut self, _title: &str, _body: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn hotplug_tick_reports_auto_switch_applied_for_active_foreground_app() {
+    let host = ControllerHotplugHost {
+        controller: app::workbench::WorkbenchController::new_mock(),
+        now_ms: 0,
+        foreground: Some("cs2.exe".to_string()),
+        topology: Some("sig-initial".to_string()),
+    };
+    let mut runner = DaemonRunner::new(host);
+
+    let first = runner.tick();
+    assert!(first.auto_switch_applied);
+    assert!(!first.hotplug_rescan_triggered);
+
+    runner.host_mut().now_ms = 500;
+    let steady = runner.tick();
+    assert!(!steady.auto_switch_applied);
+
+    runner.host_mut().now_ms = 1_000;
+    runner.host_mut().topology = Some("sig-hotplug".to_string());
+    assert!(!runner.tick().hotplug_rescan_triggered);
+
+    runner.host_mut().now_ms = 1_000 + HOTPLUG_DEBOUNCE_MS;
+    let hotplug = runner.tick();
+    assert!(hotplug.hotplug_rescan_triggered);
+    assert!(hotplug.auto_switch_applied);
+}

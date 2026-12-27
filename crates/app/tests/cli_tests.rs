@@ -1366,3 +1366,172 @@ fn lot_e_cli_sync_rgb_set_battery_alert_and_daemon_once() {
     assert_eq!(ro_sync.exit_code, EXIT_RUNTIME);
     assert_eq!(ro_backend.recorded_requests(0).unwrap().len(), 0);
 }
+
+#[test]
+fn cli_daemon_once_evaluates_auto_switch_skips_read_only_and_gates_virtual_mode() {
+    use domain::{AppProfileRule, AutoSwitchConfig, DpiStage};
+
+    let mut config = AutoSwitchConfig::default();
+    config
+        .upsert_rule(
+            AppProfileRule::new(
+                "cs2-all",
+                "cs2.exe",
+                "CS2",
+                "*",
+                None,
+                Some(DpiStage::symmetric(0, 1200).unwrap()),
+                Some(PollingRate::Hz2000),
+                None,
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut backend = MockCliBackend::from_sessions(
+        "virtual",
+        vec![
+            DeviceSession::new(MockTransport::g_pro_x_lightspeed()),
+            DeviceSession::new(read_only_mock_mouse()),
+        ],
+    );
+    backend.set_auto_switch_config(config);
+    backend.set_foreground_process_override(Some("C:\\Games\\CS2.EXE".to_string()));
+    backend.clear_recorded_requests(0);
+    backend.clear_recorded_requests(1);
+
+    let out = execute_cli(
+        &parse_args(&["daemon", "--once", "--json"]).unwrap(),
+        &mut backend,
+    );
+    assert_eq!(out.exit_code, EXIT_OK, "{}", out.stdout);
+    let json = parse_ok_json(&out.stdout);
+    assert_eq!(
+        json.get("mode").and_then(JsonValue::as_str),
+        Some("virtual")
+    );
+    assert_eq!(
+        json.get("foreground_app").and_then(JsonValue::as_str),
+        Some("cs2.exe")
+    );
+    assert_eq!(
+        json.get("auto_switch_applied").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(backend.list_devices()[0].dpi.map(|d| d.x), Some(1200));
+    assert_eq!(
+        backend.list_devices()[0].polling_rate,
+        Some(PollingRate::Hz2000)
+    );
+    let ro_non_battery_writes = backend
+        .recorded_requests(1)
+        .unwrap()
+        .iter()
+        .filter(|pkt| {
+            let ro_session = backend.session(1).unwrap();
+            let is_dpi = ro_session
+                .features()
+                .index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI)
+                .is_some_and(|i| pkt.feature_index() == i)
+                || ro_session
+                    .features()
+                    .index_of(FeatureId::ADJUSTABLE_DPI)
+                    .is_some_and(|i| pkt.feature_index() == i);
+            let is_poll = ro_session
+                .features()
+                .index_of(FeatureId::EXTENDED_REPORT_RATE)
+                .is_some_and(|i| pkt.feature_index() == i)
+                || ro_session
+                    .features()
+                    .index_of(FeatureId::REPORT_RATE)
+                    .is_some_and(|i| pkt.feature_index() == i);
+            is_dpi || is_poll
+        })
+        .count();
+    assert_eq!(ro_non_battery_writes, 0);
+
+    let mut non_matching =
+        MockCliBackend::from_sessions("virtual", vec![DeviceSession::new(read_only_mock_mouse())]);
+    let mut ro_config = AutoSwitchConfig::default();
+    ro_config
+        .upsert_rule(
+            AppProfileRule::new(
+                "ro-only",
+                "cs2.exe",
+                "CS2 RO",
+                "*",
+                None,
+                Some(DpiStage::symmetric(0, 1600).unwrap()),
+                None,
+                None,
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    non_matching.set_auto_switch_config(ro_config);
+    non_matching.set_foreground_process_override(Some("cs2.exe".to_string()));
+    non_matching.clear_recorded_requests(0);
+    let ro_out = execute_cli(
+        &parse_args(&["daemon", "--once", "--json"]).unwrap(),
+        &mut non_matching,
+    );
+    assert_eq!(ro_out.exit_code, EXIT_OK);
+    let ro_json = parse_ok_json(&ro_out.stdout);
+    assert_eq!(
+        ro_json
+            .get("auto_switch_applied")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let ro_dpi_tx = non_matching
+        .recorded_requests(0)
+        .unwrap()
+        .iter()
+        .filter(|pkt| {
+            let s = non_matching.session(0).unwrap();
+            s.features()
+                .index_of(FeatureId::EXTENDED_ADJUSTABLE_DPI)
+                .is_some_and(|i| pkt.feature_index() == i)
+                || s.features()
+                    .index_of(FeatureId::ADJUSTABLE_DPI)
+                    .is_some_and(|i| pkt.feature_index() == i)
+        })
+        .count();
+    assert_eq!(ro_dpi_tx, 0);
+}
+
+#[test]
+fn parse_sync_rgb_rejects_conflicting_modes_and_unexpected_positionals() {
+    for invalid in [
+        vec!["sync-rgb", "cycle", "--mode", "solid"],
+        vec!["sync-rgb", "cycle", "--mode", "breathing"],
+        vec!["sync-rgb", "cycle", "--mode", "off"],
+        vec!["sync-rgb", "off", "--mode", "cycle"],
+        vec!["sync-rgb", "off", "--mode", "solid"],
+        vec!["sync-rgb", "bogus", "--mode", "off"],
+        vec!["sync-rgb", "#FF0000", "--mode", "off"],
+        vec!["sync-rgb", "bogus", "--mode", "cycle"],
+        vec!["sync-rgb", "#FF0000", "--mode", "cycle"],
+    ] {
+        assert!(
+            parse_args(&invalid).is_err(),
+            "expected parse error for {:?}",
+            invalid
+        );
+    }
+
+    assert_eq!(
+        run_cli_args(&["sync-rgb", "bogus", "--mode", "off"]).exit_code,
+        EXIT_USAGE
+    );
+    assert_eq!(
+        run_cli_args(&["sync-rgb", "bogus", "--mode", "cycle"]).exit_code,
+        EXIT_USAGE
+    );
+    assert_eq!(
+        run_cli_args(&["sync-rgb", "cycle", "--mode", "solid"]).exit_code,
+        EXIT_USAGE
+    );
+}

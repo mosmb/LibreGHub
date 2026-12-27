@@ -2580,24 +2580,32 @@ fn scenario_multi_device_lightsync_sync_and_ro_isolation(
                 == kb_flash_before,
         "multi-device LIGHTSYNC sync must perform 0 onboard flash writes",
     )?;
+    let expected_rgb_params =
+        hidpp::codec::lighting::encode_effect_params(&desired).map_err(|e| e.to_string())?;
+    let mouse_write = controller
+        .virtual_transport(&mouse_id)
+        .expect("mouse transport")
+        .responder()
+        .slot(0x01)
+        .expect("mouse slot 1")
+        .last_lighting_write
+        .clone();
+    let kb_write = controller
+        .virtual_transport(&kb_id)
+        .expect("kb transport")
+        .responder()
+        .slot(0x01)
+        .expect("kb slot 1")
+        .last_lighting_write
+        .clone();
     ctx.check(
-        controller
-            .virtual_transport(&mouse_id)
-            .expect("mouse transport")
-            .responder()
-            .slot(0x01)
-            .expect("mouse slot 1")
-            .last_lighting_write
-            .is_some()
-            && controller
-                .virtual_transport(&kb_id)
-                .expect("kb transport")
-                .responder()
-                .slot(0x01)
-                .expect("kb slot 1")
-                .last_lighting_write
-                .is_some(),
-        "both writable devices must receive 0x8071 lighting write frames",
+        mouse_write
+            .as_deref()
+            .is_some_and(|w| w.len() == 13 && w[2..12] == expected_rgb_params && w[12] == 0x00)
+            && kb_write
+                .as_deref()
+                .is_some_and(|w| w.len() == 13 && w[2..12] == expected_rgb_params && w[12] == 0x00),
+        "both writable devices must receive exact #38BDF8 @ 75% RAM-only 0x8071 payloads",
     )?;
     ctx.count_frames(controller.virtual_transport(&mouse_id).expect("mouse"));
     ctx.count_frames(controller.virtual_transport(&kb_id).expect("kb"));
@@ -2624,6 +2632,12 @@ fn scenario_multi_device_lightsync_sync_and_ro_isolation(
     );
     let mut cli_backend =
         SessionCliBackend::from_sessions("virtual", vec![cli_mouse, cli_kb, cli_ro]);
+    let cli_ro_tx_before = cli_backend
+        .session(2)
+        .expect("cli_ro session")
+        .transport()
+        .recorded_exchanges()
+        .len();
     let cli_out = execute_cli(
         &parse_args(&[
             "sync-rgb",
@@ -2648,6 +2662,46 @@ fn scenario_multi_device_lightsync_sync_and_ro_isolation(
             && parsed.get("failed").and_then(JsonValue::as_i64) == Some(0),
         "CLI sync-rgb JSON must report synced=2, skipped=1, failed=0",
     )?;
+    let cli_mouse_write = cli_backend
+        .session(0)
+        .expect("cli_mouse session")
+        .transport()
+        .responder()
+        .slot(0x01)
+        .expect("cli_mouse slot 1")
+        .last_lighting_write
+        .clone();
+    let cli_kb_write = cli_backend
+        .session(1)
+        .expect("cli_kb session")
+        .transport()
+        .responder()
+        .slot(0x01)
+        .expect("cli_kb slot 1")
+        .last_lighting_write
+        .clone();
+    ctx.check(
+        cli_mouse_write
+            .as_deref()
+            .is_some_and(|w| w.len() == 13 && w[2..12] == expected_rgb_params && w[12] == 0x00)
+            && cli_kb_write
+                .as_deref()
+                .is_some_and(|w| w.len() == 13 && w[2..12] == expected_rgb_params && w[12] == 0x00),
+        "CLI sync-rgb must write exact #38BDF8 @ 75% RAM-only 0x8071 payloads",
+    )?;
+    ctx.check(
+        cli_backend
+            .session(2)
+            .expect("cli_ro session")
+            .transport()
+            .recorded_exchanges()
+            .len()
+            == cli_ro_tx_before,
+        "CLI sync-rgb must send 0 TX frames to cli_ro",
+    )?;
+    ctx.count_frames(cli_backend.session(0).expect("cli_mouse").transport());
+    ctx.count_frames(cli_backend.session(1).expect("cli_kb").transport());
+    ctx.count_frames(cli_backend.session(2).expect("cli_ro").transport());
 
     Ok("multi-device 0x8071 sync (2 synced, 1 Bolt RO skipped, 0 TX on RO, 0 flash writes) and CLI sync-rgb verified".into())
 }

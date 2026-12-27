@@ -1105,16 +1105,22 @@ impl WorkbenchController {
         self.evaluate_auto_switch()
     }
 
-    /// Rescans connected live devices and reconciles selection and auto-switch baselines.
+    /// Rescans connected live devices and reconciles selection and auto-switch baselines
+    /// without eagerly re-evaluating auto-switch rules against a stale foreground process.
     pub fn rescan_for_hotplug(&mut self) {
         if self.is_mock {
             return;
         }
         let prev_selected = self.selected_device_id.clone();
         self.rescan_live_devices();
+        self.reconcile_after_hotplug(prev_selected.as_deref());
+    }
+
+    /// Reconciles selection, prunes disconnected baselines, and clears cached rule matches.
+    pub fn reconcile_after_hotplug(&mut self, prev_selected: Option<&str>) {
         if let Some(prev_id) = prev_selected {
             if self.devices.iter().any(|d| d.summary.id == prev_id) {
-                self.selected_device_id = Some(prev_id);
+                self.selected_device_id = Some(prev_id.to_string());
             }
         }
         self.pre_switch_baselines.retain(|baseline| {
@@ -1124,7 +1130,6 @@ impl WorkbenchController {
         });
         self.active_matched_rules.clear();
         self.active_auto_rule_id = None;
-        let _ = self.evaluate_auto_switch();
     }
 
     /// Synchronizes the active device's current LIGHTSYNC RGB settings across all writable RGB devices.
@@ -1141,12 +1146,14 @@ impl WorkbenchController {
             self.last_lighting_sync_summary = Some(summary.clone());
             if let Some(dev) = self.active_device_mut() {
                 dev.panel.last_lighting_sync_summary = Some(summary.clone());
-                dev.panel.safety_banner = Some(SafetyBanner {
-                    severity: BannerSeverity::Warning,
-                    title: "LIGHTSYNC Sync".to_string(),
-                    detail: summary,
-                    accent_color: theme.colors.warning,
-                });
+                if !dev.panel.is_read_only {
+                    dev.panel.safety_banner = Some(SafetyBanner {
+                        severity: BannerSeverity::Warning,
+                        title: "LIGHTSYNC Sync".to_string(),
+                        detail: summary,
+                        accent_color: theme.colors.warning,
+                    });
+                }
             }
             return report;
         };
@@ -1211,12 +1218,14 @@ impl WorkbenchController {
         self.last_lighting_sync_summary = Some(summary.clone());
         if let Some(dev) = self.active_device_mut() {
             dev.panel.last_lighting_sync_summary = Some(summary.clone());
-            dev.panel.safety_banner = Some(SafetyBanner {
-                severity,
-                title: "LIGHTSYNC Sync".to_string(),
-                detail: summary,
-                accent_color,
-            });
+            if !dev.panel.is_read_only {
+                dev.panel.safety_banner = Some(SafetyBanner {
+                    severity,
+                    title: "LIGHTSYNC Sync".to_string(),
+                    detail: summary,
+                    accent_color,
+                });
+            }
         }
         report
     }
@@ -2833,12 +2842,14 @@ impl WorkbenchController {
                 if let Err(err) = self.set_battery_alert_config(next) {
                     let theme = self.theme;
                     if let Some(dev) = self.active_device_mut() {
-                        dev.panel.safety_banner = Some(SafetyBanner {
-                            severity: BannerSeverity::Error,
-                            title: "Battery alert update failed".to_string(),
-                            detail: err.to_string(),
-                            accent_color: theme.colors.danger,
-                        });
+                        if !dev.panel.is_read_only {
+                            dev.panel.safety_banner = Some(SafetyBanner {
+                                severity: BannerSeverity::Error,
+                                title: "Battery alert update failed".to_string(),
+                                detail: err.to_string(),
+                                accent_color: theme.colors.danger,
+                            });
+                        }
                     }
                 }
                 ShellAction::Redraw
@@ -3036,6 +3047,7 @@ impl ShellCallbacks for WorkbenchController {
             }
             ShellEvent::UsbTopologyChanged => {
                 self.rescan_for_hotplug();
+                let _ = self.evaluate_auto_switch();
                 ShellAction::Redraw
             }
             ShellEvent::BatteryRefreshTick => {

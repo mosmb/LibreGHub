@@ -1648,9 +1648,24 @@ fn parse_sync_rgb_args(
         if !mode.is_empty() && mode != "off" {
             return Err(format!("color 'off' conflicts with --mode '{mode}'"));
         }
+        if mode == "off" && first.is_some_and(|s| !s.eq_ignore_ascii_case("off")) {
+            return Err(format!(
+                "unexpected argument '{}' for `sync-rgb --mode off`",
+                first.unwrap_or_default()
+            ));
+        }
         return Ok(LightingEffect::Off);
     }
     if mode == "cycle" || first.is_some_and(|s| s.eq_ignore_ascii_case("cycle")) {
+        if !mode.is_empty() && mode != "cycle" {
+            return Err(format!("mode 'cycle' conflicts with --mode '{mode}'"));
+        }
+        if mode == "cycle" && first.is_some_and(|s| !s.eq_ignore_ascii_case("cycle")) {
+            return Err(format!(
+                "unexpected argument '{}' for `sync-rgb --mode cycle`",
+                first.unwrap_or_default()
+            ));
+        }
         return Ok(LightingEffect::ColorCycle {
             period_ms: period_ms.unwrap_or(DEFAULT_CYCLE_PERIOD_MS),
         });
