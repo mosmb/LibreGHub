@@ -1,8 +1,10 @@
 //! Local JSON persistence for LibreGHub profiles and onboard backups.
 
+pub mod app_preferences;
 pub mod auto_switch_json;
 pub mod file_auto_switch_store;
 pub mod file_backup_store;
+pub mod file_preferences_store;
 pub mod file_profile_repository;
 pub mod ghub_import;
 pub mod in_memory_auto_switch_store;
@@ -14,12 +16,15 @@ pub(crate) mod path_safety;
 pub mod per_key_theme_json;
 pub mod per_key_theme_store;
 pub mod platform_paths;
+pub mod preferences_json;
 pub mod profile_json;
 pub mod profile_transfer;
 
+pub use app_preferences::AppPreferences;
 pub use auto_switch_json::{deserialize_auto_switch_config, serialize_auto_switch_config};
 pub use file_auto_switch_store::FileAutoSwitchStore;
 pub use file_backup_store::FileBackupStore;
+pub use file_preferences_store::{FilePreferencesStore, MAX_PREFERENCES_BYTES};
 pub use file_profile_repository::FileProfileRepository;
 pub use ghub_import::{default_ghub_settings_db_path, import_settings_db, import_settings_json};
 pub use in_memory_auto_switch_store::InMemoryAutoSwitchStore;
@@ -31,8 +36,10 @@ pub use per_key_theme_json::{deserialize_per_key_themes, serialize_per_key_theme
 pub use per_key_theme_store::{FilePerKeyThemeStore, MAX_PER_KEY_THEMES_BYTES};
 pub use platform_paths::{
     default_auto_switch_path, default_backups_dir, default_libreghub_data_dir,
-    default_per_key_themes_path, default_profiles_export_dir, resolve_data_dir,
+    default_per_key_themes_path, default_preferences_path, default_profiles_export_dir,
+    resolve_data_dir,
 };
+pub use preferences_json::{deserialize_app_preferences, serialize_app_preferences};
 pub use profile_json::{backup_from_json, backup_to_json, profile_from_json, profile_to_json};
 pub use profile_transfer::{
     export_profile_to_file, export_profile_to_json, import_profile_from_file,
