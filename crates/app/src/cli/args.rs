@@ -235,6 +235,8 @@ pub enum CliCommand {
     },
     /// Run a single headless automation pass (`daemon --once`).
     DaemonOnce,
+    /// Manually check GitHub Releases for a newer version (strict opt-in; never runs automatically).
+    CheckUpdate,
 }
 
 /// Structured error returned by argument parsing.
@@ -308,6 +310,7 @@ COMMANDS:
                                                  --brightness <0..=100> --period <ms>
   set-battery-alert <off|5..=50>        Configure low-battery alert threshold
   daemon --once                         Run one headless automation pass (auto-switch + battery)
+  check-update                          Manually check GitHub Releases (opt-in, no background calls)
 
 EXIT CODES:
   0  Success
@@ -1049,6 +1052,28 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                 ));
             }
             CliCommand::DaemonOnce
+        }
+        "check-update" => {
+            reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
+            reject_per_key_flags(subcmd, has_per_key_flags).map_err(err)?;
+            reject_unexpected_flags(
+                subcmd,
+                lod.is_some(),
+                period_ms.is_some(),
+                brightness.is_some(),
+                zone.is_some(),
+            )
+            .map_err(err)?;
+            if device.is_some() {
+                return Err(err("--device is not valid with `check-update`".to_string()));
+            }
+            if !rest.is_empty() {
+                return Err(err(format!(
+                    "unexpected argument '{}' for `check-update`",
+                    rest[0]
+                )));
+            }
+            CliCommand::CheckUpdate
         }
         "backups" => {
             reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;

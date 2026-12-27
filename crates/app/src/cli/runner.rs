@@ -7,7 +7,7 @@ use domain::{
     tkl_matrix_keys, AutoPowerOffTimeout, BatteryAlertConfig, BatteryAlertTracker, ButtonAction,
     CustomPerKeyTheme, DeviceCapability, DeviceKind, DpiStage, GameModeConfig, HeadsetEqConfig,
     HeadsetEqPreset, KeyLedColor, LightingConfig, LightingEffect, LightingSyncOutcome, MacroStep,
-    PerKeyLightingFrame, PerKeyPreset, RgbColor,
+    PerKeyLightingFrame, PerKeyPreset, RgbColor, UpdateStatus,
 };
 use hid_windows::redact_sensitive_text;
 
@@ -16,6 +16,9 @@ use crate::cli::args::{
     DEFAULT_PER_KEY_BASE, DEFAULT_RGB_BRIGHTNESS, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE,
 };
 use crate::cli::backend::{CliBackend, CliDeviceSnapshot, LiveCliBackend, MockCliBackend};
+use crate::update_check::{
+    current_package_version, CurlUpdateChecker, MockUpdateChecker, UpdateChecker,
+};
 
 /// Rendered result of a `libreghub-cli` invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +77,13 @@ pub fn run_cli_args<S: AsRef<str>>(args: &[S]) -> CliOutput {
     match options.command {
         CliCommand::Help => return CliOutput::ok_stdout(help_text()),
         CliCommand::Version => return CliOutput::ok_stdout(version_text()),
+        CliCommand::CheckUpdate => {
+            if options.mock {
+                let checker = MockUpdateChecker::up_to_date(&current_package_version());
+                return run_check_update_with(&options, &checker);
+            }
+            return run_check_update_with(&options, &CurlUpdateChecker);
+        }
         _ => {}
     }
 
@@ -168,6 +178,90 @@ pub fn execute_cli<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliO
         }
         CliCommand::SetBatteryAlert { config } => run_set_battery_alert(options, backend, *config),
         CliCommand::DaemonOnce => run_daemon_once(options, backend),
+        CliCommand::CheckUpdate => {
+            if options.mock {
+                let checker = MockUpdateChecker::up_to_date(&current_package_version());
+                run_check_update_with(options, &checker)
+            } else {
+                run_check_update_with(options, &CurlUpdateChecker)
+            }
+        }
+    }
+}
+
+/// Runs `check-update` using an injected [`UpdateChecker`] without touching USB HID or the network.
+#[must_use]
+pub fn run_check_update_with<C: UpdateChecker>(options: &CliOptions, checker: &C) -> CliOutput {
+    let current = current_package_version();
+    let mode = if options.mock { "mock" } else { "live" };
+    match checker.check_latest(&current) {
+        UpdateStatus::UpToDate { current } => {
+            if options.json {
+                let root = JsonValue::Object(vec![
+                    ("ok".into(), JsonValue::Bool(true)),
+                    ("command".into(), JsonValue::String("check-update".into())),
+                    ("mode".into(), JsonValue::String(mode.into())),
+                    ("status".into(), JsonValue::String("up_to_date".into())),
+                    ("current".into(), JsonValue::String(current.to_string())),
+                    ("latest".into(), JsonValue::String(current.to_string())),
+                    ("update_available".into(), JsonValue::Bool(false)),
+                    ("release_url".into(), JsonValue::Null),
+                ]);
+                CliOutput::ok_stdout(serialize_json(&root))
+            } else {
+                CliOutput::ok_stdout(format!("LibreGHub v{current} is up to date ({mode}).\n"))
+            }
+        }
+        UpdateStatus::UpdateAvailable {
+            current,
+            latest,
+            release_url,
+        } => {
+            if options.json {
+                let root = JsonValue::Object(vec![
+                    ("ok".into(), JsonValue::Bool(true)),
+                    ("command".into(), JsonValue::String("check-update".into())),
+                    ("mode".into(), JsonValue::String(mode.into())),
+                    (
+                        "status".into(),
+                        JsonValue::String("update_available".into()),
+                    ),
+                    ("current".into(), JsonValue::String(current.to_string())),
+                    ("latest".into(), JsonValue::String(latest.to_string())),
+                    ("update_available".into(), JsonValue::Bool(true)),
+                    ("release_url".into(), JsonValue::String(release_url)),
+                ]);
+                CliOutput::ok_stdout(serialize_json(&root))
+            } else {
+                CliOutput::ok_stdout(format!(
+                    "Update available: v{current} -> v{latest} ({release_url})\n"
+                ))
+            }
+        }
+        UpdateStatus::CheckFailed { reason } => {
+            let safe = redact_sensitive_text(&reason);
+            if options.json {
+                let root = JsonValue::Object(vec![
+                    ("ok".into(), JsonValue::Bool(false)),
+                    ("command".into(), JsonValue::String("check-update".into())),
+                    ("mode".into(), JsonValue::String(mode.into())),
+                    ("status".into(), JsonValue::String("check_failed".into())),
+                    ("current".into(), JsonValue::String(current.to_string())),
+                    ("error".into(), JsonValue::String(safe)),
+                ]);
+                CliOutput {
+                    exit_code: EXIT_RUNTIME,
+                    stdout: serialize_json(&root),
+                    stderr: String::new(),
+                }
+            } else {
+                CliOutput {
+                    exit_code: EXIT_RUNTIME,
+                    stdout: String::new(),
+                    stderr: format!("Error: update check failed: {safe}\n"),
+                }
+            }
+        }
     }
 }
 

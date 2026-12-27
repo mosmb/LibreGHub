@@ -2098,3 +2098,65 @@ fn lot_e_workbench_lightsync_sync_button_and_battery_alert_pills_with_notifier()
     let _ = controller.handle_event(ShellEvent::BatteryRefreshTick);
     assert_eq!(fired.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn workbench_check_updates_is_manual_only_and_preserves_read_only_banner() {
+    let mut controller = WorkbenchController::new_mock();
+    assert!(controller.update_status.is_none());
+    assert!(controller.app_view_state().update_status.is_none());
+
+    controller.select_device("g915-x-lightspeed-tkl");
+    controller.devices[1].panel.is_read_only = true;
+    controller.devices[1].summary.is_read_only = true;
+    let ro_banner = ui::SafetyBanner::read_only("unrecognized feature 0xBEEF", &controller.theme);
+    controller.devices[1].panel.safety_banner = Some(ro_banner.clone());
+
+    controller.set_update_checker(Box::new(app::MockUpdateChecker::update_available(
+        "v99.0.0",
+        "https://github.com/mosmb/LibreGHub/releases/tag/v99.0.0",
+    )));
+
+    let metrics = HostMetrics {
+        memory_mb: Some(12.0),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 1280, metrics);
+    assert!(frame.texts.iter().any(|t| t.text == "CHECK UPDATES"));
+    assert!(frame
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Updates: manual only")));
+
+    let btn = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::CheckForUpdates if r.enabled => Some(r.rect),
+            _ => None,
+        })
+        .expect("CHECK UPDATES enabled hit region");
+
+    let _ = controller.render_main(1040, 1280, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: btn.x + btn.w * 0.5,
+        y: btn.y + btn.h * 0.5,
+    });
+
+    assert_eq!(
+        controller.app_view_state().update_status_label().as_deref(),
+        Some("Update v99.0.0 available")
+    );
+    assert_eq!(
+        controller.devices[1].panel.safety_banner.as_ref(),
+        Some(&ro_banner)
+    );
+
+    let (frame_after, _) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 1280, metrics);
+    assert!(frame_after
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Update v99.0.0 available")));
+}

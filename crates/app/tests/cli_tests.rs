@@ -1535,3 +1535,74 @@ fn parse_sync_rgb_rejects_conflicting_modes_and_unexpected_positionals() {
         EXIT_USAGE
     );
 }
+
+#[test]
+fn check_update_and_bug_report_path_safety_work_offline() {
+    let parsed = parse_args(&["check-update", "--mock", "--json"]).expect("parse check-update");
+    assert_eq!(parsed.command, CliCommand::CheckUpdate);
+
+    for invalid in [
+        &["check-update", "extra"][..],
+        &["check-update", "--device", "mouse"][..],
+        &["check-update", "--lod", "low"][..],
+    ] {
+        assert_eq!(
+            run_cli_args(invalid).exit_code,
+            EXIT_USAGE,
+            "expected exit 2 for {invalid:?}"
+        );
+    }
+
+    let ok_out = run_cli_args(&["check-update", "--mock", "--json"]);
+    assert_eq!(ok_out.exit_code, EXIT_OK, "{}", ok_out.stdout);
+    let json = parse_ok_json(&ok_out.stdout);
+    assert_eq!(
+        json.get("command").and_then(JsonValue::as_str),
+        Some("check-update")
+    );
+    assert_eq!(
+        json.get("current").and_then(JsonValue::as_str),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        json.get("update_available").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let avail = app::MockUpdateChecker::update_available(
+        "v99.0.0",
+        "https://github.com/mosmb/LibreGHub/releases/tag/v99.0.0",
+    );
+    let avail_out = app::run_check_update_with(&parsed, &avail);
+    assert_eq!(avail_out.exit_code, EXIT_OK);
+    let avail_json = parse_ok_json(&avail_out.stdout);
+    assert_eq!(
+        avail_json.get("status").and_then(JsonValue::as_str),
+        Some("update_available")
+    );
+    assert_eq!(
+        avail_json.get("release_url").and_then(JsonValue::as_str),
+        Some("https://github.com/mosmb/LibreGHub/releases/tag/v99.0.0")
+    );
+
+    let spoofed = app::MockUpdateChecker::update_available(
+        "v99.0.0",
+        "https://evil.example/mosmb/LibreGHub/releases/tag/v99.0.0",
+    );
+    let spoof_out = app::run_check_update_with(&parsed, &spoofed);
+    assert_eq!(spoof_out.exit_code, EXIT_RUNTIME);
+
+    assert!(app::write_bug_report_atomic(std::path::Path::new(""), "x").is_err());
+    assert!(app::write_bug_report_atomic(std::path::Path::new("../escape.md"), "x").is_err());
+    assert!(app::write_bug_report_atomic(std::path::Path::new("dir/"), "x").is_err());
+
+    let dir = std::env::temp_dir().join(format!("libreghub-bug-report-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let target = dir.join("report.md");
+    app::write_bug_report_atomic(&target, "hello report").expect("atomic write");
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read report"),
+        "hello report"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
