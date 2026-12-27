@@ -4,8 +4,13 @@
 //! serial numbers or host usernames.
 
 use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
+use app::bug_report::{
+    collect_live_bug_report, collect_mock_bug_report, format_bug_report_json,
+    format_bug_report_markdown, host_redaction_secrets, write_bug_report_atomic,
+};
 use app::selftest::{run_wire_self_test, SelfTestReport};
 use data::{serialize_json, JsonValue};
 use domain::{HeadsetEqConfig, PollingRate, SidetoneLevel};
@@ -116,13 +121,29 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut use_mock = false;
     let mut use_self_test = false;
+    let mut use_bug_report = false;
     let mut as_json = false;
+    let mut out_path: Option<PathBuf> = None;
 
-    for arg in &args {
-        match arg.as_str() {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
             "--mock" => use_mock = true,
             "--self-test" => use_self_test = true,
+            "--bug-report" => use_bug_report = true,
             "--json" => as_json = true,
+            "--out" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    eprintln!("Error: --out requires a file path argument.");
+                    return ExitCode::FAILURE;
+                };
+                if val.trim().is_empty() {
+                    eprintln!("Error: --out path must not be empty.");
+                    return ExitCode::FAILURE;
+                }
+                out_path = Some(PathBuf::from(val));
+            }
             "--help" | "-h" => {
                 print_help();
                 return ExitCode::SUCCESS;
@@ -133,11 +154,48 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        idx += 1;
     }
 
     if use_mock && use_self_test {
         eprintln!("Error: --mock and --self-test are mutually exclusive.");
         return ExitCode::FAILURE;
+    }
+    if use_bug_report && use_self_test {
+        eprintln!("Error: --bug-report and --self-test are mutually exclusive.");
+        return ExitCode::FAILURE;
+    }
+    if out_path.is_some() && !use_bug_report {
+        eprintln!("Error: --out is only valid with --bug-report.");
+        return ExitCode::FAILURE;
+    }
+
+    if use_bug_report {
+        let secrets = host_redaction_secrets();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let report = if use_mock {
+            collect_mock_bug_report(&secret_refs)
+        } else {
+            collect_live_bug_report(&secret_refs)
+        };
+        let content = if as_json {
+            format_bug_report_json(&report)
+        } else {
+            format_bug_report_markdown(&report)
+        };
+        if let Some(path) = out_path {
+            if let Err(err) = write_bug_report_atomic(&path, &content) {
+                eprintln!("Error: failed to write bug report: {err}");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "Anonymized bug report written ({} bytes, read_only=true).",
+                content.len()
+            );
+        } else {
+            print!("{content}");
+        }
+        return ExitCode::SUCCESS;
     }
 
     if use_self_test {
@@ -173,13 +231,15 @@ fn print_help() {
     println!("libreghub-probe (read-only HID++ 2.0 diagnostic)");
     println!();
     println!("USAGE:");
-    println!("  libreghub-probe [--mock | --self-test] [--json]");
+    println!("  libreghub-probe [--mock | --self-test | --bug-report [--out <file>]] [--json]");
     println!();
     println!("FLAGS:");
-    println!("  --mock       Inspect the 3 built-in mock devices instead of live USB HID.");
-    println!("  --self-test  Run all 20 raw-wire virtual HID bus self-validation scenarios.");
-    println!("  --json       Emit shareable JSON with serial numbers and usernames omitted.");
-    println!("  --help       Show this help message.");
+    println!("  --mock        Inspect the 3 built-in mock devices instead of live USB HID.");
+    println!("  --self-test   Run all 21 raw-wire virtual HID bus self-validation scenarios.");
+    println!("  --bug-report  Emit an anonymized read-only GitHub issue Markdown + JSON report.");
+    println!("  --out <file>  Write --bug-report output atomically to <file> (no '..' traversal).");
+    println!("  --json        Emit shareable JSON with serial numbers and usernames omitted.");
+    println!("  --help        Show this help message.");
 }
 
 fn format_self_test_text(report: &SelfTestReport) -> String {
@@ -1282,14 +1342,64 @@ mod tests {
         );
         assert_eq!(
             parsed.get("total_scenarios").and_then(JsonValue::as_i64),
-            Some(20)
+            Some(21)
         );
         assert_eq!(
             parsed
                 .get("scenarios")
                 .and_then(JsonValue::as_array)
                 .map(<[JsonValue]>::len),
-            Some(20)
+            Some(21)
         );
+    }
+
+    #[test]
+    fn mock_bug_report_has_no_pii_and_emits_zero_writes() {
+        let secrets = ["alice_secret", "workstation-xyz"];
+        let report = collect_mock_bug_report(&secrets);
+        assert!(report.read_only);
+        assert_eq!(report.libreghub_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(report.devices.len(), 3);
+        let markdown = format_bug_report_markdown(&report);
+        assert!(markdown.contains("```json"));
+        assert!(markdown.contains("Logitech G PRO X LIGHTSPEED"));
+        for forbidden in ["DEADBEEF", "CAFEBABE", "11223344", "deadbeef", "cafebabe"] {
+            assert!(!markdown.contains(forbidden));
+        }
+
+        let fixtures = [
+            (
+                MockTransport::g_pro_x_lightspeed(),
+                "046d:c547 up=0xFF00 u=0x0002 in=20 out=20 (mock)",
+            ),
+            (
+                MockTransport::g915_x_lightspeed_tkl(),
+                "046d:c54b up=0xFF00 u=0x0002 in=20 out=20 (mock)",
+            ),
+            (
+                MockTransport::g_pro_x_headset(),
+                "046d:0aaa up=0xFF00 u=0x0002 in=20 out=20 (mock)",
+            ),
+        ];
+        for (transport, label) in fixtures {
+            let mut session = DeviceSession::new(transport);
+            let _ = app::bug_report::collect_bug_report_from_session(&mut session, label, &[]);
+            for req in session.transport().recorded_requests() {
+                let fid = match req.feature_index() {
+                    0 => FeatureId::ROOT,
+                    idx => session
+                        .features()
+                        .iter()
+                        .find(|entry| entry.index == idx)
+                        .map(|entry| entry.feature_id)
+                        .unwrap_or_else(|| panic!("unknown feature index {idx}")),
+                };
+                assert!(
+                    is_allowed_read_only_call(fid, req.function_id()),
+                    "non-read-only request emitted during bug report: feature={fid} fn=0x{:02X}",
+                    req.function_id()
+                );
+            }
+        }
     }
 }

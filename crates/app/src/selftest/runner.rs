@@ -1,4 +1,4 @@
-//! End-to-end raw-wire self-validation suite across 20 Logitech G profiles and safety scenarios.
+//! End-to-end raw-wire self-validation suite across 21 Logitech G profiles and safety scenarios.
 
 use std::fs;
 
@@ -61,7 +61,7 @@ pub struct SelfTestScenarioResult {
 /// Aggregate result returned by [`run_wire_self_test`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfTestReport {
-    /// Ordered results for all 20 self-test scenarios.
+    /// Ordered results for all 21 self-test scenarios.
     pub scenarios: Vec<SelfTestScenarioResult>,
 }
 
@@ -134,7 +134,7 @@ struct ProbeOutcome {
     frames: usize,
 }
 
-/// Runs all 20 deterministic raw-wire virtual HID bus self-validation scenarios.
+/// Runs all 21 deterministic raw-wire virtual HID bus self-validation scenarios.
 #[must_use]
 pub fn run_wire_self_test() -> SelfTestReport {
     let entries: Vec<(&str, &str, ScenarioFn)> = vec![
@@ -237,6 +237,11 @@ pub fn run_wire_self_test() -> SelfTestReport {
             "headless-daemon-hotplug-and-battery-alert-hysteresis",
             "Lot E: headless daemon 400ms hot-plug debounce, 0x2202/0x8061 auto-switch, battery hysteresis, CLI",
             scenario_headless_daemon_hotplug_and_battery_alert_hysteresis,
+        ),
+        (
+            "anonymized-bug-report-and-opt-in-update-check",
+            "Lot F: read-only bug report redaction (0 write TX), SemVer ordering, origin guard, offline CLI check-update",
+            scenario_anonymized_bug_report_and_opt_in_update_check,
         ),
     ];
 
@@ -2919,4 +2924,187 @@ fn scenario_headless_daemon_hotplug_and_battery_alert_hysteresis(
     )?;
 
     Ok("headless daemon 400ms debounce, 0x2202/0x8061 auto-switch, battery alert hysteresis (15->14->20->12), and CLI verified".into())
+}
+
+fn scenario_anonymized_bug_report_and_opt_in_update_check(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    use crate::bug_report::{
+        collect_bug_report_from_session, format_bug_report_json, format_bug_report_markdown,
+    };
+    use crate::cli::{parse_args, run_check_update_with, run_cli_args, EXIT_OK, EXIT_RUNTIME};
+    use crate::update_check::{current_package_version, MockUpdateChecker, UpdateChecker};
+    use data::{parse_json, JsonValue};
+    use domain::{validate_release_url, BugReport, SemVer, UpdateStatus};
+
+    let mut bus = VirtualHidBus::new();
+    bus.add_device(VirtualUsbDevice::split_lightspeed_collections(
+        UsbId::logitech(0xC547),
+        0xCAFE_0021,
+    ));
+    let iface = &bus.enumerate_interfaces()[0];
+
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(0x01, profiles::g_pro_x_superlight());
+    let mut session =
+        DeviceSession::new(VirtualHidTransport::open(iface, 0x01, rx).map_err(|e| e.to_string())?);
+
+    let hostile_secrets = ["alice_secret", "workstation-42", "DEADBEEF", "XYZ98765"];
+    let mut dev = collect_bug_report_from_session(
+        &mut session,
+        r"046d:c547 C:\Users\alice_secret\dev /home/alice_secret/hid SN:XYZ98765",
+        &hostile_secrets,
+    );
+    ctx.count_frames(session.transport());
+    ctx.check(
+        session.transport().responder().total_write_commands == 0,
+        "bug report collection must emit 0 write TX",
+    )?;
+    ctx.check(
+        session.transport().responder().malformed_requests_rejected == 0,
+        "bug report collection must emit 0 malformed frames",
+    )?;
+    dev.error = Some("unit_id=DEADBEEF hostname=workstation-42".into());
+
+    let report = BugReport {
+        libreghub_version: env!("CARGO_PKG_VERSION").into(),
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        mode: "virtual".into(),
+        read_only: true,
+        interfaces_found: 1,
+        devices: vec![dev],
+        notes: vec!["No write commands were sent.".into()],
+    }
+    .redacted(&hostile_secrets);
+
+    let markdown = format_bug_report_markdown(&report);
+    let json_text = format_bug_report_json(&report);
+    for forbidden in [
+        "deadbeef",
+        "alice_secret",
+        "workstation-42",
+        "xyz98765",
+        "c:\\users\\alice",
+    ] {
+        ctx.check(
+            !markdown.to_ascii_lowercase().contains(forbidden)
+                && !json_text.to_ascii_lowercase().contains(forbidden),
+            &format!("bug report leaked forbidden value '{forbidden}'"),
+        )?;
+    }
+
+    let json_start = markdown
+        .find("```json\n")
+        .ok_or_else(|| "missing fenced json block in markdown report".to_string())?
+        + "```json\n".len();
+    let json_end = markdown[json_start..]
+        .find("```")
+        .ok_or_else(|| "unterminated fenced json block in markdown report".to_string())?
+        + json_start;
+    let embedded = parse_json(&markdown[json_start..json_end]).map_err(|e| e.to_string())?;
+    ctx.check(
+        embedded
+            .get("libreghub_version")
+            .and_then(JsonValue::as_str)
+            == Some(env!("CARGO_PKG_VERSION"))
+            && embedded.get("read_only").and_then(JsonValue::as_bool) == Some(true),
+        "embedded bug report JSON must report CARGO_PKG_VERSION and read_only=true",
+    )?;
+    let devices_arr = embedded
+        .get("devices")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "missing devices array in embedded JSON".to_string())?;
+    ctx.check(
+        devices_arr.len() == 1
+            && devices_arr[0]
+                .get("features")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|f| !f.is_empty())
+            && devices_arr[0]
+                .get("onboard_description")
+                .and_then(|o| o.get("macro_format_id"))
+                .and_then(JsonValue::as_i64)
+                == Some(1)
+            && devices_arr[0]
+                .get("onboard_description")
+                .and_then(|o| o.get("button_count"))
+                .and_then(JsonValue::as_i64)
+                == Some(5),
+        "embedded bug report JSON must include 0x0001 feature table and 0x8100 onboard descriptor",
+    )?;
+
+    let v050 = SemVer::parse("0.5.0").map_err(|e| e.to_string())?;
+    let v060_rc1 = SemVer::parse("0.6.0-rc.1").map_err(|e| e.to_string())?;
+    let v060 = SemVer::parse("v0.6.0").map_err(|e| e.to_string())?;
+    ctx.check(
+        v050 < v060_rc1 && v060_rc1 < v060,
+        "SemVer ordering must satisfy 0.5.0 < 0.6.0-rc.1 < 0.6.0",
+    )?;
+
+    ctx.check(
+        validate_release_url("https://github.com/mosmb/LibreGHub/releases/tag/v0.6.0").is_ok(),
+        "pinned GitHub release URL must pass origin guard",
+    )?;
+    for spoofed in [
+        "https://evil.example/mosmb/LibreGHub/releases/tag/v0.6.0",
+        "http://github.com/mosmb/LibreGHub/releases/tag/v0.6.0",
+        "https://github.com/mosmb/LibreGHub/releases/tag/v0.6.0?x=1",
+        "https://github.com/mosmb/LibreGHub/releases/tag/../other",
+    ] {
+        ctx.check(
+            validate_release_url(spoofed).is_err(),
+            &format!("origin guard must reject spoofed URL '{spoofed}'"),
+        )?;
+    }
+
+    let cli_mock = run_cli_args(&["check-update", "--mock", "--json"]);
+    ctx.check(
+        cli_mock.exit_code == EXIT_OK,
+        &format!("check-update --mock --json failed: {}", cli_mock.stdout),
+    )?;
+    let mock_json = parse_json(&cli_mock.stdout).map_err(|e| e.to_string())?;
+    ctx.check(
+        mock_json.get("ok").and_then(JsonValue::as_bool) == Some(true)
+            && mock_json.get("mode").and_then(JsonValue::as_str) == Some("mock")
+            && mock_json.get("current").and_then(JsonValue::as_str)
+                == Some(env!("CARGO_PKG_VERSION")),
+        "check-update --mock --json must succeed offline and report CARGO_PKG_VERSION",
+    )?;
+
+    let opts = parse_args(&["check-update", "--mock", "--json"]).map_err(|e| e.message)?;
+    let avail_checker = MockUpdateChecker::update_available(
+        "v99.0.0",
+        "https://github.com/mosmb/LibreGHub/releases/tag/v99.0.0",
+    );
+    let avail_out = run_check_update_with(&opts, &avail_checker);
+    let avail_json = parse_json(&avail_out.stdout).map_err(|e| e.to_string())?;
+    ctx.check(
+        avail_out.exit_code == EXIT_OK
+            && avail_json
+                .get("update_available")
+                .and_then(JsonValue::as_bool)
+                == Some(true)
+            && avail_json.get("latest").and_then(JsonValue::as_str) == Some("99.0.0"),
+        "injected UpdateChecker must report update_available=true offline",
+    )?;
+
+    let spoof_checker = MockUpdateChecker::update_available(
+        "v99.0.0",
+        "https://evil.example/mosmb/LibreGHub/releases/tag/v99.0.0",
+    );
+    let spoof_out = run_check_update_with(&opts, &spoof_checker);
+    ctx.check(
+        spoof_out.exit_code == EXIT_RUNTIME,
+        "spoofed release html_url must fail with EXIT_RUNTIME",
+    )?;
+    ctx.check(
+        matches!(
+            spoof_checker.check_latest(&current_package_version()),
+            UpdateStatus::CheckFailed { .. }
+        ),
+        "spoofed release html_url must yield UpdateStatus::CheckFailed",
+    )?;
+
+    Ok("read-only bug report (0 write TX, unitId/PII redacted), SemVer ordering, origin guard, and offline check-update CLI verified".into())
 }

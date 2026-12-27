@@ -12,4 +12,6 @@ pub use args::{
 pub use backend::{
     CliBackend, CliDeviceSnapshot, LiveCliBackend, MockCliBackend, SessionCliBackend,
 };
-pub use runner::{execute_cli, resolve_device_selector, run_cli_args, CliOutput};
+pub use runner::{
+    execute_cli, resolve_device_selector, run_check_update_with, run_cli_args, CliOutput,
+};
