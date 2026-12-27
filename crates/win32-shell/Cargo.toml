@@ -1,6 +1,6 @@
 [package]
 name = "win32-shell"
-description = "Isolated zero-dependency native Win32 window, DIB/ClearType surface, System Tray, and file picker shell."
+description = "Isolated zero-dependency native desktop shell (Win32, macOS AppKit, Linux pure-Rust X11)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [lints.rust]
-# Only win32_gui.rs opts in with #![allow(unsafe_code)]; every other file stays denied.
+# Only win32_gui.rs and macos_cocoa.rs opt in with #![allow(unsafe_code)]; every other file stays denied.
 unsafe_code = "deny"
 missing_docs = "warn"
 
