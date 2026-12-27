@@ -1,4 +1,4 @@
-//! End-to-end raw-wire self-validation suite across 18 Logitech G profiles and safety scenarios.
+//! End-to-end raw-wire self-validation suite across 20 Logitech G profiles and safety scenarios.
 
 use std::fs;
 
@@ -34,6 +34,7 @@ use win32_shell::login_startup::{
 use win32_shell::tray_badge::{format_tray_tooltip, render_tray_icon_rgba};
 use win32_shell::{ShellCallbacks, ShellEvent};
 
+use crate::daemon::{DaemonHost, DaemonRunner};
 use crate::selftest::profiles;
 use crate::selftest::virtual_firmware::{
     VirtualDeviceFirmware, VirtualEqSpec, VirtualReceiverFirmware,
@@ -60,7 +61,7 @@ pub struct SelfTestScenarioResult {
 /// Aggregate result returned by [`run_wire_self_test`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfTestReport {
-    /// Ordered results for all 18 self-test scenarios.
+    /// Ordered results for all 20 self-test scenarios.
     pub scenarios: Vec<SelfTestScenarioResult>,
 }
 
@@ -133,7 +134,7 @@ struct ProbeOutcome {
     frames: usize,
 }
 
-/// Runs all 16 deterministic raw-wire virtual HID bus self-validation scenarios.
+/// Runs all 20 deterministic raw-wire virtual HID bus self-validation scenarios.
 #[must_use]
 pub fn run_wire_self_test() -> SelfTestReport {
     let entries: Vec<(&str, &str, ScenarioFn)> = vec![
@@ -226,6 +227,16 @@ pub fn run_wire_self_test() -> SelfTestReport {
             "gamemode-fn-inversion-and-custom-per-key-themes",
             "Lot D: 0x4521/0x4522 Game Mode, 0x40A3 Fn inversion, custom per-key themes, RO 0 TX, CLI",
             scenario_gamemode_fn_inversion_and_custom_per_key_themes,
+        ),
+        (
+            "multi-device-lightsync-sync-and-ro-isolation",
+            "Lot E: multi-device LIGHTSYNC RGB sync across G502 X PLUS + G915 X TKL with Bolt RO 0 TX",
+            scenario_multi_device_lightsync_sync_and_ro_isolation,
+        ),
+        (
+            "headless-daemon-hotplug-and-battery-alert-hysteresis",
+            "Lot E: headless daemon 400ms hot-plug debounce, 0x2202/0x8061 auto-switch, battery hysteresis, CLI",
+            scenario_headless_daemon_hotplug_and_battery_alert_hysteresis,
         ),
     ];
 
@@ -2459,4 +2470,399 @@ fn scenario_gamemode_fn_inversion_and_custom_per_key_themes(
     let _ = fs::remove_file(&tmp_path);
 
     Ok("0x4522 cumulative replace, 0x4521 caps 0 TX guard, 0x40A3 multi-host R/W, custom per-key JSON + 0-flash 0x8081, and CLI verified".into())
+}
+
+fn scenario_multi_device_lightsync_sync_and_ro_isolation(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    use crate::cli::{execute_cli, parse_args, SessionCliBackend, EXIT_OK};
+    use data::parse_json;
+    use data::JsonValue;
+    use domain::LightingSyncOutcome;
+
+    let mouse_iface = single_rx_iface(UsbId::logitech(0xC547), 0x8888_0191)?;
+    let mut mouse_rx = VirtualReceiverFirmware::lightspeed_20b();
+    mouse_rx.attach_slot(0x01, profiles::g502_x_plus_host_mode());
+    let mouse_session = DeviceSession::new(
+        VirtualHidTransport::open(&mouse_iface, 0x01, mouse_rx).map_err(|e| e.to_string())?,
+    );
+
+    let kb_iface = single_rx_iface(UsbId::logitech(0xC547), 0x8888_0192)?;
+    let mut kb_rx = VirtualReceiverFirmware::lightspeed_20b();
+    kb_rx.attach_slot(0x01, profiles::g915_x_lightspeed_tkl());
+    let kb_session = DeviceSession::new(
+        VirtualHidTransport::open(&kb_iface, 0x01, kb_rx).map_err(|e| e.to_string())?,
+    );
+
+    let ro_iface = single_rx_iface(UsbId::logitech(0xC548), 0x8888_0193)?;
+    let mut ro_rx = VirtualReceiverFirmware::lightspeed_20b();
+    ro_rx.attach_slot(0x01, profiles::g915_x_lightspeed_tkl());
+    let ro_session = DeviceSession::new(
+        VirtualHidTransport::open(&ro_iface, 0x01, ro_rx).map_err(|e| e.to_string())?,
+    );
+
+    let mut controller = WorkbenchController::new_mock();
+    controller.devices.clear();
+    controller.selected_device_id = None;
+    controller.add_hydrated_virtual_session(mouse_session);
+    controller.add_hydrated_virtual_session(kb_session);
+    controller.add_hydrated_virtual_session(ro_session);
+    ctx.check(
+        controller.devices.len() == 3,
+        "scenario 19 must mount 3 virtual devices",
+    )?;
+    let mouse_id = controller.devices[0].summary.id.clone();
+    let kb_id = controller.devices[1].summary.id.clone();
+    let ro_id = controller.devices[2].summary.id.clone();
+    ctx.check(
+        controller.devices[2].panel.is_read_only,
+        "uncataloged Bolt 0xC548 device must latch read-only",
+    )?;
+
+    let desired = LightingConfig::new(
+        controller.devices[0].panel.lighting[0].zone_id,
+        LightingEffect::Static {
+            color: RgbColor::new(56, 189, 248),
+        },
+        75,
+    )
+    .map_err(|e| e.to_string())?;
+    controller.devices[0].panel.apply_synced_lighting(desired);
+    let ro_tx_before = controller
+        .virtual_transport(&ro_id)
+        .expect("ro transport")
+        .recorded_exchanges()
+        .len();
+    let mouse_flash_before = controller
+        .virtual_transport(&mouse_id)
+        .expect("mouse transport")
+        .responder()
+        .total_onboard_flash_writes;
+    let kb_flash_before = controller
+        .virtual_transport(&kb_id)
+        .expect("kb transport")
+        .responder()
+        .total_onboard_flash_writes;
+
+    let report = controller.sync_lighting_all_devices();
+    ctx.check(
+        report.synced_count() == 2 && report.skipped_count() == 1 && report.failed_count() == 0,
+        "Workbench sync_lighting_all_devices must sync 2 writable RGB devices and skip 1 RO device",
+    )?;
+    ctx.check(
+        matches!(
+            report.results[2].outcome,
+            LightingSyncOutcome::Skipped { .. }
+        ),
+        "read-only Bolt device must be reported as skipped",
+    )?;
+    ctx.check(
+        controller
+            .virtual_transport(&ro_id)
+            .expect("ro transport")
+            .recorded_exchanges()
+            .len()
+            == ro_tx_before,
+        "read-only Bolt device must receive 0 TX frames during sync",
+    )?;
+    ctx.check(
+        controller
+            .virtual_transport(&mouse_id)
+            .expect("mouse transport")
+            .responder()
+            .total_onboard_flash_writes
+            == mouse_flash_before
+            && controller
+                .virtual_transport(&kb_id)
+                .expect("kb transport")
+                .responder()
+                .total_onboard_flash_writes
+                == kb_flash_before,
+        "multi-device LIGHTSYNC sync must perform 0 onboard flash writes",
+    )?;
+    ctx.check(
+        controller
+            .virtual_transport(&mouse_id)
+            .expect("mouse transport")
+            .responder()
+            .slot(0x01)
+            .expect("mouse slot 1")
+            .last_lighting_write
+            .is_some()
+            && controller
+                .virtual_transport(&kb_id)
+                .expect("kb transport")
+                .responder()
+                .slot(0x01)
+                .expect("kb slot 1")
+                .last_lighting_write
+                .is_some(),
+        "both writable devices must receive 0x8071 lighting write frames",
+    )?;
+    ctx.count_frames(controller.virtual_transport(&mouse_id).expect("mouse"));
+    ctx.count_frames(controller.virtual_transport(&kb_id).expect("kb"));
+    ctx.count_frames(controller.virtual_transport(&ro_id).expect("ro"));
+
+    let cli_mouse_iface = single_rx_iface(UsbId::logitech(0xC547), 0x8888_0194)?;
+    let mut cli_mouse_rx = VirtualReceiverFirmware::lightspeed_20b();
+    cli_mouse_rx.attach_slot(0x01, profiles::g502_x_plus_host_mode());
+    let cli_mouse = DeviceSession::new(
+        VirtualHidTransport::open(&cli_mouse_iface, 0x01, cli_mouse_rx)
+            .map_err(|e| e.to_string())?,
+    );
+    let cli_kb_iface = single_rx_iface(UsbId::logitech(0xC547), 0x8888_0195)?;
+    let mut cli_kb_rx = VirtualReceiverFirmware::lightspeed_20b();
+    cli_kb_rx.attach_slot(0x01, profiles::g915_x_lightspeed_tkl());
+    let cli_kb = DeviceSession::new(
+        VirtualHidTransport::open(&cli_kb_iface, 0x01, cli_kb_rx).map_err(|e| e.to_string())?,
+    );
+    let cli_ro_iface = single_rx_iface(UsbId::logitech(0xC548), 0x8888_0196)?;
+    let mut cli_ro_rx = VirtualReceiverFirmware::lightspeed_20b();
+    cli_ro_rx.attach_slot(0x01, profiles::g915_x_lightspeed_tkl());
+    let cli_ro = DeviceSession::new(
+        VirtualHidTransport::open(&cli_ro_iface, 0x01, cli_ro_rx).map_err(|e| e.to_string())?,
+    );
+    let mut cli_backend =
+        SessionCliBackend::from_sessions("virtual", vec![cli_mouse, cli_kb, cli_ro]);
+    let cli_out = execute_cli(
+        &parse_args(&[
+            "sync-rgb",
+            "#38BDF8",
+            "--mode",
+            "solid",
+            "--brightness",
+            "75",
+            "--json",
+        ])
+        .map_err(|e| e.message)?,
+        &mut cli_backend,
+    );
+    ctx.check(
+        cli_out.exit_code == EXIT_OK,
+        &format!("CLI sync-rgb failed: {}", cli_out.stdout),
+    )?;
+    let parsed = parse_json(&cli_out.stdout).map_err(|e| e.to_string())?;
+    ctx.check(
+        parsed.get("synced").and_then(JsonValue::as_i64) == Some(2)
+            && parsed.get("skipped").and_then(JsonValue::as_i64) == Some(1)
+            && parsed.get("failed").and_then(JsonValue::as_i64) == Some(0),
+        "CLI sync-rgb JSON must report synced=2, skipped=1, failed=0",
+    )?;
+
+    Ok("multi-device 0x8071 sync (2 synced, 1 Bolt RO skipped, 0 TX on RO, 0 flash writes) and CLI sync-rgb verified".into())
+}
+
+struct SimDaemonHost {
+    now_ms: u64,
+    foreground: Option<String>,
+    topology: Option<String>,
+    battery_pct: u8,
+    charging: domain::ChargingState,
+    rescan_count: usize,
+    notifications: Vec<(String, String)>,
+    last_applied_fg: Option<String>,
+    session: DeviceSession<VirtualHidTransport<VirtualReceiverFirmware>>,
+}
+
+impl DaemonHost for SimDaemonHost {
+    fn now_ms(&mut self) -> u64 {
+        self.now_ms
+    }
+
+    fn foreground_process(&mut self) -> Option<String> {
+        self.foreground.clone()
+    }
+
+    fn usb_topology_signature(&mut self) -> Option<String> {
+        self.topology.clone()
+    }
+
+    fn rescan_devices(&mut self) {
+        self.rescan_count += 1;
+    }
+
+    fn evaluate_auto_switch(&mut self, foreground_app: Option<&str>) -> bool {
+        if foreground_app == Some("valorant.exe")
+            && self.last_applied_fg.as_deref() != Some("valorant.exe")
+        {
+            let dpi_ok = self
+                .session
+                .set_dpi_with_lod(
+                    DpiStage::symmetric(0, 1200).expect("1200 dpi"),
+                    Some(LiftOffDistance::Low),
+                )
+                .is_ok();
+            let poll_ok = self.session.set_polling_rate(PollingRate::Hz4000).is_ok();
+            if dpi_ok && poll_ok {
+                self.last_applied_fg = Some("valorant.exe".to_string());
+                return true;
+            }
+        }
+        false
+    }
+
+    fn poll_batteries(&mut self) -> Vec<(String, String, domain::BatteryStatus)> {
+        vec![(
+            "g-pro-x-superlight-2".to_string(),
+            "G PRO X SUPERLIGHT 2".to_string(),
+            domain::BatteryStatus::new(self.battery_pct, None, self.charging).expect("valid"),
+        )]
+    }
+
+    fn battery_alert_config(&self) -> domain::BatteryAlertConfig {
+        domain::BatteryAlertConfig::new(true, 15)
+    }
+
+    fn notify(&mut self, title: &str, body: &str) -> Result<(), String> {
+        self.notifications
+            .push((title.to_string(), body.to_string()));
+        Ok(())
+    }
+}
+
+fn scenario_headless_daemon_hotplug_and_battery_alert_hysteresis(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    use crate::cli::{execute_cli, parse_args, MockCliBackend, EXIT_OK};
+    use data::{parse_json, JsonValue};
+    use domain::ChargingState;
+
+    let iface = single_rx_iface(UsbId::logitech(0xC54D), 0x8888_0201)?;
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(0x01, profiles::g_pro_x_superlight_2());
+    let mut session =
+        DeviceSession::new(VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?);
+    session.discover().map_err(|e| e.to_string())?;
+
+    let host = SimDaemonHost {
+        now_ms: 0,
+        foreground: Some("explorer.exe".to_string()),
+        topology: Some("rx-1".to_string()),
+        battery_pct: 40,
+        charging: ChargingState::Discharging,
+        rescan_count: 0,
+        notifications: Vec::new(),
+        last_applied_fg: None,
+        session,
+    };
+    let mut runner = DaemonRunner::new(host);
+
+    let t0 = runner.tick();
+    ctx.check(
+        !t0.hotplug_rescan_triggered && !t0.auto_switch_applied && t0.alerts_emitted.is_empty(),
+        "initial daemon tick must establish baseline without rescan or alerts",
+    )?;
+    ctx.check(
+        t0.devices_checked == 1,
+        "initial daemon tick must check 1 battery device",
+    )?;
+
+    runner.host_mut().topology = Some("rx-1,rx-2".to_string());
+    runner.host_mut().now_ms = 100;
+    let t1 = runner.tick();
+    ctx.check(
+        !t1.hotplug_rescan_triggered && runner.host().rescan_count == 0,
+        "hot-plug change must wait for 400ms debounce before rescanning",
+    )?;
+
+    runner.host_mut().now_ms = 300;
+    let t2 = runner.tick();
+    ctx.check(
+        !t2.hotplug_rescan_triggered && runner.host().rescan_count == 0,
+        "hot-plug change at +200ms must not trigger early rescan",
+    )?;
+
+    runner.host_mut().now_ms = 500;
+    runner.host_mut().foreground = Some("valorant.exe".to_string());
+    runner.host_mut().battery_pct = 15;
+    let t3 = runner.tick();
+    ctx.check(
+        t3.hotplug_rescan_triggered && runner.host().rescan_count == 1,
+        "hot-plug change settled >= 400ms must trigger exactly 1 rescan",
+    )?;
+    ctx.check(
+        t3.auto_switch_applied,
+        "matching foreground app must trigger auto-switch",
+    )?;
+    let slot1 = runner
+        .host()
+        .session
+        .transport()
+        .responder()
+        .slot(0x01)
+        .expect("slot 1");
+    ctx.check(
+        slot1.dpi.as_ref().expect("dpi").current_x == 1200
+            && slot1.polling.as_ref().expect("poll").current_rate == PollingRate::Hz4000,
+        "foreground auto-switch must write 0x2202 DPI=1200 and 0x8061 polling=4000Hz",
+    )?;
+    ctx.check(
+        t3.alerts_emitted.len() == 1 && runner.host().notifications.len() == 1,
+        "battery drop to 15% must emit exactly 1 alert notification",
+    )?;
+
+    runner.host_mut().now_ms = 61_000;
+    runner.host_mut().battery_pct = 14;
+    let t4 = runner.tick();
+    ctx.check(
+        t4.alerts_emitted.is_empty() && runner.host().notifications.len() == 1,
+        "battery drop to 14% must emit 0 duplicate notifications",
+    )?;
+
+    runner.host_mut().now_ms = 122_000;
+    runner.host_mut().battery_pct = 20;
+    let t5 = runner.tick();
+    ctx.check(
+        t5.alerts_emitted.is_empty() && runner.host().notifications.len() == 1,
+        "battery recovery to 20% must rearm tracker with 0 notifications",
+    )?;
+
+    runner.host_mut().now_ms = 183_000;
+    runner.host_mut().battery_pct = 12;
+    let t6 = runner.tick();
+    ctx.check(
+        t6.alerts_emitted.len() == 1 && runner.host().notifications.len() == 2,
+        "second battery drop to 12% after rearm must emit 1 new alert",
+    )?;
+    ctx.count_frames(runner.host().session.transport());
+
+    let mut cli_backend = MockCliBackend::new_mock();
+    let alert_cli = execute_cli(
+        &parse_args(&["set-battery-alert", "15", "--mock", "--json"]).map_err(|e| e.message)?,
+        &mut cli_backend,
+    );
+    ctx.check(
+        alert_cli.exit_code == EXIT_OK,
+        &format!("CLI set-battery-alert failed: {}", alert_cli.stdout),
+    )?;
+    let alert_json = parse_json(&alert_cli.stdout).map_err(|e| e.to_string())?;
+    ctx.check(
+        alert_json
+            .get("threshold_percent")
+            .and_then(JsonValue::as_i64)
+            == Some(15)
+            && alert_json.get("enabled").and_then(JsonValue::as_bool) == Some(true)
+            && alert_json.get("persisted").and_then(JsonValue::as_bool) == Some(false),
+        "CLI set-battery-alert --mock --json must validate without disk write",
+    )?;
+
+    let daemon_cli = execute_cli(
+        &parse_args(&["daemon", "--once", "--mock", "--json"]).map_err(|e| e.message)?,
+        &mut cli_backend,
+    );
+    ctx.check(
+        daemon_cli.exit_code == EXIT_OK,
+        &format!("CLI daemon --once failed: {}", daemon_cli.stdout),
+    )?;
+    let daemon_json = parse_json(&daemon_cli.stdout).map_err(|e| e.to_string())?;
+    ctx.check(
+        daemon_json.get("command").and_then(JsonValue::as_str) == Some("daemon")
+            && daemon_json
+                .get("devices_checked")
+                .and_then(JsonValue::as_i64)
+                == Some(3),
+        "CLI daemon --once --mock --json must check all 3 mock battery devices",
+    )?;
+
+    Ok("headless daemon 400ms debounce, 0x2202/0x8061 auto-switch, battery alert hysteresis (15->14->20->12), and CLI verified".into())
 }

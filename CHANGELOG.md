@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 No release binaries exist yet. LibreGHub is Pre-V1.
 
+## [0.5.0] - 2026-12-27 (Lot E ready)
+
+### Added
+
+- **Lot E end-to-end wiring** across `ui`, Workbench GUI, headless daemon mode, `libreghub-cli`, and raw-wire self-test suite (`20/20` scenarios):
+  - Multi-device LIGHTSYNC RGB sync: `SYNC ALL RGB` action in Workbench and `libreghub-cli sync-rgb <color|off> [--mode solid|breathing|cycle|off] [--brightness 0..=100] [--json]` fanning out across all writable RGB peripherals while skipping read-only and non-RGB devices with 0 TX and 0 onboard flash writes.
+  - Low-battery native alerts & preferences persistence: `BatteryAlertConfig`/`BatteryAlertTracker` persisted in `preferences.json` via `FilePreferencesStore`, `OFF | 10% | 15% | 20%` pills in Workbench `AUTOMATION & STARTUP`, `libreghub-cli set-battery-alert <off|5..=50> [--json]`, and injectable notifier sink ensuring zero host notifications during tests.
+  - Headless daemon mode (`crates/app/src/daemon/`): `DaemonRunner<H: DaemonHost>` coordinating foreground auto-switch, 400 ms debounced USB hot-plug polling, and 60 s battery alert checks; exposed via `libreghub --daemon [--once] [--poll-ms <ms>] [--mock]`, `--print-systemd-unit`, `--install-systemd`, and `libreghub-cli daemon --once [--mock] [--json]`.
+  - Self-test Scenario 19 (`multi-device-lightsync-sync-and-ro-isolation`) and Scenario 20 (`headless-daemon-hotplug-and-battery-alert-hysteresis`).
+  - Workspace version bumped from `0.4.0` to `0.5.0`.
+
 ## [0.4.0] - 2026-12-27 (Lot D ready)
 
 ### Added

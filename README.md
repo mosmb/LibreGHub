@@ -3,7 +3,7 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Language: Rust](https://img.shields.io/badge/language-Rust-orange.svg)
 ![Platforms: Windows | macOS | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)
-![Status: Pre-V1 v0.4.0](https://img.shields.io/badge/status-v0.4.0%20%28Pre--V1%29-yellow.svg)
+![Status: Pre-V1 v0.5.0](https://img.shields.io/badge/status-v0.5.0%20%28Pre--V1%29-yellow.svg)
 
 LibreGHub is an open-source, native Rust Logitech G HUB alternative for Windows, macOS, and Linux. It communicates directly with Logitech G mice, keyboards, and headsets over USB HID++ 2.0 to configure onboard memory profiles (with 1-click backup restore and portable JSON export/import), DPI stages (including HERO 2 independent X/Y and lift-off distance), polling rates up to 8 kHz, button remapping, macros, LIGHTSYNC & per-key `0x8081` RGB lighting, hardware headset EQ (`0x8310`), auto-power-off (`0x1F20` v2+), sidetone (`0x8300`), and battery status without an account, cloud sync, or telemetry.
 
@@ -183,6 +183,13 @@ libreghub-cli --device keyboard set-gamemode --disable win,menu,caps
 libreghub-cli --device keyboard set-gamemode --enable-all
 libreghub-cli --device keyboard set-fn-inversion on
 libreghub-cli --device keyboard get-fn-inversion --json
+
+# Lot E: Multi-device LIGHTSYNC RGB sync, low-battery alerts & headless daemon
+libreghub-cli sync-rgb "#38BDF8" --mode solid --brightness 75 --json
+libreghub-cli set-battery-alert 15 --json
+libreghub-cli daemon --once --mock --json
+libreghub --daemon --poll-ms 250
+libreghub --print-systemd-unit
 ```
 
 Built-in presets use layout-independent physical HID keycodes (`off`, `fps`, `moba`, `arrows`). Group aliases (`WASD`, `ZQSD`, `ARROWS`, `FKEYS`, `MODIFIERS`) and single key names or raw `0xNN` codes layer on top of any `--preset` or `--base` color (last assignment wins).
@@ -216,7 +223,7 @@ LibreGHub uses no GitHub Actions or paid CI minutes. Run all checks locally with
 ./scripts/pr-check.sh
 ```
 
-`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (host + Windows + Linux musl), `cargo test --workspace`, `libreghub-probe --self-test` (all 18 raw-wire virtual HID bus validation scenarios), and `libreghub-cli` `--mock list --json` / `--version` (`0.4.0`) checks.
+`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (host + Windows + Linux musl), `cargo test --workspace`, `libreghub-probe --self-test` (all 20 raw-wire virtual HID bus validation scenarios), and `libreghub-cli` `--mock list --json` / `--version` (`0.5.0`) checks.
 
 To run the raw-wire self-test directly (with optional machine-readable JSON):
 
