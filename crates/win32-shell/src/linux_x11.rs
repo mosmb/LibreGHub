@@ -444,7 +444,7 @@ pub fn parse_setup_reply_body(body: &[u8], screen_index: u32) -> Result<X11Setup
     let num_screens = usize::from(body[20]);
     let num_formats = usize::from(body[21]);
     let image_byte_order = body[22];
-    let maximum_request_length = u16_le(body, 26)?;
+    let maximum_request_length = u16_le(body, 18)?;
 
     let mut pos = 32usize
         .checked_add(pad4(vendor_len))
@@ -703,7 +703,8 @@ pub fn encode_put_image_chunks(
     }
 
     const HEADER_BYTES: usize = 24;
-    let payload_budget = max_req_bytes.saturating_sub(HEADER_BYTES);
+    let effective_max = max_req_bytes.min(usize::from(u16::MAX) * 4);
+    let payload_budget = effective_max.saturating_sub(HEADER_BYTES);
     let max_rows_per_chunk = (payload_budget / row_bytes).max(1);
 
     let mut chunks = Vec::new();
@@ -783,6 +784,132 @@ pub fn x11_keycode_to_vk(keycode: u8) -> u32 {
     }
 }
 
+/// Decoded X11 server-to-client framed message extracted from a persistent receive buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum X11Packet {
+    /// Protocol error packet (32 bytes, opcode `0`).
+    Error([u8; 32]),
+    /// Protocol reply header + trailing `length * 4` bytes (opcode `1`).
+    Reply([u8; 32], Vec<u8>),
+    /// X Generic Event extension packet + trailing `length * 4` bytes (event `35`).
+    GenericEvent([u8; 32], Vec<u8>),
+    /// Core 32-byte event.
+    Event(X11Event),
+}
+
+/// Extracts the 16-bit request sequence number from an X11 reply/error header.
+#[must_use]
+pub fn packet_sequence(hdr: &[u8; 32]) -> u16 {
+    u16::from_le_bytes([hdr[2], hdr[3]])
+}
+
+/// Attempts to pop one complete X11 packet from `rx_buf` without discarding partial reads.
+#[must_use]
+pub fn try_take_packet(rx_buf: &mut Vec<u8>) -> Option<X11Packet> {
+    if rx_buf.len() < 32 {
+        return None;
+    }
+    let code = rx_buf[0];
+    let is_reply = code == 1;
+    let is_ge_event = (code & 0x7F) == 35;
+
+    if is_reply || is_ge_event {
+        let extra_u32 = u32::from_le_bytes([rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7]]);
+        let extra_bytes = (extra_u32 as usize).checked_mul(4)?;
+        let total = 32usize.checked_add(extra_bytes)?;
+        if rx_buf.len() < total {
+            return None;
+        }
+        let mut hdr = [0u8; 32];
+        hdr.copy_from_slice(&rx_buf[..32]);
+        let extra = rx_buf[32..total].to_vec();
+        rx_buf.drain(..total);
+        return if is_reply {
+            Some(X11Packet::Reply(hdr, extra))
+        } else {
+            Some(X11Packet::GenericEvent(hdr, extra))
+        };
+    }
+
+    let mut hdr = [0u8; 32];
+    hdr.copy_from_slice(&rx_buf[..32]);
+    rx_buf.drain(..32);
+    if code == 0 {
+        Some(X11Packet::Error(hdr))
+    } else {
+        Some(X11Packet::Event(decode_event(&hdr)))
+    }
+}
+
+/// Framed X11 reply header (`32` bytes) and trailing `length * 4` payload bytes.
+pub type X11Reply = ([u8; 32], Vec<u8>);
+
+/// Filters `rx_buf` packets waiting for a reply matching `expected_seq`, queuing async events.
+///
+/// Returns `Some(Ok((hdr, extra)))` on matching reply, `Some(Err(hdr))` on matching error,
+/// or `None` when no matching reply/error is currently buffered.
+pub fn pop_matching_reply(
+    rx_buf: &mut Vec<u8>,
+    pending_events: &mut std::collections::VecDeque<X11Event>,
+    expected_seq: u16,
+) -> Option<Result<X11Reply, [u8; 32]>> {
+    while let Some(pkt) = try_take_packet(rx_buf) {
+        match pkt {
+            X11Packet::Reply(hdr, extra) => {
+                if packet_sequence(&hdr) == expected_seq {
+                    return Some(Ok((hdr, extra)));
+                }
+            }
+            X11Packet::Error(hdr) => {
+                if packet_sequence(&hdr) == expected_seq {
+                    return Some(Err(hdr));
+                }
+            }
+            X11Packet::GenericEvent(_, _) => {}
+            X11Packet::Event(ev) => pending_events.push_back(ev),
+        }
+    }
+    None
+}
+
+/// Converts a top-left `draw_w x draw_h` crop of `fb` into tightly packed BGRA8 rows.
+pub fn pack_bgra_cropped(
+    fb: &crate::types::FrameBuffer,
+    dst: &mut Vec<u8>,
+    draw_w: u16,
+    draw_h: u16,
+) {
+    let dw = usize::from(draw_w).min(usize::try_from(fb.width).unwrap_or(0));
+    let dh = usize::from(draw_h).min(usize::try_from(fb.height).unwrap_or(0));
+    let dst_row_bytes = dw.saturating_mul(4);
+    let src_row_bytes = usize::try_from(fb.width).unwrap_or(0).saturating_mul(4);
+    dst.resize(dst_row_bytes.saturating_mul(dh), 255);
+    if dw == 0 || dh == 0 {
+        return;
+    }
+    if dst_row_bytes == src_row_bytes {
+        fb.copy_to_bgra(dst);
+        return;
+    }
+    for y in 0..dh {
+        let src_start = y * src_row_bytes;
+        let dst_start = y * dst_row_bytes;
+        if src_start + dst_row_bytes > fb.pixels.len() {
+            break;
+        }
+        let src_row = &fb.pixels[src_start..src_start + dst_row_bytes];
+        let dst_row = &mut dst[dst_start..dst_start + dst_row_bytes];
+        let mut i = 0usize;
+        while i + 3 < dst_row_bytes {
+            dst_row[i] = src_row[i + 2];
+            dst_row[i + 1] = src_row[i + 1];
+            dst_row[i + 2] = src_row[i];
+            dst_row[i + 3] = 255;
+            i += 4;
+        }
+    }
+}
+
 fn pad4(len: usize) -> usize {
     (len + 3) & !3
 }
@@ -833,13 +960,14 @@ mod runtime {
     use std::time::{Duration, Instant};
 
     use super::{
-        decode_event, encode_change_property, encode_create_gc, encode_create_window,
-        encode_destroy_window, encode_free_gc, encode_get_property, encode_intern_atom,
-        encode_map_window, encode_put_image_chunks, encode_setup_request, encode_unmap_window,
-        encode_wm_normal_hints_min_size, parse_display, parse_proc_statm_rss_mb,
-        parse_proc_status_vmrss_mb, parse_setup_reply_body, parse_xauthority,
-        select_mit_magic_cookie, x11_keycode_to_vk, DisplayTarget, X11Event, X11SetupInfo,
-        XidAllocator, ATOM_ATOM, ATOM_CARDINAL, ATOM_STRING, ATOM_WINDOW, ATOM_WM_NAME,
+        encode_change_property, encode_create_gc, encode_create_window, encode_destroy_window,
+        encode_free_gc, encode_get_property, encode_intern_atom, encode_map_window,
+        encode_put_image_chunks, encode_setup_request, encode_unmap_window,
+        encode_wm_normal_hints_min_size, pack_bgra_cropped, parse_display, parse_proc_statm_rss_mb,
+        parse_proc_status_vmrss_mb, parse_setup_reply_body, parse_xauthority, pop_matching_reply,
+        select_mit_magic_cookie, try_take_packet, x11_keycode_to_vk, DisplayTarget, X11Event,
+        X11Packet, X11Reply, X11SetupInfo, XidAllocator, ATOM_ATOM, ATOM_CARDINAL, ATOM_STRING,
+        ATOM_WINDOW, ATOM_WM_NAME,
     };
     use crate::text_raster::rasterize_text_commands;
     use crate::tray_badge::normalize_process_basename;
@@ -891,13 +1019,13 @@ mod runtime {
         }
     }
 
-    type X11Reply = ([u8; 32], Vec<u8>);
-
     struct X11Connection {
         stream: X11Stream,
         setup: X11SetupInfo,
         xids: XidAllocator,
         pending_events: VecDeque<X11Event>,
+        rx_buf: Vec<u8>,
+        seq: u16,
     }
 
     impl X11Connection {
@@ -958,6 +1086,8 @@ mod runtime {
                 },
                 xids: XidAllocator::new(0, 0),
                 pending_events: VecDeque::new(),
+                rx_buf: Vec::with_capacity(4096),
+                seq: 0,
             };
 
             let req = encode_setup_request(&auth_name, &auth_data);
@@ -994,93 +1124,114 @@ mod runtime {
                 .map_err(|e| format!("X11 write failed: {e}"))
         }
 
-        fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
-            self.stream
-                .read_exact(buf)
-                .map_err(|e| format!("X11 read failed: {e}"))
+        fn send_request(&mut self, bytes: &[u8]) -> Result<u16, String> {
+            self.write_all(bytes)?;
+            self.seq = self.seq.wrapping_add(1);
+            Ok(self.seq)
         }
 
-        fn read_packet_timeout(&mut self) -> Result<Option<[u8; 32]>, String> {
-            let mut pkt = [0u8; 32];
-            match self.stream.read(&mut pkt[..1]) {
-                Ok(0) => Err("X11 server closed connection.".to_string()),
-                Ok(_) => {
-                    self.read_exact(&mut pkt[1..])?;
-                    Ok(Some(pkt))
+        fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
+            let mut offset = 0usize;
+            while offset < buf.len() {
+                match self.stream.read(&mut buf[offset..]) {
+                    Ok(0) => return Err("X11 server closed connection.".to_string()),
+                    Ok(n) => offset += n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("X11 read failed: {e}")),
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    Ok(None)
+            }
+            Ok(())
+        }
+
+        fn fill_rx_once(&mut self) -> Result<bool, String> {
+            let mut tmp = [0u8; 4096];
+            loop {
+                match self.stream.read(&mut tmp) {
+                    Ok(0) => return Err("X11 server closed connection.".to_string()),
+                    Ok(n) => {
+                        self.rx_buf.extend_from_slice(&tmp[..n]);
+                        return Ok(true);
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(format!("X11 read error: {e}")),
                 }
-                Err(e) => Err(format!("X11 read error: {e}")),
             }
         }
 
-        fn wait_for_reply(&mut self) -> Result<Option<X11Reply>, String> {
-            self.stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .ok();
+        fn wait_for_reply(&mut self, expected_seq: u16) -> Result<Option<X11Reply>, String> {
+            let _ = self.stream.set_read_timeout(Some(Duration::from_secs(2)));
             let result = loop {
-                let Some(pkt) = self.read_packet_timeout()? else {
+                if let Some(matched) =
+                    pop_matching_reply(&mut self.rx_buf, &mut self.pending_events, expected_seq)
+                {
+                    break match matched {
+                        Ok(reply) => Ok(Some(reply)),
+                        Err(_) => Ok(None),
+                    };
+                }
+                if !self.fill_rx_once()? {
                     break Ok(None);
-                };
-                match pkt[0] {
-                    1 => {
-                        let extra_u32 = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
-                        let extra_bytes = (extra_u32 as usize).saturating_mul(4);
-                        let mut extra = vec![0u8; extra_bytes];
-                        if !extra.is_empty() {
-                            self.read_exact(&mut extra)?;
-                        }
-                        break Ok(Some((pkt, extra)));
-                    }
-                    0 => break Ok(None),
-                    _ => self.pending_events.push_back(decode_event(&pkt)),
                 }
             };
-            self.stream.set_read_timeout(Some(FRAME_POLL_TIMEOUT)).ok();
+            let _ = self.stream.set_read_timeout(Some(FRAME_POLL_TIMEOUT));
             result
         }
 
         fn intern_atom(&mut self, name: &str, only_if_exists: bool) -> Result<u32, String> {
             let req = encode_intern_atom(only_if_exists, name);
-            self.write_all(&req)?;
-            self.stream.flush().ok();
-            let Some((pkt, _)) = self.wait_for_reply()? else {
+            let seq = self.send_request(&req)?;
+            self.stream
+                .flush()
+                .map_err(|e| format!("X11 flush failed: {e}"))?;
+            let Some((pkt, _)) = self.wait_for_reply(seq)? else {
                 return Ok(0);
             };
             Ok(u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]))
         }
 
-        fn get_property_u32(&mut self, wid: u32, prop: u32, prop_type: u32) -> Option<u32> {
+        fn get_property_u32(
+            &mut self,
+            wid: u32,
+            prop: u32,
+            prop_type: u32,
+        ) -> Result<Option<u32>, String> {
             let req = encode_get_property(wid, prop, prop_type, 0, 1);
-            self.write_all(&req).ok()?;
-            self.stream.flush().ok()?;
-            let (pkt, extra) = self.wait_for_reply().ok()??;
+            let seq = self.send_request(&req)?;
+            self.stream
+                .flush()
+                .map_err(|e| format!("X11 flush failed: {e}"))?;
+            let Some((pkt, extra)) = self.wait_for_reply(seq)? else {
+                return Ok(None);
+            };
             if pkt[1] != 32 || extra.len() < 4 {
-                return None;
+                return Ok(None);
             }
-            Some(u32::from_le_bytes([extra[0], extra[1], extra[2], extra[3]]))
+            Ok(Some(u32::from_le_bytes([
+                extra[0], extra[1], extra[2], extra[3],
+            ])))
         }
 
         fn poll_event(&mut self) -> Result<Option<X11Event>, String> {
             if let Some(ev) = self.pending_events.pop_front() {
                 return Ok(Some(ev));
             }
-            let Some(pkt) = self.read_packet_timeout()? else {
-                return Ok(None);
-            };
-            match pkt[0] {
-                1 => {
-                    let extra_u32 = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
-                    let extra_bytes = (extra_u32 as usize).saturating_mul(4);
-                    if extra_bytes > 0 {
-                        let mut skip = vec![0u8; extra_bytes];
-                        self.read_exact(&mut skip)?;
+            loop {
+                match try_take_packet(&mut self.rx_buf) {
+                    Some(X11Packet::Event(ev)) => return Ok(Some(ev)),
+                    Some(
+                        X11Packet::Error(_)
+                        | X11Packet::Reply(_, _)
+                        | X11Packet::GenericEvent(_, _),
+                    ) => continue,
+                    None => {
+                        if !self.fill_rx_once()? {
+                            return Ok(None);
+                        }
                     }
-                    Ok(None)
                 }
-                0 => Ok(None),
-                _ => Ok(Some(decode_event(&pkt))),
             }
         }
     }
@@ -1101,21 +1252,28 @@ mod runtime {
         conn: &mut X11Connection,
         atom_active_window: u32,
         atom_wm_pid: u32,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, String> {
         if atom_active_window == 0 || atom_wm_pid == 0 {
-            return None;
+            return Ok(None);
         }
-        let active_wid =
-            conn.get_property_u32(conn.setup.root_window, atom_active_window, ATOM_WINDOW)?;
+        let Some(active_wid) =
+            conn.get_property_u32(conn.setup.root_window, atom_active_window, ATOM_WINDOW)?
+        else {
+            return Ok(None);
+        };
         if active_wid == 0 {
-            return None;
+            return Ok(None);
         }
-        let pid = conn.get_property_u32(active_wid, atom_wm_pid, ATOM_CARDINAL)?;
+        let Some(pid) = conn.get_property_u32(active_wid, atom_wm_pid, ATOM_CARDINAL)? else {
+            return Ok(None);
+        };
         if pid == 0 {
-            return None;
+            return Ok(None);
         }
-        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-        normalize_process_basename(&comm)
+        let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            return Ok(None);
+        };
+        Ok(normalize_process_basename(&comm))
     }
 
     pub(crate) fn query_linux_memory_mb() -> Option<f32> {
@@ -1183,7 +1341,7 @@ mod runtime {
 
         let wid = conn.xids.alloc();
         let gc = conn.xids.alloc();
-        conn.write_all(&encode_create_window(
+        conn.send_request(&encode_create_window(
             wid,
             conn.setup.root_window,
             0,
@@ -1194,18 +1352,18 @@ mod runtime {
             conn.setup.root_visual,
             0x000F_172A,
         ))?;
-        conn.write_all(&encode_create_gc(
+        conn.send_request(&encode_create_gc(
             gc,
             wid,
             conn.setup.white_pixel,
             conn.setup.black_pixel,
         ))?;
-        conn.write_all(&encode_wm_normal_hints_min_size(
+        conn.send_request(&encode_wm_normal_hints_min_size(
             wid,
             config.min_width,
             config.min_height,
         ))?;
-        conn.write_all(&encode_change_property(
+        conn.send_request(&encode_change_property(
             wid,
             ATOM_WM_NAME,
             ATOM_STRING,
@@ -1213,7 +1371,7 @@ mod runtime {
             config.app_title.as_bytes(),
         ))?;
         if atom_net_wm_name != 0 && atom_utf8_string != 0 {
-            conn.write_all(&encode_change_property(
+            conn.send_request(&encode_change_property(
                 wid,
                 atom_net_wm_name,
                 atom_utf8_string,
@@ -1222,7 +1380,7 @@ mod runtime {
             ))?;
         }
         if atom_wm_protocols != 0 && atom_wm_delete_window != 0 {
-            conn.write_all(&encode_change_property(
+            conn.send_request(&encode_change_property(
                 wid,
                 atom_wm_protocols,
                 ATOM_ATOM,
@@ -1233,7 +1391,7 @@ mod runtime {
 
         let mut window_mapped = !config.start_minimized;
         if window_mapped {
-            conn.write_all(&encode_map_window(wid))?;
+            conn.send_request(&encode_map_window(wid))?;
         }
         conn.stream.flush().ok();
         conn.stream.set_read_timeout(Some(FRAME_POLL_TIMEOUT)).ok();
@@ -1255,30 +1413,28 @@ mod runtime {
                 };
                 let mut frame = callbacks.render_main(u32::from(width), u32::from(height), metrics);
                 if frame.title != last_title {
-                    let _ = conn.write_all(&encode_change_property(
+                    conn.send_request(&encode_change_property(
                         wid,
                         ATOM_WM_NAME,
                         ATOM_STRING,
                         8,
                         frame.title.as_bytes(),
-                    ));
+                    ))?;
                     if atom_net_wm_name != 0 && atom_utf8_string != 0 {
-                        let _ = conn.write_all(&encode_change_property(
+                        conn.send_request(&encode_change_property(
                             wid,
                             atom_net_wm_name,
                             atom_utf8_string,
                             8,
                             frame.title.as_bytes(),
-                        ));
+                        ))?;
                     }
                     last_title = frame.title;
                 }
                 rasterize_text_commands(&mut frame.framebuffer, &frame.texts);
-                let pixel_bytes = frame.framebuffer.pixels.len();
-                bgra_buf.resize(pixel_bytes, 255);
-                frame.framebuffer.copy_to_bgra(&mut bgra_buf);
                 let draw_w = frame.framebuffer.width.min(u32::from(width)) as u16;
                 let draw_h = frame.framebuffer.height.min(u32::from(height)) as u16;
+                pack_bgra_cropped(&frame.framebuffer, &mut bgra_buf, draw_w, draw_h);
                 let max_req = conn.setup.max_request_bytes();
                 for chunk in encode_put_image_chunks(
                     wid,
@@ -1289,7 +1445,7 @@ mod runtime {
                     &bgra_buf,
                     max_req,
                 ) {
-                    conn.write_all(&chunk)?;
+                    conn.send_request(&chunk)?;
                 }
                 conn.stream.flush().ok();
                 needs_redraw = false;
@@ -1385,7 +1541,7 @@ mod runtime {
 
             if now.duration_since(last_fg_poll) >= FOREGROUND_POLL_INTERVAL {
                 last_fg_poll = now;
-                let fg = query_foreground_app(&mut conn, atom_net_active_window, atom_net_wm_pid);
+                let fg = query_foreground_app(&mut conn, atom_net_active_window, atom_net_wm_pid)?;
                 if fg != last_fg_app {
                     last_fg_app = fg.clone();
                     let action = callbacks
@@ -1421,8 +1577,8 @@ mod runtime {
             }
         }
 
-        let _ = conn.write_all(&encode_free_gc(gc));
-        let _ = conn.write_all(&encode_destroy_window(wid));
+        let _ = conn.send_request(&encode_free_gc(gc));
+        let _ = conn.send_request(&encode_destroy_window(wid));
         let _ = conn.stream.flush();
         Ok(())
     }
@@ -1444,7 +1600,7 @@ mod runtime {
             }
             ShellAction::ShowMain => {
                 if !*window_mapped {
-                    conn.write_all(&encode_map_window(wid))?;
+                    conn.send_request(&encode_map_window(wid))?;
                     conn.stream.flush().ok();
                     *window_mapped = true;
                 }
@@ -1453,7 +1609,7 @@ mod runtime {
             }
             ShellAction::HideMain => {
                 if *window_mapped {
-                    conn.write_all(&encode_unmap_window(wid))?;
+                    conn.send_request(&encode_unmap_window(wid))?;
                     conn.stream.flush().ok();
                     *window_mapped = false;
                 }

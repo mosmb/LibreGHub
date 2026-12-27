@@ -6,11 +6,11 @@ use win32_shell::linux_x11::{
     decode_event, encode_change_property, encode_create_gc, encode_create_window,
     encode_destroy_window, encode_free_gc, encode_get_property, encode_intern_atom,
     encode_map_window, encode_put_image_chunks, encode_setup_request, encode_unmap_window,
-    encode_wm_normal_hints_min_size, parse_display, parse_proc_statm_rss_mb,
-    parse_proc_status_vmrss_mb, parse_setup_reply_body, parse_xauthority, select_mit_magic_cookie,
-    x11_keycode_to_vk, DisplayTarget, X11Event, XidAllocator, ATOM_ATOM, ATOM_CARDINAL,
-    ATOM_WM_NORMAL_HINTS, ATOM_WM_SIZE_HINTS, XAUTH_FAMILY_LOCAL, XAUTH_FAMILY_WILD,
-    XAUTH_MIT_MAGIC_COOKIE,
+    encode_wm_normal_hints_min_size, pack_bgra_cropped, parse_display, parse_proc_statm_rss_mb,
+    parse_proc_status_vmrss_mb, parse_setup_reply_body, parse_xauthority, pop_matching_reply,
+    select_mit_magic_cookie, try_take_packet, x11_keycode_to_vk, DisplayTarget, X11Event,
+    X11Packet, XidAllocator, ATOM_ATOM, ATOM_CARDINAL, ATOM_WM_NORMAL_HINTS, ATOM_WM_SIZE_HINTS,
+    XAUTH_FAMILY_LOCAL, XAUTH_FAMILY_WILD, XAUTH_MIT_MAGIC_COOKIE,
 };
 use win32_shell::login_startup::{
     escape_desktop_exec_arg, is_valid_desktop_entry, is_valid_launch_agent_plist,
@@ -178,7 +178,11 @@ fn login_startup_xdg_desktop_round_trip_and_validation() {
 
     assert_eq!(
         escape_desktop_exec_arg("/opt/my app/bin$1%f").unwrap(),
-        "\"/opt/my app/bin\\$1%%f\""
+        "\"/opt/my app/bin\\\\$1%%f\""
+    );
+    assert_eq!(
+        escape_desktop_exec_arg("/opt/a b\"c`d\\e").unwrap(),
+        "\"/opt/a b\\\\\"c\\\\`d\\\\\\e\""
     );
     assert!(escape_desktop_exec_arg("bad\x00path").is_err());
 
@@ -360,10 +364,12 @@ fn linux_x11_wire_codec_round_trip_and_put_image_chunking() {
     body[4..8].copy_from_slice(&0x0040_0000u32.to_le_bytes());
     body[8..12].copy_from_slice(&0x001F_FFFFu32.to_le_bytes());
     body[16..18].copy_from_slice(&5u16.to_le_bytes()); // vendor len = 5 -> padded to 8
+    body[18..20].copy_from_slice(&4096u16.to_le_bytes()); // maximum_request_length (u32 units)
     body[20] = 1; // num_screens
     body[21] = 1; // num_formats
     body[22] = 0; // LSBFirst image byte order
-    body[26..28].copy_from_slice(&65535u16.to_le_bytes());
+    body[26] = 8; // min_keycode (distinct from maximum_request_length)
+    body[27] = 255; // max_keycode
     let screen_off = 32 + 8 + 8;
     body[screen_off..screen_off + 4].copy_from_slice(&0x0000_0500u32.to_le_bytes());
     body[screen_off + 20..screen_off + 22].copy_from_slice(&1920u16.to_le_bytes());
@@ -373,6 +379,8 @@ fn linux_x11_wire_codec_round_trip_and_put_image_chunking() {
     body[screen_off + 39] = 0;
 
     let setup = parse_setup_reply_body(&body, 0).unwrap();
+    assert_eq!(setup.maximum_request_length, 4096);
+    assert_eq!(setup.max_request_bytes(), 16_384);
     assert_eq!(setup.root_window, 0x0500);
     assert_eq!(setup.root_depth, 24);
     assert_eq!((setup.screen_width, setup.screen_height), (1920, 1080));
@@ -476,6 +484,94 @@ fn linux_x11_wire_codec_round_trip_and_put_image_chunking() {
             height: 720,
         }
     );
+}
+
+#[test]
+fn linux_x11_framing_sequence_filtering_and_crop_stride() {
+    // Partial reply split across multiple reads stays buffered without corrupting stream.
+    let mut reply = [0u8; 36];
+    reply[0] = 1; // Reply
+    reply[1] = 32;
+    reply[2..4].copy_from_slice(&7u16.to_le_bytes()); // seq = 7
+    reply[4..8].copy_from_slice(&1u32.to_le_bytes()); // 1 extra u32 word (4 bytes)
+    reply[32..36].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+
+    let mut rx = Vec::new();
+    rx.extend_from_slice(&reply[..10]);
+    assert_eq!(try_take_packet(&mut rx), None);
+    assert_eq!(rx.len(), 10);
+    rx.extend_from_slice(&reply[10..33]);
+    assert_eq!(try_take_packet(&mut rx), None);
+    assert_eq!(rx.len(), 33);
+    rx.extend_from_slice(&reply[33..]);
+
+    // Prepend a stale error (seq=5) and an async KeyPress event before the matching reply (seq=7).
+    let mut stream = Vec::new();
+    let mut stale_err = [0u8; 32];
+    stale_err[0] = 0;
+    stale_err[2..4].copy_from_slice(&5u16.to_le_bytes());
+    stream.extend_from_slice(&stale_err);
+    let mut kp = [0u8; 32];
+    kp[0] = 2;
+    kp[1] = 9;
+    stream.extend_from_slice(&kp);
+    let mut ge = [0u8; 36];
+    ge[0] = 35 | 0x80; // GeGenericEvent with SendEvent bit set
+    ge[4..8].copy_from_slice(&1u32.to_le_bytes());
+    stream.extend_from_slice(&ge);
+    stream.extend_from_slice(&rx);
+
+    let mut pending = std::collections::VecDeque::new();
+    let matched = pop_matching_reply(&mut stream, &mut pending, 7).expect("reply should match");
+    let (hdr, extra) = matched.expect("stale error seq=5 must be ignored");
+    assert_eq!(u16::from_le_bytes([hdr[2], hdr[3]]), 7);
+    assert_eq!(extra, 0xDEAD_BEEFu32.to_le_bytes());
+    assert_eq!(pending.pop_front(), Some(X11Event::KeyPress { keycode: 9 }));
+    assert!(stream.is_empty());
+
+    // Partial GeGenericEvent stays buffered until its trailing payload arrives.
+    stream.extend_from_slice(&ge[..34]);
+    assert_eq!(try_take_packet(&mut stream), None);
+    stream.extend_from_slice(&ge[34..]);
+    assert!(matches!(
+        try_take_packet(&mut stream),
+        Some(X11Packet::GenericEvent(_, ext)) if ext.len() == 4
+    ));
+
+    // PutImage clamps max_req_bytes > u16::MAX * 4 instead of returning empty.
+    let big_w = 512u16;
+    let big_h = 200u16; // 409,600 bytes > 262,140 byte core request cap
+    let big_bgra = vec![0x11u8; usize::from(big_w) * usize::from(big_h) * 4];
+    let chunks = encode_put_image_chunks(1, 2, big_w, big_h, 24, &big_bgra, usize::MAX);
+    assert!(chunks.len() >= 2);
+    let mut covered = 0u16;
+    for chunk in &chunks {
+        assert!(chunk.len() <= usize::from(u16::MAX) * 4);
+        let rows = u16::from_le_bytes([chunk[14], chunk[15]]);
+        let dst_y = i16::from_le_bytes([chunk[18], chunk[19]]);
+        assert_eq!(dst_y as u16, covered);
+        covered += rows;
+    }
+    assert_eq!(covered, big_h);
+
+    // Cropped BGRA packing preserves row alignment without scanline shear.
+    let mut fb = FrameBuffer::new(4, 2, ShellColor::rgb(0, 0, 0));
+    // Row 0: pixel (0,0)=red, pixel (1,0)=green, pixel (2..3,0)=blue (cropped away)
+    fb.pixels[0..4].copy_from_slice(&[255, 0, 0, 255]);
+    fb.pixels[4..8].copy_from_slice(&[0, 255, 0, 255]);
+    fb.pixels[8..12].copy_from_slice(&[0, 0, 255, 255]);
+    // Row 1: pixel (0,1)=yellow, pixel (1,1)=cyan
+    let r1 = 4 * 4;
+    fb.pixels[r1..r1 + 4].copy_from_slice(&[255, 255, 0, 255]);
+    fb.pixels[r1 + 4..r1 + 8].copy_from_slice(&[0, 255, 255, 255]);
+
+    let mut cropped = Vec::new();
+    pack_bgra_cropped(&fb, &mut cropped, 2, 2);
+    assert_eq!(cropped.len(), 2 * 2 * 4);
+    assert_eq!(&cropped[0..4], &[0, 0, 255, 255]); // red in BGRA
+    assert_eq!(&cropped[4..8], &[0, 255, 0, 255]); // green in BGRA
+    assert_eq!(&cropped[8..12], &[0, 255, 255, 255]); // yellow in BGRA
+    assert_eq!(&cropped[12..16], &[255, 255, 0, 255]); // cyan in BGRA
 }
 
 #[test]

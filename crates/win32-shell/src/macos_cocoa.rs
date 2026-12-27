@@ -45,8 +45,23 @@ const NS_SQUARE_STATUS_ITEM_LENGTH: f64 = -2.0;
 const NS_CONTROL_STATE_VALUE_ON: isize = 1;
 const NS_CONTROL_STATE_VALUE_OFF: isize = 0;
 const NS_TEXT_ALIGNMENT_LEFT: isize = 0;
+#[cfg(target_arch = "aarch64")]
 const NS_TEXT_ALIGNMENT_CENTER: isize = 1;
+#[cfg(target_arch = "aarch64")]
 const NS_TEXT_ALIGNMENT_RIGHT: isize = 2;
+#[cfg(not(target_arch = "aarch64"))]
+const NS_TEXT_ALIGNMENT_RIGHT: isize = 1;
+#[cfg(not(target_arch = "aarch64"))]
+const NS_TEXT_ALIGNMENT_CENTER: isize = 2;
+
+#[cfg(target_arch = "aarch64")]
+const BOOL_RET_NO_ARGS: &CStr = c"B@:";
+#[cfg(target_arch = "aarch64")]
+const BOOL_RET_ONE_OBJ: &CStr = c"B@:@";
+#[cfg(not(target_arch = "aarch64"))]
+const BOOL_RET_NO_ARGS: &CStr = c"c@:";
+#[cfg(not(target_arch = "aarch64"))]
+const BOOL_RET_ONE_OBJ: &CStr = c"c@:@";
 const NS_FLOATING_WINDOW_LEVEL: isize = 3;
 const NS_EVENT_MASK_ANY: u64 = u64::MAX;
 const NS_EVENT_MASK_LEFT_MOUSE_UP: u64 = 4;
@@ -361,9 +376,9 @@ unsafe fn msg_1_void_usize(obj: Id, s: Sel, a1: usize) {
     f(obj, s, a1);
 }
 
-unsafe fn msg_1_void_u64(obj: Id, s: Sel, a1: u64) {
-    let f: unsafe extern "C" fn(Id, Sel, u64) = transmute(objc_msgSend as *const c_void);
-    f(obj, s, a1);
+unsafe fn msg_1_i64_u64(obj: Id, s: Sel, a1: u64) -> isize {
+    let f: unsafe extern "C" fn(Id, Sel, u64) -> isize = transmute(objc_msgSend as *const c_void);
+    f(obj, s, a1)
 }
 
 unsafe fn msg_1_void_sel(obj: Id, s: Sel, a1: Sel) {
@@ -577,6 +592,10 @@ unsafe fn draw_text_command(cmd: &TextDrawCmd, scale: f64) {
         msg_0_id(cls("NSMutableParagraphStyle"), sel("alloc")),
         sel("init"),
     ));
+    let dict = msg_0_id(cls("NSMutableDictionary"), sel("dictionary"));
+    if font.is_null() || color.is_null() || para.0.is_null() || dict.is_null() {
+        return;
+    }
     let align = match cmd.align {
         TextAlign::Left => NS_TEXT_ALIGNMENT_LEFT,
         TextAlign::Center => NS_TEXT_ALIGNMENT_CENTER,
@@ -592,7 +611,6 @@ unsafe fn draw_text_command(cmd: &TextDrawCmd, scale: f64) {
     };
     msg_1_void_usize(para.0, sel("setLineBreakMode:"), line_break);
 
-    let dict = msg_0_id(cls("NSMutableDictionary"), sel("dictionary"));
     msg_2_void_id_id(dict, sel("setObject:forKey:"), font, NSFontAttributeName);
     msg_2_void_id_id(
         dict,
@@ -617,7 +635,7 @@ unsafe fn draw_text_command(cmd: &TextDrawCmd, scale: f64) {
         f64::from(cmd.rect.y) / scale + ((h - line_h) * 0.5).max(0.0)
     };
     let draw_rect = NSRect::new(x, y, w, h);
-    let options = if cmd.wrap {
+    let options = if cmd.wrap || cmd.no_ellipsis {
         NS_STRING_DRAWING_USES_LINE_FRAGMENT_ORIGIN
     } else {
         NS_STRING_DRAWING_USES_LINE_FRAGMENT_ORIGIN | NS_STRING_DRAWING_TRUNCATES_LAST_VISIBLE_LINE
@@ -759,6 +777,32 @@ fn with_shell_state<R>(f: impl FnOnce(&mut ShellState) -> R) -> Option<R> {
     Some(f(unsafe { &mut *ptr }))
 }
 
+struct InCallbackGuard {
+    callbacks: *mut (dyn ShellCallbacks + 'static),
+}
+
+impl InCallbackGuard {
+    fn acquire() -> Option<Self> {
+        let ptr = with_shell_state(|st| {
+            if st.in_callback {
+                None
+            } else {
+                st.in_callback = true;
+                Some(st.callbacks)
+            }
+        })??;
+        Some(Self { callbacks: ptr })
+    }
+}
+
+impl Drop for InCallbackGuard {
+    fn drop(&mut self) {
+        with_shell_state(|st| {
+            st.in_callback = false;
+        });
+    }
+}
+
 fn dispatch_event(event: ShellEvent) {
     let should_queue = with_shell_state(|st| {
         if st.in_callback {
@@ -775,15 +819,15 @@ fn dispatch_event(event: ShellEvent) {
 
     let mut next_event = Some(event);
     while let Some(ev) = next_event.take() {
-        let action = with_shell_state(|st| {
-            st.in_callback = true;
-            // SAFETY: `st.callbacks` is valid for the duration of `run_macos_shell`, and
-            // `in_callback` prevents re-entrant aliasing.
-            let act = unsafe { (*st.callbacks).handle_event(ev) };
-            st.in_callback = false;
-            act
-        })
-        .unwrap_or(ShellAction::None);
+        let action = {
+            let Some(guard) = InCallbackGuard::acquire() else {
+                with_shell_state(|st| st.queued_events.push_back(ev));
+                return;
+            };
+            // SAFETY: `guard.callbacks` is valid for the duration of `run_macos_shell`,
+            // no `&mut ShellState` borrow is active, and `InCallbackGuard` blocks re-entrancy.
+            unsafe { (*guard.callbacks).handle_event(ev) }
+        };
 
         apply_shell_action(action);
 
@@ -796,60 +840,77 @@ fn apply_shell_action(action: ShellAction) {
         ShellAction::None => {}
         ShellAction::Redraw => unsafe {
             refresh_tray_badge();
-            with_shell_state(|st| {
-                if !st.main_view.is_null() {
-                    msg_1_void_bool(st.main_view, sel("setNeedsDisplay:"), YES);
-                }
-                if !st.popover_view.is_null()
-                    && msg_0_bool(st.popover_window, sel("isVisible")) == YES
-                {
-                    msg_1_void_bool(st.popover_view, sel("setNeedsDisplay:"), YES);
-                }
-            });
+            let Some((main_view, popover_win, popover_view)) =
+                with_shell_state(|st| (st.main_view, st.popover_window, st.popover_view))
+            else {
+                return;
+            };
+            if !main_view.is_null() {
+                msg_1_void_bool(main_view, sel("setNeedsDisplay:"), YES);
+            }
+            if !popover_view.is_null()
+                && !popover_win.is_null()
+                && msg_0_bool(popover_win, sel("isVisible")) == YES
+            {
+                msg_1_void_bool(popover_view, sel("setNeedsDisplay:"), YES);
+            }
         },
         ShellAction::ShowMain => unsafe {
-            with_shell_state(|st| {
-                let app = msg_0_id(cls("NSApplication"), sel("sharedApplication"));
-                msg_1_void_bool(app, sel("activateIgnoringOtherApps:"), YES);
-                msg_1_void_id(st.main_window, sel("makeKeyAndOrderFront:"), null_mut());
-                msg_1_void_bool(st.main_view, sel("setNeedsDisplay:"), YES);
-            });
+            let Some((main_win, main_view)) = with_shell_state(|st| (st.main_window, st.main_view))
+            else {
+                return;
+            };
+            let app = msg_0_id(cls("NSApplication"), sel("sharedApplication"));
+            msg_1_void_bool(app, sel("activateIgnoringOtherApps:"), YES);
+            if !main_win.is_null() {
+                msg_1_void_id(main_win, sel("makeKeyAndOrderFront:"), null_mut());
+            }
+            if !main_view.is_null() {
+                msg_1_void_bool(main_view, sel("setNeedsDisplay:"), YES);
+            }
             refresh_tray_badge();
         },
         ShellAction::HideMain => unsafe {
-            with_shell_state(|st| {
-                msg_1_void_id(st.main_window, sel("orderOut:"), null_mut());
-            });
+            let Some(main_win) = with_shell_state(|st| st.main_window) else {
+                return;
+            };
+            if !main_win.is_null() {
+                msg_1_void_id(main_win, sel("orderOut:"), null_mut());
+            }
         },
         ShellAction::TogglePopover => unsafe {
-            let is_visible =
-                with_shell_state(|st| msg_0_bool(st.popover_window, sel("isVisible")) == YES)
-                    .unwrap_or(false);
+            let Some(popover_win) = with_shell_state(|st| st.popover_window) else {
+                return;
+            };
+            if popover_win.is_null() {
+                return;
+            }
+            let is_visible = msg_0_bool(popover_win, sel("isVisible")) == YES;
             if is_visible {
-                with_shell_state(|st| {
-                    msg_1_void_id(st.popover_window, sel("orderOut:"), null_mut());
-                });
+                msg_1_void_id(popover_win, sel("orderOut:"), null_mut());
             } else {
                 show_popover_near_status_item();
             }
         },
         ShellAction::HidePopover => unsafe {
-            with_shell_state(|st| {
-                msg_1_void_id(st.popover_window, sel("orderOut:"), null_mut());
-            });
+            let Some(popover_win) = with_shell_state(|st| st.popover_window) else {
+                return;
+            };
+            if !popover_win.is_null() {
+                msg_1_void_id(popover_win, sel("orderOut:"), null_mut());
+            }
         },
         ShellAction::OpenFilePicker => {
             let title = with_shell_state(|st| st.config.app_title.clone())
                 .unwrap_or_else(|| "LibreGHub".to_string());
             let picked = pick_macos_open_file(&title);
-            let next = with_shell_state(|st| {
-                st.in_callback = true;
-                // SAFETY: non-reentrant borrow of `callbacks` guarded by `in_callback`.
-                let act = unsafe { (*st.callbacks).file_selected(picked) };
-                st.in_callback = false;
-                act
-            })
-            .unwrap_or(ShellAction::None);
+            let next = {
+                let Some(guard) = InCallbackGuard::acquire() else {
+                    return;
+                };
+                // SAFETY: non-reentrant access guarded by `InCallbackGuard`; no `ShellState` borrow held.
+                unsafe { (*guard.callbacks).file_selected(picked) }
+            };
             apply_shell_action(next);
         }
         ShellAction::Quit => {
@@ -859,84 +920,119 @@ fn apply_shell_action(action: ShellAction) {
 }
 
 unsafe fn show_popover_near_status_item() {
-    with_shell_state(|st| {
-        if st.popover_window.is_null() || st.status_item.is_null() {
+    let Some((popover_win, popover_view, status_item, pop_w)) = with_shell_state(|st| {
+        (
+            st.popover_window,
+            st.popover_view,
+            st.status_item,
+            f64::from(st.config.popover_width),
+        )
+    }) else {
+        return;
+    };
+    if popover_win.is_null() || status_item.is_null() {
+        return;
+    }
+    let desired_h = {
+        let Some(guard) = InCallbackGuard::acquire() else {
             return;
-        }
-        // SAFETY: read desired height without re-entering handle_event.
-        let desired_h = f64::from((*st.callbacks).desired_popover_height().clamp(180, 680));
-        let pop_w = f64::from(st.config.popover_width);
-        let button = msg_0_id(st.status_item, sel("button"));
-        let (x, y) = if !button.is_null() {
-            let btn_win = msg_0_id(button, sel("window"));
-            if !btn_win.is_null() {
-                let win_frame = msg_0_rect(btn_win, sel("frame"));
-                let px = (win_frame.origin.x + win_frame.size.width * 0.5 - pop_w * 0.5).max(8.0);
-                let py = (win_frame.origin.y - desired_h - 4.0).max(8.0);
-                (px, py)
-            } else {
-                (100.0, 100.0)
-            }
+        };
+        // SAFETY: guarded by `InCallbackGuard`; no `ShellState` borrow held.
+        f64::from((*guard.callbacks).desired_popover_height().clamp(180, 680))
+    };
+    let button = msg_0_id(status_item, sel("button"));
+    let (x, y) = if !button.is_null() {
+        let btn_win = msg_0_id(button, sel("window"));
+        if !btn_win.is_null() {
+            let win_frame = msg_0_rect(btn_win, sel("frame"));
+            let px = (win_frame.origin.x + win_frame.size.width * 0.5 - pop_w * 0.5).max(8.0);
+            let py = (win_frame.origin.y - desired_h - 4.0).max(8.0);
+            (px, py)
         } else {
             (100.0, 100.0)
-        };
-        msg_2_void_rect_bool(
-            st.popover_window,
-            sel("setFrame:display:"),
-            NSRect::new(x, y, pop_w, desired_h),
-            YES,
-        );
-        let app = msg_0_id(cls("NSApplication"), sel("sharedApplication"));
-        msg_1_void_bool(app, sel("activateIgnoringOtherApps:"), YES);
-        msg_1_void_id(st.popover_window, sel("makeKeyAndOrderFront:"), null_mut());
-        msg_1_void_bool(st.popover_view, sel("setNeedsDisplay:"), YES);
-    });
+        }
+    } else {
+        (100.0, 100.0)
+    };
+    msg_2_void_rect_bool(
+        popover_win,
+        sel("setFrame:display:"),
+        NSRect::new(x, y, pop_w, desired_h),
+        YES,
+    );
+    let app = msg_0_id(cls("NSApplication"), sel("sharedApplication"));
+    msg_1_void_bool(app, sel("activateIgnoringOtherApps:"), YES);
+    msg_1_void_id(popover_win, sel("makeKeyAndOrderFront:"), null_mut());
+    if !popover_view.is_null() {
+        msg_1_void_bool(popover_view, sel("setNeedsDisplay:"), YES);
+    }
 }
 
 unsafe fn refresh_tray_badge() {
-    with_shell_state(|st| {
-        if st.status_item.is_null() {
-            return;
-        }
-        let state = (*st.callbacks).tray_badge_state();
-        let startup = (*st.callbacks).startup_enabled();
-        let tooltip = format_tray_tooltip(&state.tooltip);
-        if !st.startup_menu_item.is_null() {
-            msg_1_void_i64(
-                st.startup_menu_item,
-                sel("setState:"),
-                if startup {
-                    NS_CONTROL_STATE_VALUE_ON
-                } else {
-                    NS_CONTROL_STATE_VALUE_OFF
-                },
-            );
-        }
-        let button = msg_0_id(st.status_item, sel("button"));
-        if button.is_null() {
-            return;
-        }
-        let icon_fb = render_tray_icon_rgba(&state, 32);
-        if let Some(cg_img) = create_cg_image_from_rgba(&icon_fb) {
-            let ns_img = OwnedObjC(msg_2_id_ptr_size(
-                msg_0_id(cls("NSImage"), sel("alloc")),
-                sel("initWithCGImage:size:"),
-                cg_img.0,
-                NSSize {
-                    width: 18.0,
-                    height: 18.0,
-                },
-            ));
+    let Some((status_item, startup_item, prev_tooltip)) = with_shell_state(|st| {
+        (
+            st.status_item,
+            st.startup_menu_item,
+            st.last_tooltip.clone(),
+        )
+    }) else {
+        return;
+    };
+    if status_item.is_null() {
+        return;
+    }
+    let Some((state, startup)) = InCallbackGuard::acquire().map(|guard| {
+        // SAFETY: guarded by `InCallbackGuard`; no `ShellState` borrow held.
+        let s = (*guard.callbacks).tray_badge_state();
+        let en = (*guard.callbacks).startup_enabled();
+        (s, en)
+    }) else {
+        return;
+    };
+    let tooltip = format_tray_tooltip(&state.tooltip);
+    if !startup_item.is_null() {
+        msg_1_void_i64(
+            startup_item,
+            sel("setState:"),
+            if startup {
+                NS_CONTROL_STATE_VALUE_ON
+            } else {
+                NS_CONTROL_STATE_VALUE_OFF
+            },
+        );
+    }
+    let button = msg_0_id(status_item, sel("button"));
+    if button.is_null() {
+        return;
+    }
+    let icon_fb = render_tray_icon_rgba(&state, 32);
+    if let Some(cg_img) = create_cg_image_from_rgba(&icon_fb) {
+        let ns_img = OwnedObjC(msg_2_id_ptr_size(
+            msg_0_id(cls("NSImage"), sel("alloc")),
+            sel("initWithCGImage:size:"),
+            cg_img.0,
+            NSSize {
+                width: 18.0,
+                height: 18.0,
+            },
+        ));
+        if !ns_img.0.is_null() {
             msg_1_void_id(button, sel("setImage:"), ns_img.0);
         }
-        if tooltip != st.last_tooltip {
-            msg_1_void_id(button, sel("setToolTip:"), ns_string(&tooltip));
+    }
+    if tooltip != prev_tooltip {
+        msg_1_void_id(button, sel("setToolTip:"), ns_string(&tooltip));
+        with_shell_state(|st| {
             st.last_tooltip = tooltip;
-        }
-    });
+        });
+    }
 }
 
 // ── Objective-C custom class callbacks ──────────────────────────────────────
+
+extern "C" fn popover_can_become_key(_self: Id, _cmd: Sel) -> Bool {
+    YES
+}
 
 extern "C" fn view_is_flipped(_self: Id, _cmd: Sel) -> Bool {
     YES
@@ -966,25 +1062,34 @@ extern "C" fn view_draw_rect(this: Id, _cmd: Sel, _dirty: NSRect) {
             dpi_scale: scale as f32,
         };
 
-        let frame_opt: Option<RenderedFrame> = with_shell_state(|st| {
-            let is_popover = this == st.popover_view;
-            st.in_callback = true;
-            let frame = if is_popover {
-                (*st.callbacks).render_popover(phys_w, phys_h, metrics)
+        let Some((is_popover, main_win, prev_title)) = with_shell_state(|st| {
+            (
+                this == st.popover_view,
+                st.main_window,
+                st.last_title.clone(),
+            )
+        }) else {
+            return;
+        };
+
+        let frame_opt: Option<RenderedFrame> = InCallbackGuard::acquire().map(|guard| {
+            if is_popover {
+                (*guard.callbacks).render_popover(phys_w, phys_h, metrics)
             } else {
-                (*st.callbacks).render_main(phys_w, phys_h, metrics)
-            };
-            st.in_callback = false;
-            if !is_popover && frame.title != st.last_title {
-                msg_1_void_id(st.main_window, sel("setTitle:"), ns_string(&frame.title));
-                st.last_title = frame.title.clone();
+                (*guard.callbacks).render_main(phys_w, phys_h, metrics)
             }
-            frame
         });
 
         let Some(frame) = frame_opt else {
             return;
         };
+
+        if !is_popover && frame.title != prev_title && !main_win.is_null() {
+            msg_1_void_id(main_win, sel("setTitle:"), ns_string(&frame.title));
+            with_shell_state(|st| {
+                st.last_title = frame.title.clone();
+            });
+        }
 
         let gfx = msg_0_id(cls("NSGraphicsContext"), sel("currentContext"));
         if gfx.is_null() {
@@ -1127,11 +1232,14 @@ extern "C" fn action_status_click(_this: Id, _cmd: Sel, _sender: Id) {
         };
         if is_right {
             refresh_tray_badge();
-            with_shell_state(|st| {
-                if !st.status_item.is_null() && !st.status_menu.is_null() {
-                    msg_1_void_id(st.status_item, sel("popUpStatusItemMenu:"), st.status_menu);
-                }
-            });
+            let Some((status_item, status_menu)) =
+                with_shell_state(|st| (st.status_item, st.status_menu))
+            else {
+                return;
+            };
+            if !status_item.is_null() && !status_menu.is_null() {
+                msg_1_void_id(status_item, sel("popUpStatusItemMenu:"), status_menu);
+            }
         } else {
             dispatch_event(ShellEvent::TrayLeftClick);
         }
@@ -1166,13 +1274,13 @@ unsafe fn ensure_objc_classes_registered() {
                 vcls,
                 sel("isFlipped"),
                 view_is_flipped as Imp,
-                c"c@:".as_ptr(),
+                BOOL_RET_NO_ARGS.as_ptr(),
             );
             class_addMethod(
                 vcls,
                 sel("acceptsFirstResponder"),
                 view_accepts_first_responder as Imp,
-                c"c@:".as_ptr(),
+                BOOL_RET_NO_ARGS.as_ptr(),
             );
             class_addMethod(
                 vcls,
@@ -1219,6 +1327,19 @@ unsafe fn ensure_objc_classes_registered() {
             objc_registerClassPair(vcls);
         }
 
+        let pop_name = c"LibreGHubPopoverWindow";
+        if objc_getClass(pop_name.as_ptr()).is_null() {
+            let super_cls = cls("NSWindow");
+            let pcls = objc_allocateClassPair(super_cls, pop_name.as_ptr(), 0);
+            class_addMethod(
+                pcls,
+                sel("canBecomeKeyWindow"),
+                popover_can_become_key as Imp,
+                BOOL_RET_NO_ARGS.as_ptr(),
+            );
+            objc_registerClassPair(pcls);
+        }
+
         let del_name = c"LibreGHubWindowDelegate";
         if objc_getClass(del_name.as_ptr()).is_null() {
             let super_cls = cls("NSObject");
@@ -1227,7 +1348,7 @@ unsafe fn ensure_objc_classes_registered() {
                 dcls,
                 sel("windowShouldClose:"),
                 window_should_close as Imp,
-                c"c@:@".as_ptr(),
+                BOOL_RET_ONE_OBJ.as_ptr(),
             );
             class_addMethod(
                 dcls,
@@ -1367,7 +1488,7 @@ pub(crate) fn run_macos_shell(
             f64::from(config.popover_height),
         );
         let popover_window = OwnedObjC(msg_4_id_window_init(
-            msg_0_id(cls("NSWindow"), sel("alloc")),
+            msg_0_id(cls("LibreGHubPopoverWindow"), sel("alloc")),
             sel("initWithContentRect:styleMask:backing:defer:"),
             popover_rect,
             NS_WINDOW_STYLE_MASK_BORDERLESS,
@@ -1466,7 +1587,7 @@ pub(crate) fn run_macos_shell(
         if !button.is_null() {
             msg_1_void_id(button, sel("setTarget:"), target.0);
             msg_1_void_sel(button, sel("setAction:"), sel("onStatusClick:"));
-            msg_1_void_u64(
+            let _ = msg_1_i64_u64(
                 button,
                 sel("sendActionOn:"),
                 NS_EVENT_MASK_LEFT_MOUSE_UP | NS_EVENT_MASK_RIGHT_MOUSE_UP,
@@ -1560,11 +1681,21 @@ pub(crate) fn run_macos_shell(
             }
         }
 
+        msg_1_void_id(main_window.0, sel("setDelegate:"), null_mut());
+        msg_1_void_id(popover_window.0, sel("setDelegate:"), null_mut());
+        if !button.is_null() {
+            msg_1_void_id(button, sel("setTarget:"), null_mut());
+            msg_1_void_sel(button, sel("setAction:"), null_mut());
+        }
+        for item in [item_open.0, item_import.0, item_startup.0, item_quit.0] {
+            msg_1_void_id(item, sel("setTarget:"), null_mut());
+            msg_1_void_sel(item, sel("setAction:"), null_mut());
+        }
+        drop(_guard);
+
         msg_1_void_id(status_bar, sel("removeStatusItem:"), status_item.0);
         msg_1_void_id(popover_window.0, sel("orderOut:"), null_mut());
         msg_1_void_id(main_window.0, sel("orderOut:"), null_mut());
-        msg_1_void_id(main_window.0, sel("setDelegate:"), null_mut());
-        msg_1_void_id(popover_window.0, sel("setDelegate:"), null_mut());
     }
 
     Ok(())
