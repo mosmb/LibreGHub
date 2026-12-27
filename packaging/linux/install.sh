@@ -110,13 +110,10 @@ sha256_file() {
   fi
 }
 
-verify_checksum() {
-  local file="$1"
-  local sums_file="$2"
-  local lookup_name="$3"
-  local expected actual
-
-  expected="$(awk -v name="$lookup_name" '
+lookup_checksum() {
+  local sums_file="$1"
+  local lookup_name="$2"
+  awk -v name="$lookup_name" '
     /^[[:space:]]*#/ || NF < 2 { next }
     {
       f = $2
@@ -124,8 +121,16 @@ verify_checksum() {
       n = split(f, parts, "/")
       if (parts[n] == name) { print tolower($1); exit }
     }
-  ' "$sums_file")"
+  ' "$sums_file"
+}
 
+verify_checksum() {
+  local file="$1"
+  local sums_file="$2"
+  local lookup_name="$3"
+  local expected actual
+
+  expected="$(lookup_checksum "$sums_file" "$lookup_name")"
   [[ -n "$expected" ]] || fail "Checksum entry for ${lookup_name} missing from ${sums_file}"
   actual="$(sha256_file "$file")"
   if [[ "$actual" != "$expected" ]]; then
@@ -166,7 +171,10 @@ if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
 fi
 
 ARCH="$(detect_arch)"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR=""
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
 STAGING_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$STAGING_DIR"
@@ -195,12 +203,15 @@ if [[ -n "$LOCAL_DIR" ]]; then
   done
   if [[ -f "${LOCAL_DIR}/99-libreghub.rules" ]]; then
     cp "${LOCAL_DIR}/99-libreghub.rules" "${STAGING_DIR}/99-libreghub.rules"
-  elif [[ -f "${SCRIPT_DIR}/99-libreghub.rules" ]]; then
+    if [[ -n "$SUMS_FILE" && -n "$(lookup_checksum "$SUMS_FILE" "99-libreghub.rules")" ]]; then
+      STAGED_NAMES+=("99-libreghub.rules:99-libreghub.rules")
+    fi
+  elif [[ -n "$SCRIPT_DIR" && -f "${SCRIPT_DIR}/99-libreghub.rules" ]]; then
     cp "${SCRIPT_DIR}/99-libreghub.rules" "${STAGING_DIR}/99-libreghub.rules"
   fi
   if [[ -f "${LOCAL_DIR}/libreghub.desktop" ]]; then
     cp "${LOCAL_DIR}/libreghub.desktop" "${STAGING_DIR}/libreghub.desktop"
-  elif [[ -f "${SCRIPT_DIR}/libreghub.desktop" ]]; then
+  elif [[ -n "$SCRIPT_DIR" && -f "${SCRIPT_DIR}/libreghub.desktop" ]]; then
     cp "${SCRIPT_DIR}/libreghub.desktop" "${STAGING_DIR}/libreghub.desktop"
   fi
 else
@@ -214,7 +225,8 @@ else
     STAGED_NAMES+=("${bin}:${asset}")
   done
   curl --fail --silent --show-error --location "${BASE_URL}/99-libreghub.rules" -o "${STAGING_DIR}/99-libreghub.rules"
-  if [[ -f "${SCRIPT_DIR}/libreghub.desktop" ]]; then
+  STAGED_NAMES+=("99-libreghub.rules:99-libreghub.rules")
+  if [[ -n "$SCRIPT_DIR" && -f "${SCRIPT_DIR}/libreghub.desktop" ]]; then
     cp "${SCRIPT_DIR}/libreghub.desktop" "${STAGING_DIR}/libreghub.desktop"
   else
     cat >"${STAGING_DIR}/libreghub.desktop" <<'EOF'
@@ -240,7 +252,7 @@ if [[ -n "$SUMS_FILE" ]]; then
     lookup="${entry#*:}"
     verify_checksum "${STAGING_DIR}/${local_bin}" "$SUMS_FILE" "$lookup"
   done
-  printf 'Verified SHA-256 checksums for all binaries.\n'
+  printf 'Verified SHA-256 checksums for all staged files.\n'
 fi
 
 mkdir -p "$BIN_DIR" "$DESKTOP_DIR"
