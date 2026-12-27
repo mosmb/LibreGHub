@@ -1104,6 +1104,11 @@ impl<T: HidTransport> DeviceSession<T> {
                 reason: "ONBOARD_PROFILES (0x8100) writes must use write_onboard_profile to enforce pre-write backup".into(),
             });
         }
+        if feature_id == FeatureId::ADC_MEASUREMENT {
+            return Err(DomainError::ReadOnlyMode {
+                reason: "ADC_MEASUREMENT (0x1F20) writes must use set_auto_power_off to enforce v2+ version gating".into(),
+            });
+        }
         let idx = self.require_writable_feature_index(feature_id)?;
         let packet = HidppPacket::new(
             report_id,
@@ -1150,6 +1155,9 @@ impl<T: HidTransport> DeviceSession<T> {
                 "blocked write to unrecognized feature {feature_id}"
             ));
             return Err(err);
+        }
+        if feature_id == FeatureId::ADC_MEASUREMENT {
+            return Ok(self.require_auto_power_off_entry()?.index);
         }
         self.features.index_of(feature_id).ok_or_else(|| {
             DomainError::UnsupportedFeature(format!("feature {feature_id} not discovered"))

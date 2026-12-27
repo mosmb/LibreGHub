@@ -1385,6 +1385,39 @@ fn control_panel_handles_extended_dpi_lod_eq_auto_off_and_backup_history() {
     assert_eq!(mouse.lod, Some(LiftOffDistance::High));
     assert!(mouse.is_dirty);
 
+    // Reverting syncs independent_xy_enabled and lod back to committed state.
+    mouse
+        .set_dpi(DpiConfig::new(0, vec![DpiStage::new(0, 1600, 1200).unwrap()]).unwrap())
+        .unwrap();
+    mouse.set_independent_xy_enabled(true).unwrap();
+    mouse.revert();
+    assert!(!mouse.independent_xy_enabled);
+    assert_eq!(mouse.lod, Some(LiftOffDistance::Medium));
+
+    // Selecting a slot with asymmetric DPI enables independent_xy_enabled; switching back clears it.
+    let mut asym_slots = mouse_slots();
+    asym_slots[1].dpi =
+        Some(DpiConfig::new(0, vec![DpiStage::new(0, 1200, 800).unwrap()]).unwrap());
+    let mut slot_mouse =
+        ControlPanelState::from_device(&sample_mouse(true), asym_slots, 0, None, None, &theme);
+    slot_mouse.hydrate_extended_dpi(true, true, Some(LiftOffDistance::Medium));
+    assert!(!slot_mouse.independent_xy_enabled);
+    slot_mouse.select_slot(1).unwrap();
+    assert!(slot_mouse.independent_xy_enabled);
+    slot_mouse.select_slot(0).unwrap();
+    assert!(!slot_mouse.independent_xy_enabled);
+
+    // BackupEntryView handles slot == 255 without u8 overflow.
+    let max_slot_backup = ProfileBackup {
+        device_id: "g-pro-x-lightspeed".into(),
+        slot: u8::MAX,
+        captured_at_epoch_secs: 300,
+        profile: OnboardProfile::new(u8::MAX, "Max".into()),
+        raw_payload_hex: "cc".into(),
+    };
+    let max_entry = ui::BackupEntryView::from_backup(&max_slot_backup);
+    assert_eq!(max_entry.summary_label, "Slot 256");
+
     let older = ProfileBackup {
         device_id: "g-pro-x-lightspeed".into(),
         slot: 0,

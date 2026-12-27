@@ -36,7 +36,7 @@ impl BackupEntryView {
             parts.push(format!("{} RGB", backup.profile.lighting.len()));
         }
         let summary_label = if parts.is_empty() {
-            format!("Slot {}", backup.slot + 1)
+            format!("Slot {}", u16::from(backup.slot) + 1)
         } else {
             parts.join(" · ")
         };
