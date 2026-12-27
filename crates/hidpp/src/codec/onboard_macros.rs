@@ -79,14 +79,23 @@ fn validate_macro_sector_bounds(
     desc: OnboardProfilesDescription,
     sector: u16,
 ) -> Result<(), DomainError> {
+    if desc.profile_count == 0 || desc.sector_count == 0 {
+        return Err(DomainError::ReadOnlyMode {
+            reason: "onboard profile/sector counts are zero; refusing macro sector access".into(),
+        });
+    }
     let min_macro_sector = 1u16
         .checked_add(u16::from(desc.profile_count))
-        .ok_or_else(|| DomainError::Validation("onboard macro sector index overflow".into()))?;
+        .ok_or_else(|| DomainError::ReadOnlyMode {
+            reason: "onboard macro sector index overflow".into(),
+        })?;
     if sector < min_macro_sector || sector >= u16::from(desc.sector_count) {
-        return Err(DomainError::Validation(format!(
-            "macro sector {sector} outside safe bounds {min_macro_sector}..{}",
-            desc.sector_count
-        )));
+        return Err(DomainError::ReadOnlyMode {
+            reason: format!(
+                "macro sector {sector} outside safe bounds {min_macro_sector}..{}",
+                desc.sector_count
+            ),
+        });
     }
     Ok(())
 }

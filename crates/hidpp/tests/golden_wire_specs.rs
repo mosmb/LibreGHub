@@ -1656,9 +1656,26 @@ fn onboard_8100_macro_bytecode_exact_opcodes_and_guards() {
         onboard_macros::encode_macro_sector(unsupported_macro_desc, &steps),
         Err(DomainError::ReadOnlyMode { .. })
     ));
-    assert!(onboard_macros::validate_macro_sector_write(desc, 0).is_err());
-    assert!(onboard_macros::validate_macro_sector_write(desc, 5).is_err());
-    assert!(onboard_macros::validate_macro_sector_write(desc, 8).is_err());
+    assert!(matches!(
+        onboard_macros::validate_macro_sector_write(desc, 0),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        onboard_macros::validate_macro_sector_write(desc, 5),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        onboard_macros::validate_macro_sector_write(desc, 8),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    let zero_profiles_desc = OnboardProfilesDescription {
+        profile_count: 0,
+        ..desc
+    };
+    assert!(matches!(
+        onboard_macros::validate_macro_sector_write(zero_profiles_desc, 1),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
     assert!(onboard_macros::validate_macro_sector_write(desc, 6).is_ok());
 
     let oversized = vec![MacroStep::DelayMs(10); 90];

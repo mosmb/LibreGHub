@@ -683,7 +683,7 @@ pub fn decode_profile_sector(
         };
         profile.dpi = DpiConfig::new(active_stage, stages).ok();
     }
-    if raw.len() >= BUTTONS_END {
+    if raw.len() >= BUTTONS_END + 2 {
         let slot_limit = usize::from(desc.button_count).min(MAX_BUTTON_SLOTS);
         for slot in 0..slot_limit {
             let start = BUTTONS_OFFSET + slot * BUTTON_ENTRY_SIZE;
