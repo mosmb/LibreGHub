@@ -163,7 +163,9 @@ cleanup() {
     rm -rf "$TMPDIR_BENCH"
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "$TMPDIR_BENCH/xdg-data" "$TMPDIR_BENCH/xdg-config" "$TMPDIR_BENCH/xdg-state"
 
@@ -240,7 +242,7 @@ if [[ "$OS_TAG" == "macos" ]]; then
   else
     LGHUB_NOTE="not installed"
   fi
-  lghub_ps="$(ps -ax -o rss=,comm= 2>/dev/null | awk 'tolower($2) ~ /lghub/ {count++; sum+=$1} END {printf "%d %d", count+0, sum+0}' || printf '0 0')"
+  lghub_ps="$(ps -ax -o rss=,comm= 2>/dev/null | awk '{rss=$1; $1=""; if (tolower($0) ~ /lghub/) {count++; sum+=rss}} END {printf "%d %d", count+0, sum+0}' || printf '0 0')"
   LGHUB_PROC_COUNT="$(printf '%s' "$lghub_ps" | awk '{print $1}')"
   LGHUB_PROC_RSS_KB="$(printf '%s' "$lghub_ps" | awk '{print $2}')"
 else
@@ -265,7 +267,6 @@ if [[ "$OS_TAG" == "macos" && -x "/usr/bin/time" ]]; then
 fi
 
 BENCH_OS="$OS_TAG" \
-BENCH_UNAME_S="$UNAME_S" \
 BENCH_ARCH="$UNAME_M" \
 BENCH_BIN_APP="$BIN_APP" \
 BENCH_BIN_CLI="$BIN_CLI" \
@@ -561,12 +562,18 @@ if fmt == "json":
     print(json.dumps(result, indent=2))
     sys.exit(0)
 
-daemon_mem_label = (
-    f"{daemon['phys_footprint_mib']:.2f} MiB phys_footprint / {daemon['rss_mib']:.2f} MiB RSS"
-    if daemon["phys_footprint_mib"] is not None
-    else f"{daemon['rss_mib']:.2f} MiB VmRSS"
-    + (f" ({daemon['hwm_mib']:.2f} MiB VmHWM)" if daemon["hwm_mib"] is not None else "")
-)
+rss_label = "RSS" if os_tag == "macos" else "VmRSS"
+if daemon["phys_footprint_mib"] is not None:
+    daemon_mem_label = (
+        f"{daemon['phys_footprint_mib']:.2f} MiB phys_footprint"
+        + (f" / {daemon['rss_mib']:.2f} MiB RSS" if daemon["rss_mib"] is not None else "")
+    )
+else:
+    rss_str = f"{daemon['rss_mib']:.2f} MiB {rss_label}" if daemon["rss_mib"] is not None else "n/a"
+    daemon_mem_label = (
+        rss_str
+        + (f" ({daemon['hwm_mib']:.2f} MiB VmHWM)" if daemon["hwm_mib"] is not None else "")
+    )
 threads_str = (
     f"{daemon['threads']} {'thread' if daemon['threads'] == 1 else 'threads'}"
     if daemon["threads"] is not None
@@ -578,8 +585,13 @@ cli_mem_str = (
     if cli_bench["peak_memory_footprint_mib"] is not None
     else "n/a"
 )
+lghub_disk_str = (
+    f"{lghub['app_disk_mib']:.2f} MiB app"
+    if lghub["app_disk_mib"] is not None
+    else "n/a app size"
+)
 lghub_str = (
-    f"{lghub['app_disk_mib']:.2f} MiB app, {lghub['running_processes']} procs, {lghub['running_rss_mib']:.2f} MiB RSS"
+    f"{lghub_disk_str}, {lghub['running_processes']} procs, {lghub['running_rss_mib']:.2f} MiB RSS"
     if lghub["installed"]
     else lghub["note"]
 )

@@ -51,6 +51,24 @@ function Get-LatencyStats {
     }
 }
 
+function Invoke-NativeCommand {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+    $prevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $FilePath @Arguments 2>$null
+        return @{
+            Output = $output
+            ExitCode = $LASTEXITCODE
+        }
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+}
+
 function Stop-BenchmarkProcess {
     param($Process)
     if ($null -eq $Process) {
@@ -58,8 +76,18 @@ function Stop-BenchmarkProcess {
     }
     try {
         if (-not $Process.HasExited) {
-            Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
-            [void]$Process.WaitForExit(3000)
+            $closed = $false
+            try {
+                $closed = $Process.CloseMainWindow()
+            } catch {
+            }
+            if ($closed) {
+                [void]$Process.WaitForExit(1500)
+            }
+            if (-not $Process.HasExited) {
+                Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+                [void]$Process.WaitForExit(3000)
+            }
         }
     } catch {
     } finally {
@@ -114,7 +142,11 @@ foreach ($required in @($binApp, $binCli, $binProbe)) {
 
 $mode = if ($Live) { "live" } else { "mock" }
 $heavyRuns = [math]::Min($Runs, 5)
-$cliVersion = (& $binCli --version 2>&1 | Out-String).Trim()
+$versionResult = Invoke-NativeCommand -FilePath $binCli -Arguments @("--version")
+if ($versionResult.ExitCode -ne 0) {
+    throw "Failed to read version from $binCli (exit code $($versionResult.ExitCode))."
+}
+$cliVersion = ($versionResult.Output | Out-String).Trim()
 
 $binarySizes = [ordered]@{}
 foreach ($entry in @(
@@ -184,15 +216,14 @@ $cliErrors = 0
 $cliDeviceCount = $null
 for ($i = 0; $i -lt $Runs; $i++) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $output = & $binCli @cliArgs 2>$null
-    $exitCode = $LASTEXITCODE
+    $res = Invoke-NativeCommand -FilePath $binCli -Arguments $cliArgs
     $sw.Stop()
-    if ($exitCode -ne 0) {
+    if ($res.ExitCode -ne 0) {
         $cliErrors++
         continue
     }
     try {
-        $parsed = ($output | Out-String) | ConvertFrom-Json
+        $parsed = ($res.Output | Out-String) | ConvertFrom-Json
         if (-not $parsed.ok) {
             $cliErrors++
             continue
@@ -214,15 +245,14 @@ $probeErrors = 0
 $probeMeta = [ordered]@{}
 for ($i = 0; $i -lt $heavyRuns; $i++) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $output = & $binProbe --self-test --json 2>$null
-    $exitCode = $LASTEXITCODE
+    $res = Invoke-NativeCommand -FilePath $binProbe -Arguments @("--self-test", "--json")
     $sw.Stop()
-    if ($exitCode -ne 0) {
+    if ($res.ExitCode -ne 0) {
         $probeErrors++
         continue
     }
     try {
-        $parsed = ($output | Out-String) | ConvertFrom-Json
+        $parsed = ($res.Output | Out-String) | ConvertFrom-Json
         if (-not $parsed.all_passed) {
             $probeErrors++
             continue
@@ -255,12 +285,11 @@ try {
         $outDir = Join-Path $tempRoot "preview-$i"
         New-Item -ItemType Directory -Path $outDir | Out-Null
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $null = & $binApp --render-preview $outDir 2>$null
-        $exitCode = $LASTEXITCODE
+        $res = Invoke-NativeCommand -FilePath $binApp -Arguments @("--render-preview", $outDir)
         $sw.Stop()
         $pngs = @(Get-ChildItem -LiteralPath $outDir -Filter "*.png" -File -ErrorAction SilentlyContinue)
         $emptyCount = @($pngs | Where-Object { $_.Length -eq 0 }).Count
-        if ($exitCode -ne 0 -or $pngs.Count -eq 0 -or $emptyCount -gt 0) {
+        if ($res.ExitCode -ne 0 -or $pngs.Count -eq 0 -or $emptyCount -gt 0) {
             $renderErrors++
         } else {
             $renderViews = $pngs.Count
@@ -333,10 +362,11 @@ if ($Json) {
     exit 0
 }
 
-$totalLibreDiskMiB = [math]::Round(
-    $binarySizes["libreghub"].mib + $binarySizes["libreghub-cli"].mib + $binarySizes["libreghub-probe"].mib,
-    2
+$totalLibreDiskMiB = ConvertTo-MiB (
+    $binarySizes["libreghub"].bytes + $binarySizes["libreghub-cli"].bytes + $binarySizes["libreghub-probe"].bytes
 )
+$daemonThreadsLabel = if ($daemonIdle.threads -eq 1) { "1 thread" } else { "$($daemonIdle.threads) threads" }
+$guiThreadsLabel = if ($guiIdle.threads -eq 1) { "1 thread" } else { "$($guiIdle.threads) threads" }
 $ghubVerLabel = if ($ghubInstalled -and $ghubVersion) { $ghubVersion } elseif ($ghubInstalled) { "installed" } else { "not installed" }
 $ghubProgramLabel = if ($null -ne $logitechGhub.program_files_mib) { "$($logitechGhub.program_files_mib) MiB" } else { "n/a" }
 $ghubLocalLabel = if ($null -ne $logitechGhub.local_appdata_mib) { "$($logitechGhub.local_appdata_mib) MiB" } else { "n/a" }
@@ -356,8 +386,8 @@ if ($Markdown) {
     Write-Output "| Version | ``$cliVersion`` | ``$ghubVerLabel`` |"
     Write-Output "| Install size (binaries / Program Files) | $totalLibreDiskMiB MiB (app $($binarySizes['libreghub'].mib), cli $($binarySizes['libreghub-cli'].mib), probe $($binarySizes['libreghub-probe'].mib)) | $ghubProgramLabel |"
     Write-Output "| User data directory (``%LOCALAPPDATA%\LGHUB``) | n/a | $ghubLocalLabel |"
-    Write-Output "| Idle daemon memory ($IdleSeconds s) | $($daemonIdle.working_set_mib) MiB WS / $($daemonIdle.private_memory_mib) MiB Private ($($daemonIdle.threads) threads) | $ghubMemLabel |"
-    Write-Output "| Idle GUI memory ($IdleSeconds s) | $($guiIdle.working_set_mib) MiB WS / $($guiIdle.private_memory_mib) MiB Private ($($guiIdle.threads) threads) | $ghubMemLabel |"
+    Write-Output "| Idle daemon memory ($IdleSeconds s) | $($daemonIdle.working_set_mib) MiB WS / $($daemonIdle.private_memory_mib) MiB Private ($daemonThreadsLabel) | $ghubMemLabel |"
+    Write-Output "| Idle GUI memory ($IdleSeconds s) | $($guiIdle.working_set_mib) MiB WS / $($guiIdle.private_memory_mib) MiB Private ($guiThreadsLabel) | $ghubMemLabel |"
     Write-Output "| CLI ``list --json`` latency | $($cliStats.median_ms) ms median (min $($cliStats.min_ms), max $($cliStats.max_ms), n=$Runs, errors=$cliErrors) | n/a |"
     Write-Output "| ``probe --self-test`` latency | $($probeStats.median_ms) ms median (min $($probeStats.min_ms), max $($probeStats.max_ms), n=$heavyRuns, errors=$probeErrors, $($probeMeta.passed_count)/$($probeMeta.total_scenarios) scenarios) | n/a |"
     Write-Output "| ``--render-preview`` latency | $($renderStats.median_ms) ms median (min $($renderStats.min_ms), max $($renderStats.max_ms), n=$heavyRuns, errors=$renderErrors, $renderViews PNGs) | n/a |"
@@ -373,8 +403,8 @@ Write-Output "  libreghub-cli.exe   $($binarySizes['libreghub-cli'].mib) MiB ($(
 Write-Output "  libreghub-probe.exe $($binarySizes['libreghub-probe'].mib) MiB ($($binarySizes['libreghub-probe'].bytes) bytes)"
 Write-Output ""
 Write-Output "Memory (sampled after $IdleSeconds s):"
-Write-Output "  LibreGHub --daemon  $($daemonIdle.working_set_mib) MiB WS / $($daemonIdle.private_memory_mib) MiB Private ($($daemonIdle.threads) threads)"
-Write-Output "  LibreGHub GUI       $($guiIdle.working_set_mib) MiB WS / $($guiIdle.private_memory_mib) MiB Private ($($guiIdle.threads) threads)"
+Write-Output "  LibreGHub --daemon  $($daemonIdle.working_set_mib) MiB WS / $($daemonIdle.private_memory_mib) MiB Private ($daemonThreadsLabel)"
+Write-Output "  LibreGHub GUI       $($guiIdle.working_set_mib) MiB WS / $($guiIdle.private_memory_mib) MiB Private ($guiThreadsLabel)"
 Write-Output "  Logitech G HUB      $ghubMemLabel (version: $ghubVerLabel, Program Files: $ghubProgramLabel, LocalAppData: $ghubLocalLabel)"
 Write-Output ""
 Write-Output "Latencies:"
