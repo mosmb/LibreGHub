@@ -5,10 +5,8 @@ use crate::{DomainError, KeyLedColor, PerKeyLightingFrame};
 /// User-authored named per-key RGB lighting theme (up to 108 unique keys).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomPerKeyTheme {
-    /// Trimmed non-empty theme name (at most [`Self::MAX_NAME_LEN`] bytes).
-    pub name: String,
-    /// Validated, deduplicated per-key color entries (at most [`Self::MAX_KEYS`]).
-    pub entries: Vec<KeyLedColor>,
+    name: String,
+    entries: Vec<KeyLedColor>,
 }
 
 impl CustomPerKeyTheme {
@@ -44,6 +42,18 @@ impl CustomPerKeyTheme {
             name: trimmed.to_string(),
             entries: validated.entries,
         })
+    }
+
+    /// Returns the trimmed, non-empty theme name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the validated, deduplicated per-key color entries.
+    #[must_use]
+    pub fn entries(&self) -> &[KeyLedColor] {
+        &self.entries
     }
 
     /// Converts this theme into a validated [`PerKeyLightingFrame`] at the given brightness (`0..=100`).
