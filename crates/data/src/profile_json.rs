@@ -256,6 +256,10 @@ fn mapping_to_json(mapping: &ButtonMapping) -> JsonValue {
             ("modifiers".into(), JsonValue::Int(i64::from(*modifiers))),
             ("usage".into(), JsonValue::Int(i64::from(*usage))),
         ]),
+        ButtonAction::ConsumerControl(usage) => JsonValue::Object(vec![
+            ("type".into(), JsonValue::String("consumer_control".into())),
+            ("usage".into(), JsonValue::Int(i64::from(*usage))),
+        ]),
         ButtonAction::MacroRef(id) => JsonValue::Object(vec![
             ("type".into(), JsonValue::String("macro_ref".into())),
             ("id".into(), JsonValue::String(id.clone())),
@@ -263,6 +267,19 @@ fn mapping_to_json(mapping: &ButtonMapping) -> JsonValue {
         ButtonAction::DpiCycle => {
             JsonValue::Object(vec![("type".into(), JsonValue::String("dpi_cycle".into()))])
         }
+        ButtonAction::DpiShift => {
+            JsonValue::Object(vec![("type".into(), JsonValue::String("dpi_shift".into()))])
+        }
+        ButtonAction::DpiUp => {
+            JsonValue::Object(vec![("type".into(), JsonValue::String("dpi_up".into()))])
+        }
+        ButtonAction::DpiDown => {
+            JsonValue::Object(vec![("type".into(), JsonValue::String("dpi_down".into()))])
+        }
+        ButtonAction::ProfileCycle => JsonValue::Object(vec![(
+            "type".into(),
+            JsonValue::String("profile_cycle".into()),
+        )]),
     };
     JsonValue::Object(vec![
         (
@@ -291,8 +308,13 @@ fn mapping_from_json(val: &JsonValue) -> Result<ButtonMapping, DomainError> {
             modifiers: req_u8(act, "modifiers")?,
             usage: req_u8(act, "usage")?,
         },
+        "consumer_control" => ButtonAction::ConsumerControl(req_u16(act, "usage")?),
         "macro_ref" => ButtonAction::MacroRef(req_str(act, "id")?.to_string()),
         "dpi_cycle" => ButtonAction::DpiCycle,
+        "dpi_shift" => ButtonAction::DpiShift,
+        "dpi_up" => ButtonAction::DpiUp,
+        "dpi_down" => ButtonAction::DpiDown,
+        "profile_cycle" => ButtonAction::ProfileCycle,
         other => {
             return Err(DomainError::Storage(format!(
                 "unknown button action '{other}'"
@@ -327,6 +349,14 @@ fn macro_to_json(def: &MacroDefinition) -> JsonValue {
                     ("op".into(), JsonValue::String("mouse_up".into())),
                     ("button".into(), JsonValue::Int(i64::from(btn))),
                 ]),
+                MacroStep::ConsumerDown(usage) => JsonValue::Object(vec![
+                    ("op".into(), JsonValue::String("consumer_down".into())),
+                    ("usage".into(), JsonValue::Int(i64::from(usage))),
+                ]),
+                MacroStep::ConsumerUp(usage) => JsonValue::Object(vec![
+                    ("op".into(), JsonValue::String("consumer_up".into())),
+                    ("usage".into(), JsonValue::Int(i64::from(usage))),
+                ]),
             })
             .collect(),
     );
@@ -352,6 +382,8 @@ fn macro_from_json(val: &JsonValue) -> Result<MacroDefinition, DomainError> {
             "delay_ms" => MacroStep::DelayMs(req_u16(item, "ms")?),
             "mouse_down" => MacroStep::MouseDown(req_u8(item, "button")?),
             "mouse_up" => MacroStep::MouseUp(req_u8(item, "button")?),
+            "consumer_down" => MacroStep::ConsumerDown(req_u16(item, "usage")?),
+            "consumer_up" => MacroStep::ConsumerUp(req_u16(item, "usage")?),
             other => {
                 return Err(DomainError::Storage(format!(
                     "unknown macro step '{other}'"

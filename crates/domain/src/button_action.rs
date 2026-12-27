@@ -16,8 +16,18 @@ pub enum ButtonAction {
         /// USB HID keyboard usage code.
         usage: u8,
     },
+    /// Send a USB HID Consumer Control usage (e.g. `0x00CD` Play/Pause, `0x00E2` Mute).
+    ConsumerControl(u16),
     /// Trigger a locally defined macro by identifier.
     MacroRef(String),
     /// Cycle through configured DPI stages.
     DpiCycle,
+    /// Temporarily switch to the shifted DPI stage while held.
+    DpiShift,
+    /// Step up to the next configured DPI stage.
+    DpiUp,
+    /// Step down to the previous configured DPI stage.
+    DpiDown,
+    /// Cycle through configured onboard memory profiles.
+    ProfileCycle,
 }

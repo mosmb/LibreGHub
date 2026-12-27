@@ -1201,5 +1201,7 @@ fn capability_label(cap: DeviceCapability) -> &'static str {
         DeviceCapability::HeadsetSidetone => "headset_sidetone",
         DeviceCapability::HeadsetEqualizer => "headset_equalizer",
         DeviceCapability::HeadsetAutoPowerOff => "headset_auto_power_off",
+        DeviceCapability::GameMode => "game_mode",
+        DeviceCapability::FnInversion => "fn_inversion",
     }
 }
