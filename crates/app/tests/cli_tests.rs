@@ -681,6 +681,8 @@ fn set_keys_parses_presets_bases_and_group_overrides_and_enforces_safety() {
             accent: Some(RgbColor::new(0xFF, 0x3B, 0x5C)),
             brightness: Some(80),
             overrides: Vec::new(),
+            theme: None,
+            save_theme: None,
         }
     );
 
@@ -1023,4 +1025,189 @@ fn executes_backup_restore_and_portable_profile_export_import_cli() {
     assert!(parse_err_json(&cross_dev.stdout).contains("targets device"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn executes_lot_d_button_gamemode_fn_inversion_and_themes_cli() {
+    let parsed_btn = parse_args(&[
+        "--device",
+        "mouse",
+        "set-button",
+        "g5",
+        "key:ctrl+c",
+        "--macro",
+        "key:0x04,delay:50,key-up:0x04",
+        "--sector",
+        "6",
+    ])
+    .expect("parse set-button");
+    match parsed_btn.command {
+        CliCommand::SetButton {
+            control_id,
+            action,
+            macro_steps,
+            macro_sector,
+        } => {
+            assert_eq!(control_id, 0x0056);
+            assert_eq!(
+                action,
+                domain::ButtonAction::KeyCombo {
+                    modifiers: 0x01,
+                    usage: 0x06,
+                }
+            );
+            assert_eq!(macro_sector, Some(6));
+            assert_eq!(macro_steps.as_ref().map(Vec::len), Some(3));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    for invalid in [
+        &["set-button"][..],
+        &["set-button", "g5", "bogus-action"][..],
+        &["set-gamemode"][..],
+        &["set-gamemode", "--disable", "win", "--enable-all"][..],
+        &["set-fn-inversion", "maybe"][..],
+        &["set-keys", "--theme"][..],
+    ] {
+        assert_eq!(
+            run_cli_args(invalid).exit_code,
+            EXIT_USAGE,
+            "expected exit 2 for {invalid:?}"
+        );
+    }
+
+    let btn_out = run_cli_args(&[
+        "--mock",
+        "--device",
+        "mouse",
+        "set-button",
+        "g4",
+        "media:play",
+        "--json",
+    ]);
+    assert_eq!(btn_out.exit_code, EXIT_OK, "{}", btn_out.stdout);
+    let btn_json = parse_ok_json(&btn_out.stdout);
+    assert_eq!(
+        btn_json.get("command").and_then(JsonValue::as_str),
+        Some("set-button")
+    );
+
+    let gm_out = run_cli_args(&[
+        "--mock",
+        "--device",
+        "keyboard",
+        "set-gamemode",
+        "--disable",
+        "win,menu,caps",
+        "--json",
+    ]);
+    assert_eq!(gm_out.exit_code, EXIT_OK, "{}", gm_out.stdout);
+    assert_eq!(
+        parse_ok_json(&gm_out.stdout)
+            .get("enabled")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let gm_reset = run_cli_args(&[
+        "--mock",
+        "--device",
+        "keyboard",
+        "set-gamemode",
+        "--enable-all",
+        "--json",
+    ]);
+    assert_eq!(gm_reset.exit_code, EXIT_OK);
+    assert_eq!(
+        parse_ok_json(&gm_reset.stdout)
+            .get("enabled")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let fn_set = run_cli_args(&[
+        "--mock",
+        "--device",
+        "keyboard",
+        "set-fn-inversion",
+        "on",
+        "--json",
+    ]);
+    assert_eq!(fn_set.exit_code, EXIT_OK);
+    assert_eq!(
+        parse_ok_json(&fn_set.stdout)
+            .get("inverted")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let list_json = parse_ok_json(&run_cli_args(&["--mock", "list", "--json"]).stdout);
+    let devices = list_json
+        .get("devices")
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(
+        devices[1].get("fn_inversion").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let theme_path = std::env::temp_dir().join(format!(
+        "libreghub-cli-lot-d-themes-{}.json",
+        std::process::id()
+    ));
+    let mut backend = MockCliBackend::new_mock();
+    backend.set_per_key_theme_store(data::FilePerKeyThemeStore::new(&theme_path));
+
+    let save_out = execute_cli(
+        &parse_args(&[
+            "--device",
+            "keyboard",
+            "set-keys",
+            "W=#38BDF8",
+            "A=#34D399",
+            "--save-theme",
+            "Raid",
+            "--json",
+        ])
+        .unwrap(),
+        &mut backend,
+    );
+    assert_eq!(save_out.exit_code, EXIT_OK, "{}", save_out.stdout);
+
+    let themes_out = execute_cli(
+        &parse_args(&["list-themes", "--json"]).unwrap(),
+        &mut backend,
+    );
+    assert_eq!(themes_out.exit_code, EXIT_OK);
+    assert!(themes_out.stdout.contains("Raid"));
+
+    let load_out = execute_cli(
+        &parse_args(&[
+            "--device", "keyboard", "set-keys", "--theme", "raid", "--json",
+        ])
+        .unwrap(),
+        &mut backend,
+    );
+    assert_eq!(load_out.exit_code, EXIT_OK, "{}", load_out.stdout);
+    assert_eq!(
+        parse_ok_json(&load_out.stdout)
+            .get("key_count")
+            .and_then(JsonValue::as_i64),
+        Some(2)
+    );
+    let _ = std::fs::remove_file(&theme_path);
+
+    let mut ro_kb =
+        MockCliBackend::from_sessions("mock", vec![DeviceSession::new(read_only_mock_keyboard())]);
+    ro_kb.clear_recorded_requests(0);
+    for argv in [
+        &["set-gamemode", "--disable", "win", "--json"][..],
+        &["set-fn-inversion", "on", "--json"][..],
+        &["set-button", "g5", "dpi-shift", "--json"][..],
+    ] {
+        let out = execute_cli(&parse_args(argv).unwrap(), &mut ro_kb);
+        assert_eq!(out.exit_code, EXIT_RUNTIME, "expected exit 1 for {argv:?}");
+        assert_eq!(ro_kb.recorded_requests(0).unwrap().len(), 0);
+    }
 }

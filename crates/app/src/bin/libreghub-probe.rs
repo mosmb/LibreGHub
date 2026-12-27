@@ -11,8 +11,8 @@ use data::{serialize_json, JsonValue};
 use domain::{HeadsetEqConfig, PollingRate, SidetoneLevel};
 use hid_windows::{redact_sensitive_text, sanitize_device_label, NativeHidTransport};
 use hidpp::{
-    codec::auto_power_off::MIN_AUTO_POWER_OFF_VERSION, DeviceSession, FeatureId,
-    FeatureSafetyPolicy, HidTransport, MockTransport,
+    codec::{auto_power_off::MIN_AUTO_POWER_OFF_VERSION, disable_keys::GameModeCapabilities},
+    DeviceSession, FeatureId, FeatureSafetyPolicy, HidTransport, MockTransport,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +53,23 @@ struct ProbeHeadsetEq {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeGameMode {
+    mode: String,
+    supported_mask_hex: Option<String>,
+    max_disabled: Option<u8>,
+    disabled_mask_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeFnInversion {
+    feature_id: String,
+    inverted: bool,
+    default_inverted: Option<bool>,
+    host_index: Option<u8>,
+    capabilities_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbeDevice {
     name: String,
     device_kind: String,
@@ -78,6 +95,8 @@ struct ProbeDevice {
     sidetone_percent: Option<u8>,
     headset_eq: Option<ProbeHeadsetEq>,
     auto_power_off_minutes: Option<u8>,
+    game_mode: Option<ProbeGameMode>,
+    fn_inversion: Option<ProbeFnInversion>,
     read_only_mode: bool,
     read_only_reason: Option<String>,
     features: Vec<ProbeFeature>,
@@ -158,7 +177,7 @@ fn print_help() {
     println!();
     println!("FLAGS:");
     println!("  --mock       Inspect the 3 built-in mock devices instead of live USB HID.");
-    println!("  --self-test  Run all 16 raw-wire virtual HID bus self-validation scenarios.");
+    println!("  --self-test  Run all 18 raw-wire virtual HID bus self-validation scenarios.");
     println!("  --json       Emit shareable JSON with serial numbers and usernames omitted.");
     println!("  --help       Show this help message.");
 }
@@ -390,6 +409,30 @@ fn probe_session_in_place<T: HidTransport>(
                 .features()
                 .get(FeatureId::ADC_MEASUREMENT)
                 .is_some_and(|e| e.version >= MIN_AUTO_POWER_OFF_VERSION);
+            let has_game_mode = session
+                .features()
+                .index_of(FeatureId::DISABLE_KEYS_BY_USAGE)
+                .is_some()
+                || session
+                    .features()
+                    .index_of(FeatureId::DISABLE_KEYS)
+                    .is_some();
+            let fn_inversion_fid = session
+                .features()
+                .index_of(FeatureId::FN_INVERSION_MULTI_HOST)
+                .map(|_| FeatureId::FN_INVERSION_MULTI_HOST)
+                .or_else(|| {
+                    session
+                        .features()
+                        .index_of(FeatureId::NEW_FN_INVERSION)
+                        .map(|_| FeatureId::NEW_FN_INVERSION)
+                })
+                .or_else(|| {
+                    session
+                        .features()
+                        .index_of(FeatureId::FN_INVERSION)
+                        .map(|_| FeatureId::FN_INVERSION)
+                });
 
             let identified = session.identify_device();
             let name = sanitize_device_label(&identified.name);
@@ -511,6 +554,45 @@ fn probe_session_in_place<T: HidTransport>(
             } else {
                 None
             };
+            let game_mode = if has_game_mode {
+                session
+                    .read_game_mode_capabilities()
+                    .ok()
+                    .map(|caps| match caps {
+                        GameModeCapabilities::Mask(mask) => {
+                            let active = session
+                                .read_game_mode()
+                                .ok()
+                                .map(|cfg| format!("0x{:02X}", cfg.disabled_mask()));
+                            ProbeGameMode {
+                                mode: "mask".to_string(),
+                                supported_mask_hex: Some(format!("0x{mask:02X}")),
+                                max_disabled: None,
+                                disabled_mask_hex: active,
+                            }
+                        }
+                        GameModeCapabilities::ByUsage { max_disabled } => ProbeGameMode {
+                            mode: "by_usage".to_string(),
+                            supported_mask_hex: None,
+                            max_disabled: Some(max_disabled),
+                            disabled_mask_hex: None,
+                        },
+                    })
+            } else {
+                None
+            };
+            let fn_inversion = fn_inversion_fid.and_then(|fid| {
+                session
+                    .read_fn_inversion(None)
+                    .ok()
+                    .map(|state| ProbeFnInversion {
+                        feature_id: fid.to_string(),
+                        inverted: state.inverted,
+                        default_inverted: state.default_inverted,
+                        host_index: state.host_index,
+                        capabilities_hex: state.capabilities.map(|c| format!("0x{c:02X}")),
+                    })
+            });
 
             let protocol_version = session
                 .protocol_version()
@@ -541,6 +623,8 @@ fn probe_session_in_place<T: HidTransport>(
                 sidetone_percent,
                 headset_eq,
                 auto_power_off_minutes,
+                game_mode,
+                fn_inversion,
                 read_only_mode: session.is_read_only(),
                 read_only_reason: session.read_only_reason().map(redact_sensitive_text),
                 features,
@@ -572,6 +656,8 @@ fn probe_session_in_place<T: HidTransport>(
             sidetone_percent: None,
             headset_eq: None,
             auto_power_off_minutes: None,
+            game_mode: None,
+            fn_inversion: None,
             read_only_mode: true,
             read_only_reason: session.read_only_reason().map(redact_sensitive_text),
             features: Vec::new(),
@@ -691,6 +777,29 @@ fn format_text_report(report: &ProbeReport) -> String {
             } else {
                 out.push_str(&format!("  auto_off:  {mins} min\n"));
             }
+        }
+        if let Some(gm) = &dev.game_mode {
+            match gm.mode.as_str() {
+                "mask" => {
+                    let caps = gm.supported_mask_hex.as_deref().unwrap_or("n/a");
+                    let active = gm.disabled_mask_hex.as_deref().unwrap_or("n/a");
+                    out.push_str(&format!(
+                        "  game_mode: 0x4521 mask caps={caps} active={active}\n"
+                    ));
+                }
+                _ => {
+                    let max_d = gm.max_disabled.unwrap_or(0);
+                    out.push_str(&format!(
+                        "  game_mode: 0x4522 by_usage max_disabled={max_d}\n"
+                    ));
+                }
+            }
+        }
+        if let Some(fn_inv) = &dev.fn_inversion {
+            out.push_str(&format!(
+                "  fn_lock:   {} inverted={}\n",
+                fn_inv.feature_id, fn_inv.inverted
+            ));
         }
         if let Some(reason) = &dev.read_only_reason {
             out.push_str(&format!("  safety:    read-only ({reason})\n"));
@@ -913,6 +1022,43 @@ fn format_json_report(report: &ProbeReport) -> String {
                     dev.auto_power_off_minutes
                         .map_or(JsonValue::Null, |v| JsonValue::Int(i64::from(v))),
                 ),
+                (
+                    "game_mode".into(),
+                    dev.game_mode.as_ref().map_or(JsonValue::Null, |gm| {
+                        JsonValue::Object(vec![
+                            ("mode".into(), JsonValue::String(gm.mode.clone())),
+                            ("supported_mask_hex".into(), opt_str(&gm.supported_mask_hex)),
+                            (
+                                "max_disabled".into(),
+                                gm.max_disabled
+                                    .map_or(JsonValue::Null, |v| JsonValue::Int(i64::from(v))),
+                            ),
+                            ("disabled_mask_hex".into(), opt_str(&gm.disabled_mask_hex)),
+                        ])
+                    }),
+                ),
+                (
+                    "fn_inversion".into(),
+                    dev.fn_inversion.as_ref().map_or(JsonValue::Null, |fi| {
+                        JsonValue::Object(vec![
+                            (
+                                "feature_id".into(),
+                                JsonValue::String(fi.feature_id.clone()),
+                            ),
+                            ("inverted".into(), JsonValue::Bool(fi.inverted)),
+                            (
+                                "default_inverted".into(),
+                                fi.default_inverted.map_or(JsonValue::Null, JsonValue::Bool),
+                            ),
+                            (
+                                "host_index".into(),
+                                fi.host_index
+                                    .map_or(JsonValue::Null, |v| JsonValue::Int(i64::from(v))),
+                            ),
+                            ("capabilities_hex".into(), opt_str(&fi.capabilities_hex)),
+                        ])
+                    }),
+                ),
                 ("read_only_mode".into(), JsonValue::Bool(dev.read_only_mode)),
                 ("read_only_reason".into(), opt_str(&dev.read_only_reason)),
                 ("error".into(), opt_str(&dev.error)),
@@ -972,6 +1118,11 @@ mod tests {
                 | (FeatureId::ONBOARD_PROFILES, 0x00 | 0x02 | 0x04)
                 | (FeatureId::SIDETONE, 0x00)
                 | (FeatureId::EQUALIZER, 0x00..=0x02)
+                | (FeatureId::DISABLE_KEYS, 0x00 | 0x01)
+                | (FeatureId::DISABLE_KEYS_BY_USAGE, 0x00)
+                | (FeatureId::FN_INVERSION, 0x00)
+                | (FeatureId::NEW_FN_INVERSION, 0x00)
+                | (FeatureId::FN_INVERSION_MULTI_HOST, 0x00)
         )
     }
 
@@ -1047,6 +1198,18 @@ mod tests {
                 .and_then(JsonValue::as_bool),
             Some(false)
         );
+        assert_eq!(
+            kb.get("game_mode")
+                .and_then(|v| v.get("mode"))
+                .and_then(JsonValue::as_str),
+            Some("by_usage")
+        );
+        assert_eq!(
+            kb.get("fn_inversion")
+                .and_then(|v| v.get("feature_id"))
+                .and_then(JsonValue::as_str),
+            Some("0x40A3")
+        );
 
         let hs = &devices[2];
         assert_eq!(
@@ -1119,14 +1282,14 @@ mod tests {
         );
         assert_eq!(
             parsed.get("total_scenarios").and_then(JsonValue::as_i64),
-            Some(16)
+            Some(18)
         );
         assert_eq!(
             parsed
                 .get("scenarios")
                 .and_then(JsonValue::as_array)
                 .map(<[JsonValue]>::len),
-            Some(16)
+            Some(18)
         );
     }
 }
