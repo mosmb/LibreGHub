@@ -953,6 +953,9 @@ pub const LOGITECH_USB_VID: u32 = 0x046D;
 
 const SWAY_IPC_MAGIC: &[u8; 6] = b"i3-ipc";
 const SWAY_IPC_TYPE_GET_TREE: u32 = 4;
+const SWAY_IPC_HEADER_LEN: usize = 14;
+/// Maximum Sway/i3 IPC `GET_TREE` reply payload size accepted (1 MiB).
+pub const MAX_SWAY_TREE_BYTES: usize = 1_048_576;
 const MINI_JSON_MAX_DEPTH: usize = 64;
 
 /// Builds a deterministic signature for attached Logitech (`0x046D`) `/sys/class/hidraw` devices.
@@ -1012,22 +1015,47 @@ pub fn encode_sway_ipc_get_tree() -> [u8; 14] {
     buf
 }
 
-/// Validates a Sway/i3 IPC reply frame and returns its JSON payload slice.
-#[must_use]
-pub fn decode_sway_ipc_reply(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.len() < 14 || &bytes[..6] != SWAY_IPC_MAGIC {
+fn parse_sway_ipc_header(header: &[u8; SWAY_IPC_HEADER_LEN]) -> Option<usize> {
+    if &header[..6] != SWAY_IPC_MAGIC {
         return None;
     }
-    let len = usize::try_from(u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]])).ok()?;
-    let msg_type = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
+    let len = usize::try_from(u32::from_le_bytes([
+        header[6], header[7], header[8], header[9],
+    ]))
+    .ok()?;
+    let msg_type = u32::from_le_bytes([header[10], header[11], header[12], header[13]]);
     if msg_type != SWAY_IPC_TYPE_GET_TREE {
         return None;
     }
-    let end = 14usize.checked_add(len)?;
+    Some(len)
+}
+
+/// Validates a Sway/i3 IPC reply frame and returns its JSON payload slice.
+#[must_use]
+pub fn decode_sway_ipc_reply(bytes: &[u8]) -> Option<&[u8]> {
+    let header: &[u8; SWAY_IPC_HEADER_LEN] = bytes.get(..SWAY_IPC_HEADER_LEN)?.try_into().ok()?;
+    let len = parse_sway_ipc_header(header)?;
+    let end = SWAY_IPC_HEADER_LEN.checked_add(len)?;
     if bytes.len() < end {
         return None;
     }
-    Some(&bytes[14..end])
+    Some(&bytes[SWAY_IPC_HEADER_LEN..end])
+}
+
+/// Reads exactly one framed Sway/i3 IPC `GET_TREE` reply without waiting for socket EOF.
+pub fn read_sway_ipc_reply(
+    reader: &mut impl std::io::Read,
+    max_payload_bytes: usize,
+) -> Option<Vec<u8>> {
+    let mut header = [0u8; SWAY_IPC_HEADER_LEN];
+    reader.read_exact(&mut header).ok()?;
+    let payload_len = parse_sway_ipc_header(&header)?;
+    if payload_len > max_payload_bytes {
+        return None;
+    }
+    let mut payload = vec![0u8; payload_len];
+    reader.read_exact(&mut payload).ok()?;
+    Some(payload)
 }
 
 /// Extracts the normalized foreground application name from Hyprland `j/activewindow` JSON.
@@ -1340,16 +1368,16 @@ mod runtime {
     use std::time::{Duration, Instant};
 
     use super::{
-        compute_hidraw_topology_signature, decode_sway_ipc_reply, encode_change_property,
-        encode_create_gc, encode_create_window, encode_destroy_window, encode_free_gc,
-        encode_get_property, encode_intern_atom, encode_map_window, encode_put_image_chunks,
-        encode_setup_request, encode_sway_ipc_get_tree, encode_unmap_window,
-        encode_wm_normal_hints_min_size, pack_bgra_cropped, parse_display,
-        parse_hyprland_active_window_json, parse_proc_statm_rss_mb, parse_proc_status_vmrss_mb,
-        parse_setup_reply_body, parse_sway_tree_focused_app, parse_xauthority, pop_matching_reply,
+        compute_hidraw_topology_signature, encode_change_property, encode_create_gc,
+        encode_create_window, encode_destroy_window, encode_free_gc, encode_get_property,
+        encode_intern_atom, encode_map_window, encode_put_image_chunks, encode_setup_request,
+        encode_sway_ipc_get_tree, encode_unmap_window, encode_wm_normal_hints_min_size,
+        pack_bgra_cropped, parse_display, parse_hyprland_active_window_json,
+        parse_proc_statm_rss_mb, parse_proc_status_vmrss_mb, parse_setup_reply_body,
+        parse_sway_tree_focused_app, parse_xauthority, pop_matching_reply, read_sway_ipc_reply,
         select_mit_magic_cookie, try_take_packet, x11_keycode_to_vk, DisplayTarget, X11Event,
         X11Packet, X11Reply, X11SetupInfo, XidAllocator, ATOM_ATOM, ATOM_CARDINAL, ATOM_STRING,
-        ATOM_WINDOW, ATOM_WM_NAME,
+        ATOM_WINDOW, ATOM_WM_NAME, MAX_SWAY_TREE_BYTES,
     };
     use crate::text_raster::rasterize_text_commands;
     use crate::tray_badge::normalize_process_basename;
@@ -1365,7 +1393,6 @@ mod runtime {
     const BATTERY_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
     const WAYLAND_IPC_TIMEOUT: Duration = Duration::from_millis(200);
     const MAX_HYPRLAND_REPLY_BYTES: u64 = 65_536;
-    const MAX_SWAY_TREE_BYTES: u64 = 1_048_576;
 
     enum X11Stream {
         Unix(UnixStream),
@@ -1743,13 +1770,8 @@ mod runtime {
         let _ = stream.set_write_timeout(Some(WAYLAND_IPC_TIMEOUT));
         let req = encode_sway_ipc_get_tree();
         stream.write_all(&req).ok()?;
-        let mut raw = Vec::new();
-        stream
-            .take(MAX_SWAY_TREE_BYTES + 14)
-            .read_to_end(&mut raw)
-            .ok()?;
-        let payload = decode_sway_ipc_reply(&raw)?;
-        let json = std::str::from_utf8(payload).ok()?;
+        let payload = read_sway_ipc_reply(&mut stream, MAX_SWAY_TREE_BYTES)?;
+        let json = std::str::from_utf8(&payload).ok()?;
         parse_sway_tree_focused_app(json)
     }
 

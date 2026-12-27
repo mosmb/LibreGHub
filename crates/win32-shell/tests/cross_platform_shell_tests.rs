@@ -10,9 +10,10 @@ use win32_shell::linux_x11::{
     encode_wm_normal_hints_min_size, pack_bgra_cropped, parse_display,
     parse_hyprland_active_window_json, parse_proc_statm_rss_mb, parse_proc_status_vmrss_mb,
     parse_setup_reply_body, parse_sway_tree_focused_app, parse_xauthority, pop_matching_reply,
-    select_mit_magic_cookie, try_take_packet, x11_keycode_to_vk, DisplayTarget, X11Event,
-    X11Packet, XidAllocator, ATOM_ATOM, ATOM_CARDINAL, ATOM_WM_NORMAL_HINTS, ATOM_WM_SIZE_HINTS,
-    XAUTH_FAMILY_LOCAL, XAUTH_FAMILY_WILD, XAUTH_MIT_MAGIC_COOKIE,
+    read_sway_ipc_reply, select_mit_magic_cookie, try_take_packet, x11_keycode_to_vk,
+    DisplayTarget, X11Event, X11Packet, XidAllocator, ATOM_ATOM, ATOM_CARDINAL,
+    ATOM_WM_NORMAL_HINTS, ATOM_WM_SIZE_HINTS, MAX_SWAY_TREE_BYTES, XAUTH_FAMILY_LOCAL,
+    XAUTH_FAMILY_WILD, XAUTH_MIT_MAGIC_COOKIE,
 };
 use win32_shell::login_startup::{
     escape_desktop_exec_arg, is_valid_desktop_entry, is_valid_launch_agent_plist,
@@ -679,6 +680,53 @@ fn wayland_hyprland_and_sway_ipc_parsers() {
     assert_eq!(decode_sway_ipc_reply(&wrong_type), None);
     assert_eq!(decode_sway_ipc_reply(&frame[..10]), None);
     assert_eq!(decode_sway_ipc_reply(b"not-ipc-frame-00"), None);
+
+    let mut cursor = std::io::Cursor::new(&frame);
+    let read_payload = read_sway_ipc_reply(&mut cursor, MAX_SWAY_TREE_BYTES).expect("framed read");
+    assert_eq!(read_payload, sway_json.as_bytes());
+    assert_eq!(
+        read_sway_ipc_reply(&mut std::io::Cursor::new(&frame), sway_json.len() - 1),
+        None
+    );
+    assert_eq!(
+        read_sway_ipc_reply(&mut std::io::Cursor::new(&wrong_type), MAX_SWAY_TREE_BYTES),
+        None
+    );
+    assert_eq!(
+        read_sway_ipc_reply(
+            &mut std::io::Cursor::new(&frame[..frame.len() - 1]),
+            MAX_SWAY_TREE_BYTES
+        ),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sway_ipc_framed_reader_returns_without_eof() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let (mut client, mut server) = UnixStream::pair().expect("unix stream pair");
+    client
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("set read timeout");
+
+    let body = br#"{"nodes":[{"focused":true,"app_id":"Firefox"}]}"#;
+    let mut frame = Vec::from(&b"i3-ipc"[..]);
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&4u32.to_le_bytes());
+    frame.extend_from_slice(body);
+    server.write_all(&frame).expect("write framed reply");
+
+    let payload = read_sway_ipc_reply(&mut client, MAX_SWAY_TREE_BYTES)
+        .expect("must return immediately without waiting for EOF");
+    assert_eq!(
+        parse_sway_tree_focused_app(std::str::from_utf8(&payload).unwrap()),
+        Some("firefox".to_string())
+    );
+    drop(server);
 }
 
 #[test]
@@ -689,6 +737,8 @@ fn daemon_startup_generators_render_systemd_and_launch_agent() {
     assert!(unit.contains("ExecStart=\"/opt/Libre GHub/libreghub%%1\" --daemon"));
     assert!(unit.contains("Restart=on-failure"));
     assert!(unit.contains("WantedBy=default.target"));
+    let dollar_unit = render_linux_systemd_daemon_unit("/opt/$HOME/libreghub").unwrap();
+    assert!(dollar_unit.contains("ExecStart=\"/opt/$$HOME/libreghub\" --daemon"));
     assert!(render_linux_systemd_daemon_unit("relative/libreghub").is_err());
     assert!(render_linux_systemd_daemon_unit("/opt/bad\nbin").is_err());
 

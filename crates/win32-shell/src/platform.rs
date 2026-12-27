@@ -203,6 +203,10 @@ pub fn query_foreground_process_name() -> Option<String> {
 /// Returns a deterministic snapshot signature of attached Logitech USB HID devices.
 #[must_use]
 pub fn query_usb_topology_signature() -> Option<String> {
+    #[cfg(windows)]
+    {
+        crate::win32_gui::query_win32_hid_topology_signature()
+    }
     #[cfg(target_os = "macos")]
     {
         crate::macos_cocoa::query_macos_hid_topology_signature()
@@ -211,7 +215,7 @@ pub fn query_usb_topology_signature() -> Option<String> {
     {
         crate::linux_x11::query_linux_hid_topology_signature()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         None
     }
