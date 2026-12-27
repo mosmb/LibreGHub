@@ -2,9 +2,10 @@
 
 use domain::{
     AutoPowerOffTimeout, ButtonAction, ButtonMapping, DeviceCapability, DomainError, DpiConfig,
-    DpiStage, HeadsetEqConfig, HeadsetEqInfo, HeadsetEqPreset, KeyLedColor, LiftOffDistance,
-    LightingConfig, LightingEffect, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame,
-    PerKeyPreset, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UsbId,
+    DpiStage, GameModeConfig, HeadsetEqConfig, HeadsetEqInfo, HeadsetEqPreset, KeyLedColor,
+    LiftOffDistance, LightingConfig, LightingEffect, MacroStep, OnboardBackupStore, OnboardProfile,
+    PerKeyLightingFrame, PerKeyPreset, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UsbId,
+    GAME_MODE_CAPS_LOCK, GAME_MODE_WINDOWS,
 };
 use hidpp::{
     DeviceCatalog, DeviceSession, FeatureId, FeatureSafetyPolicy, HidppPacket, MockTransport,
@@ -974,4 +975,150 @@ fn extended_dpi_2202_lod_and_independent_xy_session_flow() {
             .capabilities
             .contains(&DeviceCapability::HeadsetAutoPowerOff));
     }
+}
+
+#[test]
+fn lot_d_game_mode_4522_4521_fn_inversion_and_macro_session_safety() {
+    for fid in [
+        FeatureId::FN_INVERSION,
+        FeatureId::NEW_FN_INVERSION,
+        FeatureId::FN_INVERSION_MULTI_HOST,
+        FeatureId::DISABLE_KEYS,
+        FeatureId::DISABLE_KEYS_BY_USAGE,
+    ] {
+        assert!(FeatureSafetyPolicy::is_readable(fid));
+        assert!(FeatureSafetyPolicy::is_writable(fid));
+    }
+
+    let mut kb = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
+    kb.discover().unwrap();
+    let info = kb.identify_device();
+    assert!(info.capabilities.contains(&DeviceCapability::GameMode));
+    assert!(info.capabilities.contains(&DeviceCapability::FnInversion));
+
+    assert!(matches!(
+        kb.read_game_mode(),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    let gm_idx = kb
+        .features()
+        .index_of(FeatureId::DISABLE_KEYS_BY_USAGE)
+        .unwrap();
+    kb.transport_mut().clear_recorded_requests();
+    let gm = GameModeConfig::from_usages(vec![0xE3, 0xE7, 0x39]).unwrap();
+    kb.set_game_mode(&gm).unwrap();
+    let txs = kb.transport().recorded_requests();
+    assert_eq!(txs[0].feature_index(), gm_idx);
+    assert_eq!(txs[0].function_id(), 0x00);
+    assert_eq!(txs[1].function_id(), 0x03);
+    assert_eq!(txs[2].function_id(), 0x01);
+    assert_eq!(
+        kb.transport().state().disabled_key_usages,
+        vec![0xE3, 0xE7, 0x39]
+    );
+
+    kb.transport_mut().clear_recorded_requests();
+    kb.set_game_mode(&GameModeConfig::off()).unwrap();
+    assert!(kb.transport().state().disabled_key_usages.is_empty());
+    assert!(kb
+        .transport()
+        .recorded_requests()
+        .iter()
+        .all(|p| p.function_id() != 0x01));
+
+    let fn_state = kb.read_fn_inversion(None).unwrap();
+    assert!(!fn_state.inverted);
+    assert_eq!(fn_state.host_index, Some(0));
+    kb.set_fn_inversion(true, Some(1)).unwrap();
+    let after_fn = kb.read_fn_inversion(Some(1)).unwrap();
+    assert!(after_fn.inverted);
+    assert_eq!(after_fn.host_index, Some(1));
+
+    let mut mask_mock = MockTransport::g915_x_lightspeed_tkl();
+    mask_mock.state_mut().features.retain(|&f| {
+        f != FeatureId::DISABLE_KEYS_BY_USAGE && f != FeatureId::FN_INVERSION_MULTI_HOST
+    });
+    mask_mock.state_mut().features.push(FeatureId::DISABLE_KEYS);
+    mask_mock
+        .state_mut()
+        .features
+        .push(FeatureId::NEW_FN_INVERSION);
+    mask_mock.state_mut().disable_keys_mask_caps = GAME_MODE_WINDOWS;
+    let mut mask_kb = DeviceSession::new(mask_mock);
+    mask_kb.discover().unwrap();
+    assert!(matches!(
+        mask_kb.set_game_mode(&GameModeConfig::from_mask(GAME_MODE_CAPS_LOCK).unwrap()),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    mask_kb
+        .set_game_mode(&GameModeConfig::from_mask(GAME_MODE_WINDOWS).unwrap())
+        .unwrap();
+    assert_eq!(
+        mask_kb.read_game_mode().unwrap().disabled_mask(),
+        GAME_MODE_WINDOWS
+    );
+    mask_kb.set_fn_inversion(true, None).unwrap();
+    assert!(mask_kb.read_fn_inversion(None).unwrap().inverted);
+
+    let mut ro_mock = MockTransport::g915_x_lightspeed_tkl();
+    ro_mock.state_mut().info.read_only_reason = Some("locked".into());
+    let mut ro = DeviceSession::new(ro_mock);
+    ro.discover().unwrap();
+    ro.transport_mut().clear_recorded_requests();
+    let mut backups = RecordingBackupStore::default();
+    assert!(matches!(
+        ro.set_game_mode(&GameModeConfig::windows_key_locked()),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        ro.set_fn_inversion(true, None),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        ro.write_onboard_macro_sector(4, &[MacroStep::KeyDown(0x04)], &mut backups, 1),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(ro.transport().recorded_requests().is_empty());
+
+    let mut mouse = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+    mouse.discover().unwrap();
+    let macro_steps = vec![
+        MacroStep::KeyDown(0x1E),
+        MacroStep::DelayMs(25),
+        MacroStep::KeyUp(0x1E),
+        MacroStep::ConsumerDown(0x00CD),
+        MacroStep::ConsumerUp(0x00CD),
+    ];
+    let backup = mouse
+        .write_onboard_macro_sector(6, &macro_steps, &mut backups, 100)
+        .unwrap();
+    assert_eq!(backup.slot, 6);
+    assert_eq!(backups.backups.len(), 1);
+    assert_eq!(mouse.read_onboard_macro(6).unwrap(), macro_steps);
+
+    mouse
+        .transport_mut()
+        .state_mut()
+        .onboard_sectors
+        .insert(7, vec![0xFFu8; 256]);
+    mouse
+        .write_onboard_macro_sector(7, &[MacroStep::DelayMs(5)], &mut backups, 101)
+        .unwrap();
+    assert_eq!(
+        mouse.read_onboard_macro(7).unwrap(),
+        vec![MacroStep::DelayMs(5)]
+    );
+
+    let mut corrupt = vec![0x12u8; 256];
+    corrupt[254] = 0x00;
+    corrupt[255] = 0x00;
+    mouse
+        .transport_mut()
+        .state_mut()
+        .onboard_sectors
+        .insert(7, corrupt);
+    assert!(matches!(
+        mouse.write_onboard_macro_sector(7, &[MacroStep::DelayMs(10)], &mut backups, 102),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
 }

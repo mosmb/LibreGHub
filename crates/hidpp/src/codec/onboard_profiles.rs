@@ -1,6 +1,8 @@
 //! `OnboardProfiles` (`0x8100`) sector-based flash protocol codec with CRC-16/CCITT-FALSE.
 
-use domain::{DomainError, DpiConfig, DpiStage, OnboardProfile, PollingRate};
+use domain::{
+    ButtonAction, ButtonMapping, DomainError, DpiConfig, DpiStage, OnboardProfile, PollingRate,
+};
 
 use crate::packet::DEFAULT_SOFTWARE_ID;
 use crate::{HidppPacket, ReportId};
@@ -18,6 +20,242 @@ pub const MIN_WRITABLE_SECTOR_SIZE: u16 = 256;
 pub const MAX_SECTOR_SIZE: u16 = 4096;
 /// Minimum sector size allowed for chunked `memoryRead` requests.
 pub const MIN_READ_SECTOR_SIZE: u16 = 16;
+
+/// Byte offset of the 16-entry button binding table in G900/G502X profile sectors.
+pub const BUTTONS_OFFSET: usize = 32;
+/// Byte width of a single onboard button binding entry.
+pub const BUTTON_ENTRY_SIZE: usize = 4;
+/// Maximum button binding slots encoded inside `32..96`.
+pub const MAX_BUTTON_SLOTS: usize = 16;
+/// Exclusive end offset of the 16-entry button binding table.
+pub const BUTTONS_END: usize = BUTTONS_OFFSET + BUTTON_ENTRY_SIZE * MAX_BUTTON_SLOTS;
+
+/// Special function code: next DPI stage.
+pub const SPECIAL_NEXT_DPI: u8 = 0x03;
+/// Special function code: previous DPI stage.
+pub const SPECIAL_PREV_DPI: u8 = 0x04;
+/// Special function code: cycle DPI stages.
+pub const SPECIAL_CYCLE_DPI: u8 = 0x05;
+/// Special function code: default DPI stage.
+pub const SPECIAL_DEFAULT_DPI: u8 = 0x06;
+/// Special function code: DPI shift while held.
+pub const SPECIAL_DPI_SHIFT: u8 = 0x07;
+/// Special function code: next onboard profile.
+pub const SPECIAL_NEXT_PROFILE: u8 = 0x08;
+/// Special function code: previous onboard profile.
+pub const SPECIAL_PREV_PROFILE: u8 = 0x09;
+/// Special function code: cycle onboard profiles.
+pub const SPECIAL_CYCLE_PROFILE: u8 = 0x0A;
+/// Special function code: G-Shift layer.
+pub const SPECIAL_G_SHIFT: u8 = 0x0B;
+
+/// Verified 4-byte button binding entry stored at sector offsets `32..96` (`0x8100`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnboardButtonBinding {
+    /// Mouse button bitmask `[0x80, 0x01, bitmask_hi, bitmask_lo]`.
+    MouseButton(u16),
+    /// Keyboard modifier + HID usage `[0x80, 0x02, modifiers, usage]`.
+    KeyCombo {
+        /// Modifier bitmask (`0x01` Ctrl, `0x02` Shift, `0x04` Alt, `0x08` Meta).
+        modifiers: u8,
+        /// USB HID Usage Page `0x07` keycode.
+        usage: u8,
+    },
+    /// Consumer/Media control usage `[0x80, 0x03, usage_hi, usage_lo]`.
+    ConsumerControl(u16),
+    /// Special Logitech function `[0x90, special_code, 0x00, profile]`.
+    Special {
+        /// Special code (`0x03..=0x0B`).
+        code: u8,
+        /// Target profile byte (`0x00` when unused).
+        profile: u8,
+    },
+    /// Onboard macro pointer `[0x00, page, 0x00, offset]`.
+    MacroPointer {
+        /// Macro sector page byte.
+        page: u8,
+        /// Byte offset inside the macro page.
+        offset: u8,
+    },
+    /// Disabled control `[0xFF, 0x00, 0x00, 0x00]`.
+    Disabled,
+}
+
+/// Encodes an [`OnboardButtonBinding`] into its exact 4-byte `0x8100` wire representation.
+pub fn encode_button_binding(binding: OnboardButtonBinding) -> Result<[u8; 4], DomainError> {
+    match binding {
+        OnboardButtonBinding::MouseButton(mask) => {
+            if mask == 0 {
+                return Err(DomainError::Validation(
+                    "onboard mouse button bitmask must be non-zero".into(),
+                ));
+            }
+            let b = mask.to_be_bytes();
+            Ok([0x80, 0x01, b[0], b[1]])
+        }
+        OnboardButtonBinding::KeyCombo { modifiers, usage } => Ok([0x80, 0x02, modifiers, usage]),
+        OnboardButtonBinding::ConsumerControl(usage) => {
+            let b = usage.to_be_bytes();
+            Ok([0x80, 0x03, b[0], b[1]])
+        }
+        OnboardButtonBinding::Special { code, profile } => {
+            if !(SPECIAL_NEXT_DPI..=SPECIAL_G_SHIFT).contains(&code) {
+                return Err(DomainError::Validation(format!(
+                    "onboard special binding code 0x{code:02X} outside supported range 0x03..=0x0B"
+                )));
+            }
+            Ok([0x90, code, 0x00, profile])
+        }
+        OnboardButtonBinding::MacroPointer { page, offset } => Ok([0x00, page, 0x00, offset]),
+        OnboardButtonBinding::Disabled => Ok([0xFF, 0x00, 0x00, 0x00]),
+    }
+}
+
+/// Decodes a 4-byte `0x8100` button binding entry when it matches a verified layout.
+#[must_use]
+pub const fn decode_button_binding(bytes: [u8; 4]) -> Option<OnboardButtonBinding> {
+    match bytes {
+        [0x80, 0x01, hi, lo] => {
+            let mask = u16::from_be_bytes([hi, lo]);
+            if mask == 0 {
+                None
+            } else {
+                Some(OnboardButtonBinding::MouseButton(mask))
+            }
+        }
+        [0x80, 0x02, modifiers, usage] => Some(OnboardButtonBinding::KeyCombo { modifiers, usage }),
+        [0x80, 0x03, hi, lo] => Some(OnboardButtonBinding::ConsumerControl(u16::from_be_bytes([
+            hi, lo,
+        ]))),
+        [0x90, code, 0x00, profile] if code >= SPECIAL_NEXT_DPI && code <= SPECIAL_G_SHIFT => {
+            Some(OnboardButtonBinding::Special { code, profile })
+        }
+        [0x00, page, 0x00, offset] => Some(OnboardButtonBinding::MacroPointer { page, offset }),
+        [0xFF, 0x00, 0x00, 0x00] => Some(OnboardButtonBinding::Disabled),
+        _ => None,
+    }
+}
+
+/// Converts a domain [`ButtonAction`] into a verified [`OnboardButtonBinding`].
+///
+/// Returns `Ok(None)` for `Default` and `MacroRef` so untouched bindings are preserved
+/// unless a caller supplies an explicit macro pointer.
+pub fn button_action_to_binding(
+    action: &ButtonAction,
+) -> Result<Option<OnboardButtonBinding>, DomainError> {
+    match action {
+        ButtonAction::Default | ButtonAction::MacroRef(_) => Ok(None),
+        ButtonAction::Disabled => Ok(Some(OnboardButtonBinding::Disabled)),
+        ButtonAction::MouseButton(btn) => {
+            if !(1..=16).contains(btn) {
+                return Err(DomainError::Validation(format!(
+                    "onboard mouse button index {btn} outside supported range 1..=16"
+                )));
+            }
+            Ok(Some(OnboardButtonBinding::MouseButton(1u16 << (btn - 1))))
+        }
+        ButtonAction::KeyCombo { modifiers, usage } => Ok(Some(OnboardButtonBinding::KeyCombo {
+            modifiers: *modifiers,
+            usage: *usage,
+        })),
+        ButtonAction::ConsumerControl(usage) => {
+            Ok(Some(OnboardButtonBinding::ConsumerControl(*usage)))
+        }
+        ButtonAction::DpiUp => Ok(Some(OnboardButtonBinding::Special {
+            code: SPECIAL_NEXT_DPI,
+            profile: 0x00,
+        })),
+        ButtonAction::DpiDown => Ok(Some(OnboardButtonBinding::Special {
+            code: SPECIAL_PREV_DPI,
+            profile: 0x00,
+        })),
+        ButtonAction::DpiCycle => Ok(Some(OnboardButtonBinding::Special {
+            code: SPECIAL_CYCLE_DPI,
+            profile: 0x00,
+        })),
+        ButtonAction::DpiShift => Ok(Some(OnboardButtonBinding::Special {
+            code: SPECIAL_DPI_SHIFT,
+            profile: 0x00,
+        })),
+        ButtonAction::ProfileCycle => Ok(Some(OnboardButtonBinding::Special {
+            code: SPECIAL_CYCLE_PROFILE,
+            profile: 0x00,
+        })),
+    }
+}
+
+/// Converts a verified [`OnboardButtonBinding`] into a domain [`ButtonAction`], when representable.
+#[must_use]
+pub fn binding_to_button_action(binding: OnboardButtonBinding) -> Option<ButtonAction> {
+    match binding {
+        OnboardButtonBinding::Disabled => Some(ButtonAction::Disabled),
+        OnboardButtonBinding::MouseButton(mask) if mask.count_ones() == 1 => {
+            Some(ButtonAction::MouseButton(mask.trailing_zeros() as u8 + 1))
+        }
+        OnboardButtonBinding::KeyCombo { modifiers, usage } => {
+            Some(ButtonAction::KeyCombo { modifiers, usage })
+        }
+        OnboardButtonBinding::ConsumerControl(usage) => Some(ButtonAction::ConsumerControl(usage)),
+        OnboardButtonBinding::Special {
+            code: SPECIAL_NEXT_DPI,
+            ..
+        } => Some(ButtonAction::DpiUp),
+        OnboardButtonBinding::Special {
+            code: SPECIAL_PREV_DPI,
+            ..
+        } => Some(ButtonAction::DpiDown),
+        OnboardButtonBinding::Special {
+            code: SPECIAL_CYCLE_DPI,
+            ..
+        } => Some(ButtonAction::DpiCycle),
+        OnboardButtonBinding::Special {
+            code: SPECIAL_DPI_SHIFT,
+            ..
+        } => Some(ButtonAction::DpiShift),
+        OnboardButtonBinding::Special {
+            code: SPECIAL_CYCLE_PROFILE,
+            ..
+        } => Some(ButtonAction::ProfileCycle),
+        OnboardButtonBinding::MacroPointer { page, offset } if page != 0 || offset != 0 => {
+            Some(ButtonAction::MacroRef(format!("page{page}:off{offset}")))
+        }
+        _ => None,
+    }
+}
+
+/// Maps either a direct 0-based button index (`0..16`) or a standard Logitech CID to a slot index.
+#[must_use]
+pub const fn button_slot_for_control_id(control_id: u16, slot_limit: usize) -> Option<usize> {
+    let slot = match control_id {
+        0..=15 => control_id as usize,
+        0x0050 => 0,
+        0x0051 => 1,
+        0x0052 => 2,
+        0x0053 => 3,
+        0x0056 => 4,
+        0x00FD => 5,
+        _ => return None,
+    };
+    if slot < slot_limit {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
+/// Maps an onboard button slot index (`0..16`) to its canonical control ID or raw slot index.
+#[must_use]
+pub const fn control_id_for_button_slot(slot: usize) -> u16 {
+    match slot {
+        0 => 0x0050,
+        1 => 0x0051,
+        2 => 0x0052,
+        3 => 0x0053,
+        4 => 0x0056,
+        5 => 0x00FD,
+        other => other as u16,
+    }
+}
 
 /// Onboard memory operating mode (`0x8100` fn `1` / fn `2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -445,6 +683,20 @@ pub fn decode_profile_sector(
         };
         profile.dpi = DpiConfig::new(active_stage, stages).ok();
     }
+    if raw.len() >= BUTTONS_END + 2 {
+        let slot_limit = usize::from(desc.button_count).min(MAX_BUTTON_SLOTS);
+        for slot in 0..slot_limit {
+            let start = BUTTONS_OFFSET + slot * BUTTON_ENTRY_SIZE;
+            let entry = [raw[start], raw[start + 1], raw[start + 2], raw[start + 3]];
+            if let Some(action) = decode_button_binding(entry).and_then(binding_to_button_action) {
+                profile.button_mappings.push(ButtonMapping::new(
+                    control_id_for_button_slot(slot),
+                    action,
+                    false,
+                ));
+            }
+        }
+    }
     profile
 }
 
@@ -497,6 +749,24 @@ pub fn patch_profile_sector(
                 let le = stage.x.to_le_bytes();
                 next[base] = le[0];
                 next[base + 1] = le[1];
+            }
+        }
+    }
+    if !profile.button_mappings.is_empty() {
+        if next.len() < BUTTONS_END {
+            return Err(DomainError::InvalidPacketLength {
+                expected: BUTTONS_END,
+                actual: next.len(),
+            });
+        }
+        let slot_limit = usize::from(desc.button_count).min(MAX_BUTTON_SLOTS);
+        for mapping in &profile.button_mappings {
+            if let Some(slot) = button_slot_for_control_id(mapping.control_id, slot_limit) {
+                if let Some(binding) = button_action_to_binding(&mapping.action)? {
+                    let encoded = encode_button_binding(binding)?;
+                    let start = BUTTONS_OFFSET + slot * BUTTON_ENTRY_SIZE;
+                    next[start..start + BUTTON_ENTRY_SIZE].copy_from_slice(&encoded);
+                }
             }
         }
     }

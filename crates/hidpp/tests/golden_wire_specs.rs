@@ -2,10 +2,13 @@
 
 use domain::{
     expand_key_group, format_key_code, parse_key_code, parse_key_selector, AutoPowerOffTimeout,
-    ButtonAction, ButtonMapping, ChargingState, ConnectionMode, DeviceCapability, DeviceKind,
-    DomainError, DpiConfig, DpiStage, HeadsetEqConfig, HeadsetEqInfo, HeadsetEqPreset, KeyLedColor,
-    LiftOffDistance, LightingConfig, LightingEffect, OnboardBackupStore, OnboardProfile,
+    ButtonAction, ButtonMapping, ChargingState, ConnectionMode, CustomPerKeyTheme,
+    DeviceCapability, DeviceKind, DomainError, DpiConfig, DpiStage, FnInversionState,
+    GameModeConfig, HeadsetEqConfig, HeadsetEqInfo, HeadsetEqPreset, KeyLedColor, LiftOffDistance,
+    LightingConfig, LightingEffect, MacroStep, OnboardBackupStore, OnboardProfile,
     PerKeyLightingFrame, PerKeyPreset, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UsbId,
+    GAME_MODE_CAPS_LOCK, GAME_MODE_INSERT, GAME_MODE_NUM_LOCK, GAME_MODE_SCROLL_LOCK,
+    GAME_MODE_WINDOWS,
 };
 use hidpp::codec::device_info::{
     decode_get_device_info, encode_get_device_info, TRANSPORT_BLE, TRANSPORT_BLUETOOTH,
@@ -28,7 +31,12 @@ use hidpp::codec::lighting::{
     EFFECT_ID_OFF,
 };
 use hidpp::codec::onboard_profiles::{
-    crc16_ccitt_false, update_sector_crc, verify_sector_crc, OnboardMode,
+    button_action_to_binding, crc16_ccitt_false, decode_button_binding, decode_profile_sector,
+    encode_button_binding, patch_profile_sector, update_sector_crc, verify_sector_crc,
+    OnboardButtonBinding, OnboardMode, OnboardProfilesDescription, BUTTONS_OFFSET,
+    PROFILE_FORMAT_G502X, PROFILE_FORMAT_G900, PROFILE_FORMAT_G915, SPECIAL_CYCLE_DPI,
+    SPECIAL_CYCLE_PROFILE, SPECIAL_DEFAULT_DPI, SPECIAL_DPI_SHIFT, SPECIAL_G_SHIFT,
+    SPECIAL_NEXT_DPI, SPECIAL_NEXT_PROFILE, SPECIAL_PREV_DPI, SPECIAL_PREV_PROFILE,
 };
 use hidpp::codec::per_key_lighting::{
     encode_big_frame_8081, encode_commit_8081, encode_per_key_frame_8081, encode_small_frame_8081,
@@ -39,7 +47,10 @@ use hidpp::codec::polling_rate::{
     encode_set_rate_8061,
 };
 use hidpp::codec::root::encode_get_feature_id;
-use hidpp::codec::{auto_power_off, battery, controls, equalizer, sidetone};
+use hidpp::codec::{
+    auto_power_off, battery, controls, disable_keys, equalizer, fn_inversion, onboard_macros,
+    sidetone,
+};
 use hidpp::{
     DeviceCatalog, DeviceSession, FeatureId, FeatureSafetyPolicy, HidppPacket, MockTransport,
     ReportId,
@@ -1315,4 +1326,458 @@ fn lift_off_distance_domain_round_trip() {
     assert!(LiftOffDistance::from_wire_byte(0).is_err());
     assert!(LiftOffDistance::from_wire_byte(4).is_err());
     assert!(LiftOffDistance::parse("ultra").is_err());
+}
+
+#[test]
+fn lot_d_domain_validation_game_mode_fn_inversion_and_custom_theme() {
+    let gm = GameModeConfig::new(
+        GAME_MODE_WINDOWS | GAME_MODE_CAPS_LOCK,
+        vec![0xE3, 0x39, 0xE3],
+    )
+    .unwrap();
+    assert_eq!(gm.disabled_mask(), GAME_MODE_WINDOWS | GAME_MODE_CAPS_LOCK);
+    assert_eq!(gm.disabled_usages(), &[0xE3, 0x39]);
+    assert!(gm.is_enabled());
+    assert!(!GameModeConfig::off().is_enabled());
+    assert_eq!(
+        GameModeConfig::windows_key_locked().disabled_mask(),
+        GAME_MODE_WINDOWS
+    );
+    assert!(GameModeConfig::from_mask(0x20).is_err());
+    assert!(GameModeConfig::from_usages(vec![0x04, 0x00]).is_err());
+
+    let simple_fn = FnInversionState::simple(true);
+    assert!(simple_fn.inverted);
+    assert_eq!(simple_fn.host_index, None);
+    assert_eq!(FnInversionState::CURRENT_HOST, 0xFF);
+    let mh_fn = FnInversionState::multi_host(1, true, false, 0x03);
+    assert_eq!(mh_fn.host_index, Some(1));
+    assert_eq!(mh_fn.default_inverted, Some(false));
+    assert_eq!(mh_fn.capabilities, Some(0x03));
+
+    assert!(CustomPerKeyTheme::new("   ".into(), vec![]).is_err());
+    assert!(CustomPerKeyTheme::new("a".repeat(65), vec![]).is_err());
+    let theme = CustomPerKeyTheme::new(
+        "  FPS Cyan  ".into(),
+        vec![
+            KeyLedColor::new(0x1A, RgbColor::new(255, 0, 0)).unwrap(),
+            KeyLedColor::new(0x1A, RgbColor::new(0, 255, 255)).unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(theme.name(), "FPS Cyan");
+    assert_eq!(theme.len(), 1);
+    assert_eq!(theme.entries()[0].color, RgbColor::new(0, 255, 255));
+    assert_eq!(theme.to_frame(50).unwrap().brightness, 50);
+    assert!(theme.to_frame(101).is_err());
+
+    let mut too_many = Vec::new();
+    for code in 1u8..=109 {
+        too_many.push(KeyLedColor::new(code, RgbColor::new(1, 2, 3)).unwrap());
+    }
+    assert!(CustomPerKeyTheme::new("Too Big".into(), too_many).is_err());
+}
+
+#[test]
+fn onboard_8100_button_bindings_exact_bytes_and_sector_patch_preserves_untouched() {
+    let cases = [
+        (
+            OnboardButtonBinding::MouseButton(1u16 << 0),
+            [0x80, 0x01, 0x00, 0x01],
+        ),
+        (
+            OnboardButtonBinding::MouseButton(1u16 << 15),
+            [0x80, 0x01, 0x80, 0x00],
+        ),
+        (
+            OnboardButtonBinding::KeyCombo {
+                modifiers: 0x03,
+                usage: 0x06,
+            },
+            [0x80, 0x02, 0x03, 0x06],
+        ),
+        (
+            OnboardButtonBinding::ConsumerControl(0x00CD),
+            [0x80, 0x03, 0x00, 0xCD],
+        ),
+        (
+            OnboardButtonBinding::ConsumerControl(0x00E2),
+            [0x80, 0x03, 0x00, 0xE2],
+        ),
+        (
+            OnboardButtonBinding::Special {
+                code: SPECIAL_NEXT_DPI,
+                profile: 0x00,
+            },
+            [0x90, 0x03, 0x00, 0x00],
+        ),
+        (
+            OnboardButtonBinding::Special {
+                code: SPECIAL_PREV_DPI,
+                profile: 0x00,
+            },
+            [0x90, 0x04, 0x00, 0x00],
+        ),
+        (
+            OnboardButtonBinding::Special {
+                code: SPECIAL_CYCLE_DPI,
+                profile: 0x00,
+            },
+            [0x90, 0x05, 0x00, 0x00],
+        ),
+        (
+            OnboardButtonBinding::Special {
+                code: SPECIAL_DEFAULT_DPI,
+                profile: 0x00,
+            },
+            [0x90, 0x06, 0x00, 0x00],
+        ),
+        (
+            OnboardButtonBinding::Special {
+                code: SPECIAL_DPI_SHIFT,
+                profile: 0x00,
+            },
+            [0x90, 0x07, 0x00, 0x00],
+        ),
+        (
+            OnboardButtonBinding::Special {
+                code: SPECIAL_NEXT_PROFILE,
+                profile: 0x00,
+            },
+            [0x90, 0x08, 0x00, 0x00],
+        ),
+        (
+            OnboardButtonBinding::Special {
+                code: SPECIAL_PREV_PROFILE,
+                profile: 0x00,
+            },
+            [0x90, 0x09, 0x00, 0x00],
+        ),
+        (
+            OnboardButtonBinding::Special {
+                code: SPECIAL_CYCLE_PROFILE,
+                profile: 0x00,
+            },
+            [0x90, 0x0A, 0x00, 0x00],
+        ),
+        (
+            OnboardButtonBinding::Special {
+                code: SPECIAL_G_SHIFT,
+                profile: 0x01,
+            },
+            [0x90, 0x0B, 0x00, 0x01],
+        ),
+        (
+            OnboardButtonBinding::MacroPointer {
+                page: 0x06,
+                offset: 0x10,
+            },
+            [0x00, 0x06, 0x00, 0x10],
+        ),
+        (OnboardButtonBinding::Disabled, [0xFF, 0x00, 0x00, 0x00]),
+    ];
+    for (binding, wire) in cases {
+        assert_eq!(encode_button_binding(binding).unwrap(), wire);
+        assert_eq!(decode_button_binding(wire), Some(binding));
+    }
+
+    assert!(button_action_to_binding(&ButtonAction::MouseButton(0)).is_err());
+    assert!(button_action_to_binding(&ButtonAction::MouseButton(17)).is_err());
+    assert!(encode_button_binding(OnboardButtonBinding::MouseButton(0)).is_err());
+    assert!(encode_button_binding(OnboardButtonBinding::Special {
+        code: 0x02,
+        profile: 0
+    })
+    .is_err());
+
+    let desc = OnboardProfilesDescription {
+        memory_model_id: 1,
+        profile_format_id: PROFILE_FORMAT_G900,
+        macro_format_id: 1,
+        profile_count: 5,
+        profile_count_oob: 1,
+        button_count: 8,
+        sector_count: 8,
+        sector_size: 256,
+        mechanical_layout: 0,
+        various_info: 0,
+    };
+    let mut existing = vec![0x5Au8; 256];
+    existing[0] = 1;
+    existing[BUTTONS_OFFSET..BUTTONS_OFFSET + 4].copy_from_slice(&[0x80, 0x01, 0x00, 0x01]);
+    update_sector_crc(&mut existing).unwrap();
+
+    let mut profile = OnboardProfile::new(0, "Test".into());
+    profile.button_mappings = vec![
+        ButtonMapping::new(0x0053, ButtonAction::ConsumerControl(0x00E9), false),
+        ButtonMapping::new(4, ButtonAction::DpiShift, false),
+        ButtonMapping::new(5, ButtonAction::Disabled, false),
+        ButtonMapping::new(
+            6,
+            ButtonAction::KeyCombo {
+                modifiers: 0x01,
+                usage: 0x06,
+            },
+            false,
+        ),
+        ButtonMapping::new(7, ButtonAction::ProfileCycle, false),
+    ];
+
+    let patched = patch_profile_sector(desc, &existing, &profile).unwrap();
+    assert!(verify_sector_crc(&patched));
+    assert_eq!(
+        &patched[BUTTONS_OFFSET..BUTTONS_OFFSET + 4],
+        &[0x80, 0x01, 0x00, 0x01]
+    );
+    assert_eq!(
+        &patched[BUTTONS_OFFSET + 4..BUTTONS_OFFSET + 12],
+        &existing[BUTTONS_OFFSET + 4..BUTTONS_OFFSET + 12]
+    );
+    assert_eq!(
+        &patched[BUTTONS_OFFSET + 12..BUTTONS_OFFSET + 16],
+        &[0x80, 0x03, 0x00, 0xE9]
+    );
+    assert_eq!(
+        &patched[BUTTONS_OFFSET + 16..BUTTONS_OFFSET + 20],
+        &[0x90, 0x07, 0x00, 0x00]
+    );
+    assert_eq!(
+        &patched[BUTTONS_OFFSET + 20..BUTTONS_OFFSET + 24],
+        &[0xFF, 0x00, 0x00, 0x00]
+    );
+    assert_eq!(
+        &patched[BUTTONS_OFFSET + 24..BUTTONS_OFFSET + 28],
+        &[0x80, 0x02, 0x01, 0x06]
+    );
+    assert_eq!(
+        &patched[BUTTONS_OFFSET + 28..BUTTONS_OFFSET + 32],
+        &[0x90, 0x0A, 0x00, 0x00]
+    );
+    assert_eq!(&patched[96..254], &existing[96..254]);
+
+    let decoded = decode_profile_sector(0, desc, &patched);
+    assert!(decoded.button_mappings.contains(&ButtonMapping::new(
+        0x0053,
+        ButtonAction::ConsumerControl(0x00E9),
+        false
+    )));
+    assert!(decoded.button_mappings.contains(&ButtonMapping::new(
+        0x0056,
+        ButtonAction::DpiShift,
+        false
+    )));
+    assert!(decoded.button_mappings.contains(&ButtonMapping::new(
+        0x00FD,
+        ButtonAction::Disabled,
+        false
+    )));
+
+    let g502x_desc = OnboardProfilesDescription {
+        profile_format_id: PROFILE_FORMAT_G502X,
+        ..desc
+    };
+    assert!(patch_profile_sector(g502x_desc, &existing, &profile).is_ok());
+
+    let g915_desc = OnboardProfilesDescription {
+        profile_format_id: PROFILE_FORMAT_G915,
+        ..desc
+    };
+    assert!(matches!(
+        patch_profile_sector(g915_desc, &existing, &profile),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+}
+
+#[test]
+fn onboard_8100_macro_bytecode_exact_opcodes_and_guards() {
+    let steps = vec![
+        MacroStep::DelayMs(0x012C),
+        MacroStep::MouseDown(1),
+        MacroStep::MouseUp(5),
+        MacroStep::KeyDown(0x04),
+        MacroStep::KeyUp(0x04),
+        MacroStep::ConsumerDown(0x00CD),
+        MacroStep::ConsumerUp(0x00CD),
+    ];
+    let wire = onboard_macros::encode_macro_bytecode(&steps).unwrap();
+    assert_eq!(
+        wire,
+        vec![
+            0x40, 0x01, 0x2C, 0x41, 0x00, 0x01, 0x42, 0x00, 0x10, 0x43, 0x04, 0x44, 0x04, 0x45,
+            0x00, 0xCD, 0x46, 0x00, 0xCD, 0xFF,
+        ]
+    );
+    assert_eq!(onboard_macros::decode_macro_bytecode(&wire).unwrap(), steps);
+
+    assert!(onboard_macros::encode_macro_bytecode(&[MacroStep::MouseDown(0)]).is_err());
+    assert!(onboard_macros::encode_macro_bytecode(&[MacroStep::MouseUp(17)]).is_err());
+    assert!(onboard_macros::decode_macro_bytecode(&[0x40, 0x01]).is_err());
+    assert!(onboard_macros::decode_macro_bytecode(&[0x43]).is_err());
+    assert!(onboard_macros::decode_macro_bytecode(&[0x55, 0xFF]).is_err());
+    assert!(onboard_macros::decode_macro_bytecode(&[0x43, 0x04]).is_err());
+    assert!(onboard_macros::decode_macro_bytecode(&[0x41, 0x00, 0x03, 0xFF]).is_err());
+
+    let desc = OnboardProfilesDescription {
+        memory_model_id: 1,
+        profile_format_id: PROFILE_FORMAT_G900,
+        macro_format_id: 1,
+        profile_count: 5,
+        profile_count_oob: 1,
+        button_count: 5,
+        sector_count: 8,
+        sector_size: 256,
+        mechanical_layout: 0,
+        various_info: 0,
+    };
+    let sector = onboard_macros::encode_macro_sector(desc, &steps).unwrap();
+    assert_eq!(sector.len(), 256);
+    assert!(verify_sector_crc(&sector));
+    assert_eq!(
+        onboard_macros::decode_macro_sector(desc, &sector).unwrap(),
+        steps
+    );
+
+    let mut bad_crc = sector.clone();
+    bad_crc[0] ^= 0x01;
+    assert!(matches!(
+        onboard_macros::decode_macro_sector(desc, &bad_crc),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+
+    let unsupported_macro_desc = OnboardProfilesDescription {
+        macro_format_id: 2,
+        ..desc
+    };
+    assert!(matches!(
+        onboard_macros::validate_macro_sector_write(unsupported_macro_desc, 6),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        onboard_macros::encode_macro_sector(unsupported_macro_desc, &steps),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        onboard_macros::validate_macro_sector_write(desc, 0),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        onboard_macros::validate_macro_sector_write(desc, 5),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        onboard_macros::validate_macro_sector_write(desc, 8),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    let zero_profiles_desc = OnboardProfilesDescription {
+        profile_count: 0,
+        ..desc
+    };
+    assert!(matches!(
+        onboard_macros::validate_macro_sector_write(zero_profiles_desc, 1),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(onboard_macros::validate_macro_sector_write(desc, 6).is_ok());
+
+    let oversized = vec![MacroStep::DelayMs(10); 90];
+    assert!(onboard_macros::encode_macro_sector(desc, &oversized).is_err());
+}
+
+#[test]
+fn disable_keys_4521_4522_and_fn_inversion_40a0_40a2_40a3_exact_frames() {
+    let dev = 0x02;
+    let feat = 0x0A;
+
+    let caps_4521_req = disable_keys::encode_get_capabilities_4521(dev, feat).unwrap();
+    assert_eq!(caps_4521_req.function_id(), 0x00);
+    let caps_4521_resp = HidppPacket::new(
+        ReportId::Long,
+        dev,
+        feat,
+        0x00,
+        0x0A,
+        &[GAME_MODE_CAPS_LOCK | GAME_MODE_WINDOWS],
+    )
+    .unwrap();
+    assert_eq!(
+        disable_keys::decode_capabilities_4521(&caps_4521_resp).unwrap(),
+        0x11
+    );
+
+    let set_4521 = disable_keys::encode_set_disabled_keys_4521(dev, feat, 0x10, 0x1F).unwrap();
+    assert_eq!(set_4521.function_id(), 0x02);
+    assert_eq!(set_4521.payload()[0], 0x10);
+    assert!(matches!(
+        disable_keys::encode_set_disabled_keys_4521(dev, feat, 0x10, 0x0F),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    assert_eq!(
+        disable_keys::mask_to_hid_usages(
+            GAME_MODE_CAPS_LOCK
+                | GAME_MODE_NUM_LOCK
+                | GAME_MODE_SCROLL_LOCK
+                | GAME_MODE_INSERT
+                | GAME_MODE_WINDOWS
+        ),
+        vec![0x39, 0x53, 0x47, 0x49, 0xE3, 0xE7]
+    );
+    assert_eq!(
+        disable_keys::hid_usages_to_mask(&[0x39, 0xE3]).unwrap(),
+        GAME_MODE_CAPS_LOCK | GAME_MODE_WINDOWS
+    );
+    assert!(disable_keys::hid_usages_to_mask(&[0x04]).is_err());
+
+    let usages_18: Vec<u8> = (0x04..0x16).collect();
+    let disable_pkts = disable_keys::encode_disable_keys_4522(dev, feat, &usages_18, 20).unwrap();
+    assert_eq!(disable_pkts.len(), 2);
+    assert_eq!(disable_pkts[0].function_id(), 0x01);
+    assert_eq!(disable_pkts[0].payload(), &usages_18[..16]);
+    assert_eq!(&disable_pkts[1].payload()[..2], &usages_18[16..]);
+    assert!(disable_pkts[1].payload()[2..].iter().all(|&b| b == 0));
+
+    let enable_pkts = disable_keys::encode_enable_keys_4522(dev, feat, &[0xE3, 0xE7]).unwrap();
+    assert_eq!(enable_pkts.len(), 1);
+    assert_eq!(enable_pkts[0].function_id(), 0x02);
+    assert_eq!(&enable_pkts[0].payload()[..2], &[0xE3, 0xE7]);
+    assert!(enable_pkts[0].payload()[2..].iter().all(|&b| b == 0));
+
+    let enable_all = disable_keys::encode_enable_all_keys_4522(dev, feat).unwrap();
+    assert_eq!(enable_all.function_id(), 0x03);
+    assert!(enable_all.payload().iter().all(|&b| b == 0));
+
+    assert!(disable_keys::encode_disable_keys_4522(dev, feat, &[0x00], 10).is_err());
+    assert!(disable_keys::encode_enable_keys_4522(dev, feat, &[0x04, 0x00]).is_err());
+    assert!(disable_keys::encode_disable_keys_4522(dev, feat, &usages_18, 16).is_err());
+
+    let fn_get = fn_inversion::encode_get_fn_inversion(dev, feat).unwrap();
+    assert_eq!(fn_get.function_id(), 0x00);
+    let fn_resp = HidppPacket::new(ReportId::Long, dev, feat, 0x00, 0x0A, &[0x01]).unwrap();
+    assert_eq!(
+        fn_inversion::decode_fn_inversion(&fn_resp).unwrap(),
+        FnInversionState::simple(true)
+    );
+    let fn_set = fn_inversion::encode_set_fn_inversion(dev, feat, true).unwrap();
+    assert_eq!(fn_set.function_id(), 0x01);
+    assert_eq!(fn_set.payload()[0], 0x01);
+
+    let mh_get =
+        fn_inversion::encode_get_fn_inversion_multi_host(dev, feat, fn_inversion::HOST_CURRENT)
+            .unwrap();
+    assert_eq!(mh_get.function_id(), 0x00);
+    assert_eq!(mh_get.payload()[0], 0xFF);
+    let mh_resp = HidppPacket::new(
+        ReportId::Long,
+        dev,
+        feat,
+        0x00,
+        0x0A,
+        &[0x01, 0x01, 0x00, 0x03],
+    )
+    .unwrap();
+    assert_eq!(
+        fn_inversion::decode_fn_inversion_multi_host(&mh_resp).unwrap(),
+        FnInversionState::multi_host(1, true, false, 0x03)
+    );
+    let mh_set = fn_inversion::encode_set_fn_inversion_multi_host(dev, feat, 0x01, false).unwrap();
+    assert_eq!(mh_set.function_id(), 0x01);
+    assert_eq!(&mh_set.payload()[..2], &[0x01, 0x00]);
 }

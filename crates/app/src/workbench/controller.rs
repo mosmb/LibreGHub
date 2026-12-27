@@ -2486,7 +2486,12 @@ fn next_mouse_action(mappings: &[ButtonMapping], control_id: u16) -> ButtonActio
         },
         Some(ButtonAction::KeyCombo { .. }) => ButtonAction::Disabled,
         Some(ButtonAction::Disabled) => ButtonAction::MacroRef("Quick Tap".to_string()),
-        Some(ButtonAction::MacroRef(_)) => ButtonAction::Default,
+        Some(ButtonAction::MacroRef(_))
+        | Some(ButtonAction::ConsumerControl(_))
+        | Some(ButtonAction::DpiShift)
+        | Some(ButtonAction::DpiUp)
+        | Some(ButtonAction::DpiDown)
+        | Some(ButtonAction::ProfileCycle) => ButtonAction::Default,
     }
 }
 
@@ -2517,8 +2522,13 @@ pub fn format_button_action(action: Option<&ButtonAction>) -> String {
         Some(ButtonAction::KeyCombo { modifiers, usage }) => {
             format!("Key Combo (0x{modifiers:02X}+0x{usage:02X})")
         }
+        Some(ButtonAction::ConsumerControl(usage)) => format!("Media (0x{usage:04X})"),
         Some(ButtonAction::MacroRef(name)) => format!("Macro: {name}"),
         Some(ButtonAction::DpiCycle) => "DPI Cycle".to_string(),
+        Some(ButtonAction::DpiShift) => "DPI Shift".to_string(),
+        Some(ButtonAction::DpiUp) => "DPI Up".to_string(),
+        Some(ButtonAction::DpiDown) => "DPI Down".to_string(),
+        Some(ButtonAction::ProfileCycle) => "Profile Cycle".to_string(),
     }
 }
 

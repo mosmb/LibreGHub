@@ -27,6 +27,11 @@ impl FeatureSafetyPolicy {
                 | FeatureId::ADC_MEASUREMENT
                 | FeatureId::ADJUSTABLE_DPI
                 | FeatureId::EXTENDED_ADJUSTABLE_DPI
+                | FeatureId::FN_INVERSION
+                | FeatureId::NEW_FN_INVERSION
+                | FeatureId::FN_INVERSION_MULTI_HOST
+                | FeatureId::DISABLE_KEYS
+                | FeatureId::DISABLE_KEYS_BY_USAGE
                 | FeatureId::REPORT_RATE
                 | FeatureId::EXTENDED_REPORT_RATE
                 | FeatureId::COLOR_LEDS
@@ -50,6 +55,11 @@ impl FeatureSafetyPolicy {
                 | FeatureId::ADC_MEASUREMENT
                 | FeatureId::ADJUSTABLE_DPI
                 | FeatureId::EXTENDED_ADJUSTABLE_DPI
+                | FeatureId::FN_INVERSION
+                | FeatureId::NEW_FN_INVERSION
+                | FeatureId::FN_INVERSION_MULTI_HOST
+                | FeatureId::DISABLE_KEYS
+                | FeatureId::DISABLE_KEYS_BY_USAGE
                 | FeatureId::REPORT_RATE
                 | FeatureId::EXTENDED_REPORT_RATE
                 | FeatureId::COLOR_LEDS

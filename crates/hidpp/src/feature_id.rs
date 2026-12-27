@@ -31,6 +31,16 @@ impl FeatureId {
     pub const ADJUSTABLE_DPI: Self = Self(0x2201);
     /// `ExtendedAdjustableDpi` — HERO 2 / independent X/Y DPI.
     pub const EXTENDED_ADJUSTABLE_DPI: Self = Self(0x2202);
+    /// `FnInversion` — global F1-F12 vs media/special key toggle.
+    pub const FN_INVERSION: Self = Self(0x40A0);
+    /// `NewFnInversion` — updated global F1-F12 inversion toggle.
+    pub const NEW_FN_INVERSION: Self = Self(0x40A2);
+    /// `FnInversionMultiHost` — per-host F1-F12 inversion toggle.
+    pub const FN_INVERSION_MULTI_HOST: Self = Self(0x40A3);
+    /// `DisableKeys` — fixed lock/system key disable bitmask (Game Mode).
+    pub const DISABLE_KEYS: Self = Self(0x4521);
+    /// `DisableKeysByUsage` — arbitrary 8-bit USB HID usage disable list (Game Mode).
+    pub const DISABLE_KEYS_BY_USAGE: Self = Self(0x4522);
     /// `ReportRate` — standard polling rates up to 1000 Hz.
     pub const REPORT_RATE: Self = Self(0x8060);
     /// `ExtendedReportRate` — high-speed polling rates up to 8000 Hz.

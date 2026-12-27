@@ -2,19 +2,21 @@
 
 use domain::{
     AutoPowerOffTimeout, BatteryStatus, ButtonMapping, ConnectionMode, DeviceCapability,
-    DeviceInfo, DeviceKind, DomainError, DpiConfig, DpiStage, HeadsetEqConfig, HeadsetEqInfo,
-    LiftOffDistance, LightingConfig, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame,
-    PollingRate, ProfileBackup, SidetoneLevel,
+    DeviceInfo, DeviceKind, DomainError, DpiConfig, DpiStage, FnInversionState, GameModeConfig,
+    HeadsetEqConfig, HeadsetEqInfo, LiftOffDistance, LightingConfig, MacroStep, OnboardBackupStore,
+    OnboardProfile, PerKeyLightingFrame, PollingRate, ProfileBackup, SidetoneLevel,
 };
 
 use crate::codec::device_info::DeviceHardwareIdentity;
 use crate::codec::device_name::HidppDeviceType;
+use crate::codec::disable_keys::GameModeCapabilities;
 use crate::codec::dpi::{ExtendedDpiCapabilities, ExtendedDpiState};
 use crate::codec::lighting::{LightingEffectInfo, LightingZoneInfo};
 use crate::codec::onboard_profiles::{OnboardMode, OnboardProfilesDescription};
 use crate::codec::{
-    auto_power_off, battery, controls, device_info, device_name, dpi, equalizer, lighting,
-    onboard_profiles, per_key_lighting, polling_rate, root, sidetone,
+    auto_power_off, battery, controls, device_info, device_name, disable_keys, dpi, equalizer,
+    fn_inversion, lighting, onboard_macros, onboard_profiles, per_key_lighting, polling_rate, root,
+    sidetone,
 };
 use crate::packet::DEFAULT_SOFTWARE_ID;
 use crate::{
@@ -759,17 +761,78 @@ impl<T: HidTransport> DeviceSession<T> {
         backup_store.save_backup(&backup)?;
 
         let patched = onboard_profiles::patch_profile_sector(desc, &existing_raw, profile)?;
+        self.write_onboard_sector_bytes(idx, sector, &patched)?;
+
+        if let Some(rate) = high_speed_rate {
+            self.set_polling_rate(rate)?;
+        }
+        Ok(backup)
+    }
+
+    /// Reads and validates a `macro_format_id == 1` onboard macro sector via `0x8100`.
+    pub fn read_onboard_macro(&mut self, sector: u16) -> Result<Vec<MacroStep>, DomainError> {
+        let desc = self.read_onboard_description()?;
+        onboard_macros::validate_macro_sector_read(desc, sector)?;
+        let raw = self.read_onboard_sector(sector, desc.sector_size)?;
+        onboard_macros::decode_macro_sector(desc, &raw)
+    }
+
+    /// Validates, backs up, and writes a `macro_format_id == 1` onboard macro sector via `0x8100`.
+    ///
+    /// Fails closed with [`DomainError::ReadOnlyMode`] and zero write frames when the session
+    /// is read-only, the device uses an unsupported `macro_format_id`, or an existing non-erased
+    /// sector fails CRC-16/CCITT-FALSE verification.
+    pub fn write_onboard_macro_sector(
+        &mut self,
+        sector: u16,
+        steps: &[MacroStep],
+        backup_store: &mut dyn OnboardBackupStore,
+        captured_at_epoch_secs: u64,
+    ) -> Result<ProfileBackup, DomainError> {
+        let idx = self.require_writable_feature_index(FeatureId::ONBOARD_PROFILES)?;
+        let desc = self.read_onboard_description()?;
+        onboard_macros::validate_macro_sector_write(desc, sector)?;
+        let encoded = onboard_macros::encode_macro_sector(desc, steps)?;
+
+        let existing_raw = self.read_onboard_sector(sector, desc.sector_size)?;
+        if !onboard_macros::is_erased_sector(&existing_raw)
+            && !onboard_profiles::verify_sector_crc(&existing_raw)
+        {
+            return Err(DomainError::ReadOnlyMode {
+                reason: "existing onboard macro sector CRC-16/CCITT-FALSE verification failed"
+                    .to_string(),
+            });
+        }
+
+        let backup = ProfileBackup {
+            device_id: self.transport.device_info().id.clone(),
+            slot: sector as u8,
+            captured_at_epoch_secs,
+            profile: OnboardProfile::new(sector as u8, format!("Macro Sector {sector}")),
+            raw_payload_hex: onboard_profiles::to_lower_hex(&existing_raw),
+        };
+        backup_store.save_backup(&backup)?;
+        self.write_onboard_sector_bytes(idx, sector, &encoded)?;
+        Ok(backup)
+    }
+
+    fn write_onboard_sector_bytes(
+        &mut self,
+        idx: u8,
+        sector: u16,
+        bytes: &[u8],
+    ) -> Result<(), DomainError> {
         let dev_idx = self.transport.device_index();
         let addr_resp = self.exchange_checked(&onboard_profiles::encode_memory_addr_write(
             dev_idx,
             idx,
             sector,
             0x0000,
-            desc.sector_size,
+            bytes.len() as u16,
         )?)?;
         addr_resp.check_error()?;
 
-        for chunk_slice in patched.chunks(ONBOARD_READ_CHUNK) {
+        for chunk_slice in bytes.chunks(ONBOARD_READ_CHUNK) {
             let mut chunk = [0u8; ONBOARD_READ_CHUNK];
             chunk[..chunk_slice.len()].copy_from_slice(chunk_slice);
             let write_resp = self.exchange_checked(&onboard_profiles::encode_memory_write(
@@ -781,11 +844,7 @@ impl<T: HidTransport> DeviceSession<T> {
         let end_resp =
             self.exchange_checked(&onboard_profiles::encode_memory_write_end(dev_idx, idx)?)?;
         end_resp.check_error()?;
-
-        if let Some(rate) = high_speed_rate {
-            self.set_polling_rate(rate)?;
-        }
-        Ok(backup)
+        Ok(())
     }
 
     /// Remaps or diverts a single programmable control via `0x1B04`.
@@ -793,6 +852,181 @@ impl<T: HidTransport> DeviceSession<T> {
         let idx = self.require_writable_feature_index(FeatureId::REPROG_CONTROLS_V4)?;
         let dev_idx = self.transport.device_index();
         let req = controls::encode_set_mapping(dev_idx, idx, mapping)?;
+        let resp = self.exchange_checked(&req)?;
+        resp.check_error()?;
+        Ok(())
+    }
+
+    /// Reads hardware capabilities for Game Mode (`0x4522` preferred, then `0x4521`).
+    pub fn read_game_mode_capabilities(&mut self) -> Result<GameModeCapabilities, DomainError> {
+        let dev_idx = self.transport.device_index();
+        if let Some(idx) = self.features.index_of(FeatureId::DISABLE_KEYS_BY_USAGE) {
+            let resp =
+                self.exchange_checked(&disable_keys::encode_get_capabilities_4522(dev_idx, idx)?)?;
+            return Ok(GameModeCapabilities::ByUsage {
+                max_disabled: disable_keys::decode_capabilities_4522(&resp)?,
+            });
+        }
+        if let Some(idx) = self.features.index_of(FeatureId::DISABLE_KEYS) {
+            let resp =
+                self.exchange_checked(&disable_keys::encode_get_capabilities_4521(dev_idx, idx)?)?;
+            return Ok(GameModeCapabilities::Mask(
+                disable_keys::decode_capabilities_4521(&resp)?,
+            ));
+        }
+        Err(DomainError::UnsupportedFeature(
+            "no Game Mode / disable-keys feature discovered".into(),
+        ))
+    }
+
+    /// Reads currently disabled Game Mode keys via `0x4521`.
+    ///
+    /// Devices exposing only `0x4522` provide no read-active-keys opcode and return
+    /// [`DomainError::UnsupportedFeature`].
+    pub fn read_game_mode(&mut self) -> Result<GameModeConfig, DomainError> {
+        let dev_idx = self.transport.device_index();
+        if let Some(idx) = self.features.index_of(FeatureId::DISABLE_KEYS) {
+            let resp =
+                self.exchange_checked(&disable_keys::encode_get_disabled_keys_4521(dev_idx, idx)?)?;
+            let mask = disable_keys::decode_disabled_keys_4521(&resp)?;
+            return GameModeConfig::from_mask(mask);
+        }
+        if self
+            .features
+            .index_of(FeatureId::DISABLE_KEYS_BY_USAGE)
+            .is_some()
+        {
+            return Err(DomainError::UnsupportedFeature(
+                "0x4522 DisableKeysByUsage does not support reading active disabled keys".into(),
+            ));
+        }
+        Err(DomainError::UnsupportedFeature(
+            "no Game Mode / disable-keys feature discovered".into(),
+        ))
+    }
+
+    /// Deterministically replaces the keyboard Game Mode disabled key set (`0x4522` or `0x4521`).
+    ///
+    /// On `0x4522`, validates all usages against `max_disabled` before calling `enableAllKeys()`
+    /// (`fn 0x03`) followed by `disableKeys(usages)` (`fn 0x01`) when non-empty.
+    /// On `0x4521`, validates the mask against `getCapabilities()` before calling `setDisabledKeys`.
+    pub fn set_game_mode(&mut self, config: &GameModeConfig) -> Result<(), DomainError> {
+        self.ensure_writable_session()?;
+        let dev_idx = self.transport.device_index();
+
+        if self
+            .features
+            .index_of(FeatureId::DISABLE_KEYS_BY_USAGE)
+            .is_some()
+        {
+            let idx = self.require_writable_feature_index(FeatureId::DISABLE_KEYS_BY_USAGE)?;
+            let caps_resp =
+                self.exchange_checked(&disable_keys::encode_get_capabilities_4522(dev_idx, idx)?)?;
+            let max_disabled = disable_keys::decode_capabilities_4522(&caps_resp)?;
+
+            let mut usages = Vec::new();
+            let mut seen = [false; 256];
+            for usage in disable_keys::mask_to_hid_usages(config.disabled_mask())
+                .into_iter()
+                .chain(config.disabled_usages().iter().copied())
+            {
+                if !seen[usize::from(usage)] {
+                    seen[usize::from(usage)] = true;
+                    usages.push(usage);
+                }
+            }
+            let disable_packets =
+                disable_keys::encode_disable_keys_4522(dev_idx, idx, &usages, max_disabled)?;
+            let clear_resp =
+                self.exchange_checked(&disable_keys::encode_enable_all_keys_4522(dev_idx, idx)?)?;
+            clear_resp.check_error()?;
+            for pkt in &disable_packets {
+                let resp = self.exchange_checked(pkt)?;
+                resp.check_error()?;
+            }
+            return Ok(());
+        }
+
+        if self.features.index_of(FeatureId::DISABLE_KEYS).is_some() {
+            let idx = self.require_writable_feature_index(FeatureId::DISABLE_KEYS)?;
+            let usage_mask = disable_keys::hid_usages_to_mask(config.disabled_usages())?;
+            let mask = config.disabled_mask() | usage_mask;
+            let caps_resp =
+                self.exchange_checked(&disable_keys::encode_get_capabilities_4521(dev_idx, idx)?)?;
+            let supported_mask = disable_keys::decode_capabilities_4521(&caps_resp)?;
+            let req =
+                disable_keys::encode_set_disabled_keys_4521(dev_idx, idx, mask, supported_mask)?;
+            let resp = self.exchange_checked(&req)?;
+            resp.check_error()?;
+            return Ok(());
+        }
+
+        Err(DomainError::UnsupportedFeature(
+            "no Game Mode / disable-keys feature discovered".into(),
+        ))
+    }
+
+    /// Reads keyboard Fn inversion state via `0x40A3` (preferred), `0x40A2`, or `0x40A0`.
+    pub fn read_fn_inversion(
+        &mut self,
+        host_index: Option<u8>,
+    ) -> Result<FnInversionState, DomainError> {
+        let dev_idx = self.transport.device_index();
+        if let Some(idx) = self.features.index_of(FeatureId::FN_INVERSION_MULTI_HOST) {
+            let host = host_index.unwrap_or(fn_inversion::HOST_CURRENT);
+            let resp = self.exchange_checked(&fn_inversion::encode_get_fn_inversion_multi_host(
+                dev_idx, idx, host,
+            )?)?;
+            return fn_inversion::decode_fn_inversion_multi_host(&resp);
+        }
+        let target = self
+            .features
+            .index_of(FeatureId::NEW_FN_INVERSION)
+            .or_else(|| self.features.index_of(FeatureId::FN_INVERSION))
+            .ok_or_else(|| {
+                DomainError::UnsupportedFeature("no Fn inversion feature discovered".into())
+            })?;
+        let resp =
+            self.exchange_checked(&fn_inversion::encode_get_fn_inversion(dev_idx, target)?)?;
+        fn_inversion::decode_fn_inversion(&resp)
+    }
+
+    /// Sets keyboard Fn inversion state via `0x40A3` (preferred), `0x40A2`, or `0x40A0`.
+    pub fn set_fn_inversion(
+        &mut self,
+        inverted: bool,
+        host_index: Option<u8>,
+    ) -> Result<(), DomainError> {
+        self.ensure_writable_session()?;
+        let dev_idx = self.transport.device_index();
+        if self
+            .features
+            .index_of(FeatureId::FN_INVERSION_MULTI_HOST)
+            .is_some()
+        {
+            let idx = self.require_writable_feature_index(FeatureId::FN_INVERSION_MULTI_HOST)?;
+            let host = host_index.unwrap_or(fn_inversion::HOST_CURRENT);
+            let req =
+                fn_inversion::encode_set_fn_inversion_multi_host(dev_idx, idx, host, inverted)?;
+            let resp = self.exchange_checked(&req)?;
+            resp.check_error()?;
+            return Ok(());
+        }
+        let feature_id = if self
+            .features
+            .index_of(FeatureId::NEW_FN_INVERSION)
+            .is_some()
+        {
+            FeatureId::NEW_FN_INVERSION
+        } else if self.features.index_of(FeatureId::FN_INVERSION).is_some() {
+            FeatureId::FN_INVERSION
+        } else {
+            return Err(DomainError::UnsupportedFeature(
+                "no Fn inversion feature discovered".into(),
+            ));
+        };
+        let idx = self.require_writable_feature_index(feature_id)?;
+        let req = fn_inversion::encode_set_fn_inversion(dev_idx, idx, inverted)?;
         let resp = self.exchange_checked(&req)?;
         resp.check_error()?;
         Ok(())
@@ -1233,6 +1467,21 @@ fn derive_capabilities(features: &FeatureTable) -> Vec<DeviceCapability> {
         .is_some_and(|entry| entry.version >= auto_power_off::MIN_AUTO_POWER_OFF_VERSION)
     {
         push_unique(DeviceCapability::HeadsetAutoPowerOff);
+    }
+    if features.index_of(FeatureId::DISABLE_KEYS).is_some()
+        || features
+            .index_of(FeatureId::DISABLE_KEYS_BY_USAGE)
+            .is_some()
+    {
+        push_unique(DeviceCapability::GameMode);
+    }
+    if features.index_of(FeatureId::FN_INVERSION).is_some()
+        || features.index_of(FeatureId::NEW_FN_INVERSION).is_some()
+        || features
+            .index_of(FeatureId::FN_INVERSION_MULTI_HOST)
+            .is_some()
+    {
+        push_unique(DeviceCapability::FnInversion);
     }
     caps
 }
