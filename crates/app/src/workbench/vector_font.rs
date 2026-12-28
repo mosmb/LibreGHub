@@ -368,6 +368,10 @@ fn glyph_for(ch: char) -> Glyph {
             advance: 5.6,
             strokes: &[&[(4.6, 2.0), (1.0, 11.4)]],
         },
+        '|' => Glyph {
+            advance: 4.4,
+            strokes: &[&[(2.2, 1.4), (2.2, 12.2)]],
+        },
         '\\' => Glyph {
             advance: 5.6,
             strokes: &[&[(1.0, 2.0), (4.6, 11.4)]],

@@ -1,35 +1,318 @@
-//! Interactive vector hardware schematics for the Workbench visual pane.
+//! Nocturne vector hardware illustrations and interactive device schematics.
 
 use core_designsystem::DesignTheme;
 use domain::{
-    ButtonMapping, DpiConfig, KeyLedColor, LightingConfig, LightingEffect, PerKeyPreset,
-    SidetoneLevel,
+    ButtonMapping, DpiConfig, GameModeConfig, KeyLedColor, LightingConfig, LightingEffect,
+    PerKeyPreset, SidetoneLevel,
 };
 use win32_shell::{ShellColor, ShellRect, TextAlign};
 
 use crate::workbench::canvas::{rgb_to_shell, to_shell_color, Canvas};
 use crate::workbench::layout::{
-    measure_native_text_width, tkl_control_to_hid_usage, HitRegion, HitTarget, MouseZone, TKL_KEYS,
+    tkl_control_to_hid_usage, HitRegion, HitTarget, MouseZone, TKL_KEYS, TKL_MAX_WIDTH,
 };
+use crate::workbench::widgets::{measure_ui_text, nocturne_stage_color};
 
-/// Colors used for DPI stage LED dots (matching `SPEC.md` semantic signal rule).
-pub const DPI_STAGE_COLORS: [ShellColor; 5] = [
-    ShellColor::rgb(248, 250, 252),
-    ShellColor::rgb(56, 189, 248),
-    ShellColor::rgb(52, 211, 153),
-    ShellColor::rgb(251, 191, 36),
-    ShellColor::rgb(248, 113, 113),
-];
-
-/// Returns the indicator LED color for a zero-based DPI stage index.
+/// Returns the Nocturne indicator LED color for a zero-based DPI stage index.
 #[must_use]
 pub fn stage_color(stage_index: u8) -> ShellColor {
-    DPI_STAGE_COLORS[usize::from(stage_index) % DPI_STAGE_COLORS.len()]
+    nocturne_stage_color(stage_index)
 }
 
-/// Renders the interactive top-down G PRO X LIGHTSPEED mouse schematic.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_mouse_schematic(
+/// Draws a minimalist top-down Nocturne mouse silhouette centered in `bounds`.
+pub fn draw_hero_mouse_art(
+    canvas: &mut Canvas,
+    cx: f32,
+    cy: f32,
+    height: f32,
+    scale: f32,
+    led_color: ShellColor,
+    wheel_accent: ShellColor,
+) {
+    let mh = height.max(48.0 * scale);
+    let mw = mh * 0.50;
+    let body = ShellRect::new(cx - mw * 0.5, cy - mh * 0.5, mw, mh);
+    let radius = mw * 0.48;
+
+    canvas.fill_rounded_rect(
+        ShellRect::new(body.x + 2.0 * scale, body.y + 6.0 * scale, body.w, body.h),
+        radius,
+        ShellColor::rgba(0, 0, 0, 88),
+    );
+
+    let sb_w = (mw * 0.11).max(3.5 * scale);
+    let sb_h = mh * 0.14;
+    let sb_x = body.x - sb_w * 0.46;
+    for top_frac in [0.35_f32, 0.52_f32] {
+        let sb = ShellRect::new(sb_x, body.y + mh * top_frac, sb_w, sb_h);
+        canvas.fill_rounded_rect(sb, 3.0 * scale, ShellColor::rgb(42, 52, 70));
+        canvas.stroke_rounded_rect(
+            sb,
+            3.0 * scale,
+            (1.0 * scale).max(0.8),
+            ShellColor::rgba(255, 255, 255, 42),
+        );
+    }
+
+    canvas.fill_rounded_rect_gradient(
+        body,
+        radius,
+        ShellColor::rgb(31, 41, 58),
+        ShellColor::rgb(17, 23, 35),
+    );
+    canvas.stroke_rounded_rect(
+        body,
+        radius,
+        (1.5 * scale).max(1.0),
+        ShellColor::rgba(255, 255, 255, 58),
+    );
+
+    let seam_y = body.y + mh * 0.40;
+    canvas.draw_line(
+        cx,
+        body.y + mh * 0.04,
+        cx,
+        seam_y,
+        (1.1 * scale).max(0.9),
+        ShellColor::rgba(255, 255, 255, 36),
+    );
+    canvas.draw_line(
+        body.x + mw * 0.09,
+        seam_y,
+        body.right() - mw * 0.09,
+        seam_y,
+        (1.0 * scale).max(0.8),
+        ShellColor::rgba(255, 255, 255, 26),
+    );
+
+    let ww = (mw * 0.17).max(6.0 * scale);
+    let wh = mh * 0.17;
+    let wheel = ShellRect::new(cx - ww * 0.5, body.y + mh * 0.11, ww, wh);
+    canvas.fill_rounded_rect(wheel, ww * 0.48, ShellColor::rgb(12, 16, 24));
+    canvas.stroke_rounded_rect(wheel, ww * 0.48, (1.8 * scale).max(1.2), wheel_accent);
+
+    let led_y = body.y + mh * 0.51;
+    canvas.fill_radial_glow(cx, led_y, mw * 0.38, led_color.with_alpha(90));
+    canvas.fill_circle(cx, led_y, (4.2 * scale).max(2.6), led_color);
+
+    let g_cy = body.y + mh * 0.77;
+    let g_r = mw * 0.16;
+    let g_col = ShellColor::rgba(255, 255, 255, 96);
+    canvas.stroke_arc(
+        cx,
+        g_cy,
+        g_r,
+        0.55,
+        std::f32::consts::TAU - 0.55,
+        (1.8 * scale).max(1.1),
+        g_col,
+    );
+    canvas.draw_line(
+        cx,
+        g_cy,
+        cx + g_r * 0.96,
+        g_cy,
+        (1.8 * scale).max(1.1),
+        g_col,
+    );
+}
+
+/// Draws a compact decorative Nocturne TKL keyboard miniature (for Home Hero & gear cards).
+pub fn draw_hero_keyboard_art(
+    canvas: &mut Canvas,
+    cx: f32,
+    cy: f32,
+    width: f32,
+    scale: f32,
+    accent: ShellColor,
+    lights_on: bool,
+) {
+    let kw = width.max(96.0 * scale);
+    let kh = kw * 0.36;
+    let chassis = ShellRect::new(cx - kw * 0.5, cy - kh * 0.5, kw, kh);
+    canvas.fill_rounded_rect_gradient(
+        chassis,
+        (10.0 * scale).max(6.0),
+        ShellColor::rgb(24, 32, 48),
+        ShellColor::rgb(13, 18, 29),
+    );
+    canvas.stroke_rounded_rect(
+        chassis,
+        (10.0 * scale).max(6.0),
+        (1.2 * scale).max(0.9),
+        ShellColor::rgba(255, 255, 255, 48),
+    );
+
+    let rows = 5usize;
+    let cols = 12usize;
+    let pad_x = kw * 0.06;
+    let pad_y = kh * 0.12;
+    let gap = (2.6 * scale).max(1.6);
+    let cell_w = (kw - pad_x * 2.0 - gap * (cols - 1) as f32) / cols as f32;
+    let cell_h = (kh - pad_y * 2.0 - gap * (rows - 1) as f32) / rows as f32;
+
+    for r in 0..rows {
+        for c in 0..cols {
+            if r == rows - 1 && (4..8).contains(&c) {
+                continue;
+            }
+            let kx = chassis.x + pad_x + c as f32 * (cell_w + gap);
+            let ky = chassis.y + pad_y + r as f32 * (cell_h + gap);
+            let w = if r == rows - 1 && c == 3 {
+                cell_w * 5.0 + gap * 4.0
+            } else {
+                cell_w
+            };
+            let key_rect = ShellRect::new(kx, ky, w, cell_h);
+            canvas.fill_rounded_rect(
+                key_rect,
+                (2.2 * scale).max(1.5),
+                ShellColor::rgb(23, 30, 46),
+            );
+            if lights_on {
+                let is_wasd = (r == 2 && c == 2) || (r == 3 && (1..=3).contains(&c));
+                let led = if is_wasd {
+                    ShellColor::rgb(86, 230, 165)
+                } else {
+                    accent.with_alpha(175)
+                };
+                canvas.fill_rect(
+                    ShellRect::new(
+                        kx + 1.5,
+                        ky + cell_h - 1.8 * scale,
+                        (w - 3.0).max(1.0),
+                        (1.6 * scale).max(1.1),
+                    ),
+                    led,
+                );
+            }
+        }
+    }
+}
+
+/// Draws a minimalist Nocturne headset silhouette with concentric sidetone rings.
+pub fn draw_hero_headset_art(
+    canvas: &mut Canvas,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    scale: f32,
+    accent: ShellColor,
+    sidetone_percent: u8,
+) {
+    let r = radius.max(24.0 * scale);
+    let wave_strength = f32::from(sidetone_percent) / 100.0;
+    if wave_strength > 0.02 {
+        canvas.fill_radial_glow(
+            cx,
+            cy + r * 0.14,
+            r * 1.45,
+            accent.with_alpha((wave_strength * 44.0).round() as u8),
+        );
+        for i in 0..2 {
+            let ring_r = r * (1.02 + i as f32 * 0.24);
+            let alpha = ((wave_strength * (0.42 - i as f32 * 0.14)) * 255.0)
+                .round()
+                .clamp(12.0, 110.0) as u8;
+            canvas.stroke_circle(
+                cx,
+                cy + r * 0.10,
+                ring_r,
+                (1.4 * scale).max(1.0),
+                accent.with_alpha(alpha),
+            );
+        }
+    }
+
+    canvas.stroke_arc(
+        cx,
+        cy + r * 0.12,
+        r * 0.88,
+        std::f32::consts::PI,
+        std::f32::consts::TAU,
+        (7.2 * scale).max(4.5),
+        ShellColor::rgb(64, 78, 98),
+    );
+    canvas.stroke_arc(
+        cx,
+        cy + r * 0.12,
+        r * 0.94,
+        std::f32::consts::PI,
+        std::f32::consts::TAU,
+        (1.2 * scale).max(0.9),
+        ShellColor::rgba(255, 255, 255, 42),
+    );
+
+    let cup_w = (r * 0.44).max(14.0 * scale);
+    let cup_h = (r * 0.86).max(26.0 * scale);
+    let left_cup = ShellRect::new(cx - r * 0.88 - cup_w * 0.5, cy + r * 0.04, cup_w, cup_h);
+    let right_cup = ShellRect::new(cx + r * 0.88 - cup_w * 0.5, cy + r * 0.04, cup_w, cup_h);
+
+    for cup in [left_cup, right_cup] {
+        canvas.fill_rounded_rect_gradient(
+            cup,
+            cup_w * 0.46,
+            ShellColor::rgb(46, 56, 74),
+            ShellColor::rgb(21, 27, 39),
+        );
+        canvas.stroke_rounded_rect(
+            cup,
+            cup_w * 0.46,
+            (1.3 * scale).max(1.0),
+            ShellColor::rgba(255, 255, 255, 56),
+        );
+        let bar_w = (cup_w * 0.34).max(4.0 * scale);
+        let bar_h = cup_h * 0.52;
+        let bar = ShellRect::new(
+            cup.x + (cup.w - bar_w) * 0.5,
+            cup.y + (cup.h - bar_h) * 0.5,
+            bar_w,
+            bar_h,
+        );
+        canvas.fill_rounded_rect(bar, bar_w * 0.5, accent);
+    }
+
+    let mic_end_x = cx - r * 0.14;
+    let mic_end_y = left_cup.bottom() + r * 0.24;
+    canvas.draw_line(
+        left_cup.x + cup_w * 0.45,
+        left_cup.bottom() - cup_h * 0.14,
+        mic_end_x,
+        mic_end_y,
+        (3.2 * scale).max(2.0),
+        ShellColor::rgb(96, 112, 134),
+    );
+    canvas.fill_circle(mic_end_x, mic_end_y, (4.8 * scale).max(3.0), accent);
+}
+
+/// Renders the calm Mouse `Sensitivity` visual card preview (no duplicated battery/connection).
+pub fn draw_mouse_studio_visual(
+    canvas: &mut Canvas,
+    bounds: ShellRect,
+    scale: f32,
+    theme: &DesignTheme,
+    dpi: Option<&DpiConfig>,
+) {
+    let active_stage = dpi.map_or(0, |d| d.active_stage);
+    let led_color = stage_color(active_stage);
+    let cx = bounds.x + bounds.w * 0.5;
+    let cy = bounds.y + bounds.h * 0.5;
+    let mh = (bounds.h * 0.78).min(198.0 * scale);
+
+    canvas.fill_radial_glow(cx, cy, mh * 0.80, led_color.with_alpha(26));
+    draw_hero_mouse_art(
+        canvas,
+        cx,
+        cy,
+        mh,
+        scale,
+        led_color,
+        to_shell_color(theme.colors.accent),
+    );
+}
+
+/// Renders the interactive top-down mouse schematic for `Buttons & Macros`.
+pub fn draw_mouse_button_schematic(
     canvas: &mut Canvas,
     bounds: ShellRect,
     scale: f32,
@@ -38,96 +321,52 @@ pub fn draw_mouse_schematic(
     selected_zone: MouseZone,
     hits: &mut Vec<HitRegion>,
 ) {
-    let pad = 12.0 * scale;
     let active_stage = dpi.map_or(0, |d| d.active_stage);
     let led_color = stage_color(active_stage);
+    let accent = to_shell_color(theme.colors.accent);
+    let accent_fill = accent.with_alpha(72);
+    let idle_fill = ShellColor::rgba(255, 255, 255, 10);
+    let idle_stroke = ShellColor::rgba(255, 255, 255, 36);
 
-    let header_font = 12.0 * scale;
-    let stage_lbl = format!("LED ● Stage {}", active_stage + 1);
-    let right_w = (measure_native_text_width(&stage_lbl, header_font, false) + 6.0 * scale)
-        .min(bounds.w * 0.44);
-    let left_w = (bounds.w - pad * 2.0 - right_w - 8.0 * scale).max(60.0 * scale);
-    canvas.draw_text(
-        ShellRect::new(bounds.x + pad, bounds.y + 8.0 * scale, left_w, 20.0 * scale),
-        "Button map · click a zone",
-        header_font,
-        600,
-        false,
-        to_shell_color(theme.colors.text_tertiary),
-        TextAlign::Left,
-        false,
-    );
-    canvas.draw_numeric_text(
-        ShellRect::new(
-            bounds.right() - pad - right_w,
-            bounds.y + 8.0 * scale,
-            right_w,
-            20.0 * scale,
-        ),
-        stage_lbl,
-        header_font,
-        600,
-        led_color,
-        TextAlign::Right,
-    );
-
-    let area = ShellRect::new(
-        bounds.x + pad,
-        bounds.y + 30.0 * scale,
-        (bounds.w - pad * 2.0).max(60.0),
-        (bounds.h - 42.0 * scale).max(80.0),
-    );
-    let cx = area.x + area.w * 0.5;
-    let cy = area.y + area.h * 0.52;
-    let mh = (area.h * 0.86).min(290.0 * scale);
-    let mw = mh * 0.52;
+    let cx = bounds.x + bounds.w * 0.5;
+    let cy = bounds.y + bounds.h * 0.5;
+    let mh = (bounds.h * 0.84).min(248.0 * scale);
+    let mw = mh * 0.50;
     let body = ShellRect::new(cx - mw * 0.5, cy - mh * 0.5, mw, mh);
 
-    canvas.fill_radial_glow(cx, body.y + mh * 0.72, mw * 0.72, led_color.with_alpha(26));
-
-    canvas.fill_rounded_rect(
-        ShellRect::new(body.x + 2.0 * scale, body.y + 6.0 * scale, body.w, body.h),
-        mw * 0.48,
-        ShellColor::rgba(0, 0, 0, 90),
-    );
-
+    canvas.fill_radial_glow(cx, body.y + mh * 0.52, mw * 0.74, led_color.with_alpha(22));
     canvas.fill_rounded_rect_gradient(
         body,
         mw * 0.48,
-        ShellColor::rgb(35, 41, 54),
-        ShellColor::rgb(17, 20, 28),
+        ShellColor::rgb(31, 41, 58),
+        ShellColor::rgb(17, 23, 35),
     );
     canvas.stroke_rounded_rect(
         body,
         mw * 0.48,
-        1.5 * scale,
-        ShellColor::rgba(255, 255, 255, 46),
+        (1.5 * scale).max(1.0),
+        ShellColor::rgba(255, 255, 255, 52),
     );
 
-    let seam_y = body.y + mh * 0.41;
+    let seam_y = body.y + mh * 0.40;
     canvas.draw_line(
         body.x + mw * 0.08,
         seam_y,
         body.right() - mw * 0.08,
         seam_y,
-        1.1 * scale,
-        ShellColor::rgba(255, 255, 255, 28),
+        (1.0 * scale).max(0.8),
+        ShellColor::rgba(255, 255, 255, 26),
     );
     canvas.draw_line(
         cx,
-        body.y + mh * 0.03,
+        body.y + mh * 0.04,
         cx,
         seam_y,
-        1.2 * scale,
+        (1.1 * scale).max(0.9),
         ShellColor::rgba(255, 255, 255, 34),
     );
 
-    let accent = to_shell_color(theme.colors.accent);
-    let accent_fill = ShellColor::rgba(accent.r, accent.g, accent.b, 72);
-    let idle_fill = ShellColor::rgba(255, 255, 255, 10);
-    let idle_stroke = ShellColor::rgba(255, 255, 255, 34);
-
-    let lmb = ShellRect::new(body.x + mw * 0.11, body.y + mh * 0.06, mw * 0.35, mh * 0.32);
+    let lmb = ShellRect::new(body.x + mw * 0.11, body.y + mh * 0.06, mw * 0.35, mh * 0.31);
     let lmb_sel = selected_zone == MouseZone::Lmb;
     canvas.fill_rounded_rect(
         lmb,
@@ -146,7 +385,7 @@ pub fn draw_mouse_schematic(
         true,
     ));
 
-    let rmb = ShellRect::new(cx + mw * 0.04, body.y + mh * 0.06, mw * 0.35, mh * 0.32);
+    let rmb = ShellRect::new(cx + mw * 0.04, body.y + mh * 0.06, mw * 0.35, mh * 0.31);
     let rmb_sel = selected_zone == MouseZone::Rmb;
     canvas.fill_rounded_rect(
         rmb,
@@ -165,52 +404,36 @@ pub fn draw_mouse_schematic(
         true,
     ));
 
-    let wheel_w = mw * 0.15;
-    let wheel_h = mh * 0.16;
-    let mid = ShellRect::new(cx - wheel_w * 0.5, body.y + mh * 0.12, wheel_w, wheel_h);
+    let ww = (mw * 0.16).max(6.0 * scale);
+    let wh = mh * 0.17;
+    let mid = ShellRect::new(cx - ww * 0.5, body.y + mh * 0.11, ww, wh);
     let mid_sel = selected_zone == MouseZone::Mid;
     canvas.fill_rounded_rect(
         mid,
-        wheel_w * 0.45,
+        ww * 0.48,
         if mid_sel {
-            accent_fill.with_alpha(130)
+            accent_fill.with_alpha(140)
         } else {
-            ShellColor::rgb(14, 17, 23)
+            ShellColor::rgb(12, 16, 24)
         },
     );
     canvas.stroke_rounded_rect(
         mid,
-        wheel_w * 0.45,
-        if mid_sel { 1.8 * scale } else { 1.2 * scale },
+        ww * 0.48,
+        if mid_sel { 2.0 * scale } else { 1.3 * scale },
         if mid_sel {
             accent
         } else {
             ShellColor::rgba(255, 255, 255, 65)
         },
     );
-    for i in 1..=3 {
-        let ny = mid.y + mid.h * (i as f32 / 4.0);
-        canvas.draw_line(
-            mid.x + 2.5 * scale,
-            ny,
-            mid.right() - 2.5 * scale,
-            ny,
-            1.0 * scale,
-            ShellColor::rgba(255, 255, 255, 45),
-        );
-    }
     hits.push(HitRegion::new(
-        mid,
+        mid.inset(-3.0 * scale),
         HitTarget::SelectMouseZone(MouseZone::Mid),
         true,
     ));
 
-    let g5 = ShellRect::new(
-        body.x - mw * 0.045,
-        body.y + mh * 0.36,
-        mw * 0.10,
-        mh * 0.15,
-    );
+    let g5 = ShellRect::new(body.x - mw * 0.06, body.y + mh * 0.35, mw * 0.12, mh * 0.14);
     let g5_sel = selected_zone == MouseZone::G5;
     canvas.fill_rounded_rect(
         g5,
@@ -224,7 +447,7 @@ pub fn draw_mouse_schematic(
     canvas.stroke_rounded_rect(
         g5,
         4.0 * scale,
-        1.2 * scale,
+        (1.4 * scale).max(1.0),
         if g5_sel {
             ShellColor::rgb(224, 242, 254)
         } else {
@@ -232,17 +455,12 @@ pub fn draw_mouse_schematic(
         },
     );
     hits.push(HitRegion::new(
-        g5.inset(-4.0 * scale),
+        g5.inset(-5.0 * scale),
         HitTarget::SelectMouseZone(MouseZone::G5),
         true,
     ));
 
-    let g4 = ShellRect::new(
-        body.x - mw * 0.045,
-        body.y + mh * 0.54,
-        mw * 0.10,
-        mh * 0.15,
-    );
+    let g4 = ShellRect::new(body.x - mw * 0.06, body.y + mh * 0.53, mw * 0.12, mh * 0.14);
     let g4_sel = selected_zone == MouseZone::G4;
     canvas.fill_rounded_rect(
         g4,
@@ -256,7 +474,7 @@ pub fn draw_mouse_schematic(
     canvas.stroke_rounded_rect(
         g4,
         4.0 * scale,
-        1.2 * scale,
+        (1.4 * scale).max(1.0),
         if g4_sel {
             ShellColor::rgb(224, 242, 254)
         } else {
@@ -264,28 +482,22 @@ pub fn draw_mouse_schematic(
         },
     );
     hits.push(HitRegion::new(
-        g4.inset(-4.0 * scale),
+        g4.inset(-5.0 * scale),
         HitTarget::SelectMouseZone(MouseZone::G4),
         true,
     ));
 
-    let led_y = body.y + mh * 0.48;
-    canvas.fill_radial_glow(cx, led_y, 18.0 * scale, led_color.with_alpha(90));
-    canvas.fill_circle(cx, led_y, 4.2 * scale, led_color);
-    canvas.stroke_circle(
-        cx,
-        body.y + mh * 0.72,
-        mw * 0.14,
-        1.6 * scale,
-        ShellColor::rgba(255, 255, 255, 28),
-    );
+    let led_y = body.y + mh * 0.51;
+    canvas.fill_radial_glow(cx, led_y, 16.0 * scale, led_color.with_alpha(95));
+    canvas.fill_circle(cx, led_y, (4.0 * scale).max(2.6), led_color);
 
-    if area.w >= 210.0 * scale && mh >= 115.0 * scale {
-        let callout_col = |zone: MouseZone| {
+    if bounds.w >= 230.0 * scale {
+        let lbl_font = 12.0 * scale;
+        let label_col = |zone: MouseZone| {
             if zone == selected_zone {
                 accent
             } else {
-                to_shell_color(theme.colors.text_tertiary)
+                to_shell_color(theme.colors.text_secondary)
             }
         };
         let line_col = |zone: MouseZone| {
@@ -296,296 +508,200 @@ pub fn draw_mouse_schematic(
             }
         };
 
-        let left_x = area.x + 2.0 * scale;
-        let right_x = area.right() - 44.0 * scale;
+        let left_edge = (body.x - 16.0 * scale).max(bounds.x + 48.0 * scale);
+        let right_edge = (body.right() + 16.0 * scale).min(bounds.right() - 56.0 * scale);
 
-        draw_callout(
-            canvas,
-            lmb.x + 6.0 * scale,
-            lmb.y + lmb.h * 0.38,
-            left_x + 36.0 * scale,
-            lmb.y + lmb.h * 0.38,
+        let lmb_y = lmb.y + lmb.h * 0.42;
+        canvas.draw_line(
+            lmb.x + 4.0 * scale,
+            lmb_y,
+            left_edge,
+            lmb_y,
+            1.0 * scale,
+            line_col(MouseZone::Lmb),
+        );
+        canvas.draw_text_no_ellipsis(
             ShellRect::new(
-                left_x,
-                lmb.y + lmb.h * 0.38 - 10.0 * scale,
-                34.0 * scale,
+                bounds.x,
+                lmb_y - 10.0 * scale,
+                (left_edge - bounds.x - 6.0 * scale).max(30.0),
                 20.0 * scale,
             ),
             "LMB",
-            scale,
-            line_col(MouseZone::Lmb),
-            callout_col(MouseZone::Lmb),
-            TextAlign::Left,
-        );
-        draw_callout(
-            canvas,
-            rmb.right() - 6.0 * scale,
-            rmb.y + rmb.h * 0.38,
-            right_x - 2.0 * scale,
-            rmb.y + rmb.h * 0.38,
-            ShellRect::new(
-                right_x,
-                rmb.y + rmb.h * 0.38 - 10.0 * scale,
-                42.0 * scale,
-                20.0 * scale,
-            ),
-            "RMB",
-            scale,
-            line_col(MouseZone::Rmb),
-            callout_col(MouseZone::Rmb),
+            lbl_font,
+            700,
+            false,
+            label_col(MouseZone::Lmb),
             TextAlign::Right,
         );
-        draw_callout(
-            canvas,
-            mid.right(),
-            mid.y + mid.h * 0.80,
-            right_x - 2.0 * scale,
-            mid.y + mid.h * 0.80,
-            ShellRect::new(
-                right_x,
-                mid.y + mid.h * 0.80 - 10.0 * scale,
-                42.0 * scale,
-                20.0 * scale,
-            ),
-            "MID",
-            scale,
-            line_col(MouseZone::Mid),
-            callout_col(MouseZone::Mid),
-            TextAlign::Right,
+
+        let g5_y = g5.y + g5.h * 0.5;
+        canvas.draw_line(
+            g5.x - 2.0 * scale,
+            g5_y,
+            left_edge,
+            g5_y,
+            1.0 * scale,
+            line_col(MouseZone::G5),
         );
-        draw_callout(
-            canvas,
-            g5.x,
-            g5.y + g5.h * 0.5,
-            left_x + 28.0 * scale,
-            g5.y + g5.h * 0.5,
+        canvas.draw_text_no_ellipsis(
             ShellRect::new(
-                left_x,
-                g5.y + g5.h * 0.5 - 10.0 * scale,
-                28.0 * scale,
+                bounds.x,
+                g5_y - 10.0 * scale,
+                (left_edge - bounds.x - 6.0 * scale).max(30.0),
                 20.0 * scale,
             ),
             "G5",
-            scale,
-            line_col(MouseZone::G5),
-            callout_col(MouseZone::G5),
-            TextAlign::Left,
+            lbl_font,
+            700,
+            false,
+            label_col(MouseZone::G5),
+            TextAlign::Right,
         );
-        draw_callout(
-            canvas,
-            g4.x,
-            g4.y + g4.h * 0.5,
-            left_x + 28.0 * scale,
-            g4.y + g4.h * 0.5,
+
+        let g4_y = g4.y + g4.h * 0.5;
+        canvas.draw_line(
+            g4.x - 2.0 * scale,
+            g4_y,
+            left_edge,
+            g4_y,
+            1.0 * scale,
+            line_col(MouseZone::G4),
+        );
+        canvas.draw_text_no_ellipsis(
             ShellRect::new(
-                left_x,
-                g4.y + g4.h * 0.5 - 10.0 * scale,
-                28.0 * scale,
+                bounds.x,
+                g4_y - 10.0 * scale,
+                (left_edge - bounds.x - 6.0 * scale).max(30.0),
                 20.0 * scale,
             ),
             "G4",
-            scale,
-            line_col(MouseZone::G4),
-            callout_col(MouseZone::G4),
+            lbl_font,
+            700,
+            false,
+            label_col(MouseZone::G4),
+            TextAlign::Right,
+        );
+
+        let rmb_y = rmb.y + rmb.h * 0.22;
+        canvas.draw_line(
+            rmb.right() - 4.0 * scale,
+            rmb_y,
+            right_edge,
+            rmb_y,
+            1.0 * scale,
+            line_col(MouseZone::Rmb),
+        );
+        canvas.draw_text_no_ellipsis(
+            ShellRect::new(
+                right_edge + 6.0 * scale,
+                rmb_y - 10.0 * scale,
+                (bounds.right() - right_edge - 6.0 * scale).max(34.0),
+                20.0 * scale,
+            ),
+            "RMB",
+            lbl_font,
+            700,
+            false,
+            label_col(MouseZone::Rmb),
+            TextAlign::Left,
+        );
+
+        let mid_anchor_y = mid.y + mid.h * 0.72;
+        let mid_y = mid_anchor_y.max(rmb_y + 26.0 * scale);
+        canvas.draw_line(
+            mid.right() + 2.0 * scale,
+            mid_anchor_y,
+            right_edge,
+            mid_y,
+            1.0 * scale,
+            line_col(MouseZone::Mid),
+        );
+        canvas.draw_text_no_ellipsis(
+            ShellRect::new(
+                right_edge + 6.0 * scale,
+                mid_y - 10.0 * scale,
+                (bounds.right() - right_edge - 6.0 * scale).max(46.0),
+                20.0 * scale,
+            ),
+            "Middle",
+            lbl_font,
+            700,
+            false,
+            label_col(MouseZone::Mid),
             TextAlign::Left,
         );
     }
 }
 
+/// Renders the interactive Nocturne TKL keyboard schematic locked to `max_width = 960 px`.
 #[allow(clippy::too_many_arguments)]
-fn draw_callout(
-    canvas: &mut Canvas,
-    from_x: f32,
-    from_y: f32,
-    to_x: f32,
-    to_y: f32,
-    label_rect: ShellRect,
-    label: &str,
-    scale: f32,
-    line_color: ShellColor,
-    text_color: ShellColor,
-    align: TextAlign,
-) {
-    canvas.draw_line(from_x, from_y, to_x, to_y, 1.0 * scale, line_color);
-    canvas.fill_circle(from_x, from_y, 2.2 * scale, line_color);
-    canvas.draw_text(
-        label_rect,
-        label,
-        12.0 * scale,
-        600,
-        true,
-        text_color,
-        align,
-        false,
-    );
-}
-
-/// Renders the interactive brushed-aluminum G915 X LIGHTSPEED TKL keycap schematic.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_keyboard_schematic(
+pub fn draw_tkl_studio_schematic(
     canvas: &mut Canvas,
     bounds: ShellRect,
     scale: f32,
     theme: &DesignTheme,
     lighting: &[LightingConfig],
-    mappings: &[ButtonMapping],
-    selected_key_index: usize,
     per_key_preset: PerKeyPreset,
     per_key_painted: &[KeyLedColor],
     per_key_paint_mode: bool,
+    game_mode: Option<&GameModeConfig>,
+    mappings: &[ButtonMapping],
+    selected_key_index: usize,
     animation_phase: f32,
     reduced_motion: bool,
+    enabled: bool,
     hits: &mut Vec<HitRegion>,
-) {
-    let pad = 12.0 * scale;
-    let header_font = 12.0 * scale;
-    let right_lbl = "● = custom bind";
-    let right_w = (measure_native_text_width(right_lbl, header_font, false) + 6.0 * scale)
-        .min(bounds.w * 0.46);
-    let left_w = (bounds.w - pad * 2.0 - right_w - 8.0 * scale).max(60.0 * scale);
-    canvas.draw_text(
-        ShellRect::new(bounds.x + pad, bounds.y + 8.0 * scale, left_w, 20.0 * scale),
-        "G915 X TKL · click a key",
-        header_font,
-        600,
-        false,
-        to_shell_color(theme.colors.text_tertiary),
-        TextAlign::Left,
-        false,
-    );
-    canvas.draw_text(
-        ShellRect::new(
-            bounds.right() - pad - right_w,
-            bounds.y + 8.0 * scale,
-            right_w,
-            20.0 * scale,
-        ),
-        right_lbl,
-        header_font,
-        600,
-        false,
-        to_shell_color(theme.colors.accent),
-        TextAlign::Right,
-        false,
-    );
-
+) -> ShellRect {
+    let accent = to_shell_color(theme.colors.accent);
+    let amber = to_shell_color(theme.colors.warning);
     let (rgb_color, rgb_alpha) = resolve_lighting_glow(lighting, animation_phase, reduced_motion);
 
-    let chassis = ShellRect::new(
-        bounds.x + pad,
-        bounds.y + 42.0 * scale,
-        (bounds.w - pad * 2.0).max(160.0),
-        (bounds.h - 68.0 * scale)
-            .min(186.0 * scale)
-            .max(118.0 * scale),
-    );
+    let max_chassis_w = (TKL_MAX_WIDTH * scale).min(bounds.w);
+    let chassis_w = max_chassis_w.max(320.0 * scale).min(bounds.w);
+    let inner_pad = (12.0 * scale).max(8.0);
+    let key_gap = (4.5 * scale).max(2.6);
+    let unit_w = ((chassis_w - inner_pad * 2.0) / 18.0).max(12.0);
+    let key_h = (unit_w * 0.64).clamp(20.0 * scale, 34.0 * scale);
+    let row_step = key_h + key_gap;
+    let chassis_h = (inner_pad * 2.0 + row_step * 6.0 - key_gap).min(bounds.h);
+
+    let chassis_x = bounds.x + (bounds.w - chassis_w) * 0.5;
+    let chassis_y = bounds.y + (bounds.h - chassis_h) * 0.5;
+    let chassis = ShellRect::new(chassis_x, chassis_y, chassis_w, chassis_h);
 
     if rgb_alpha > 0.04 {
         canvas.fill_radial_glow(
             chassis.x + chassis.w * 0.5,
             chassis.y + chassis.h * 0.55,
-            chassis.w * 0.60,
+            chassis.w * 0.42,
             rgb_color.with_alpha((rgb_alpha * 34.0).round() as u8),
         );
     }
 
     canvas.fill_rounded_rect_gradient(
         chassis,
-        10.0 * scale,
-        ShellColor::rgb(33, 37, 47),
-        ShellColor::rgb(20, 23, 30),
+        (14.0 * scale).max(8.0),
+        ShellColor::rgb(16, 22, 34),
+        ShellColor::rgb(11, 15, 25),
     );
     canvas.stroke_rounded_rect(
         chassis,
-        10.0 * scale,
-        1.2 * scale,
+        (14.0 * scale).max(8.0),
+        (1.2 * scale).max(1.0),
         ShellColor::rgba(255, 255, 255, 42),
     );
 
-    let strip_y = chassis.y + 6.0 * scale;
-    let mut mx = chassis.x + 10.0 * scale;
-    for (idx, lbl) in ["M1", "M2", "M3"].iter().enumerate() {
-        let mr = ShellRect::new(mx, strip_y, 22.0 * scale, 13.0 * scale);
-        let active = idx == 0;
-        canvas.fill_rounded_rect(
-            mr,
-            3.0 * scale,
-            if active {
-                to_shell_color(theme.colors.accent_bg)
-            } else {
-                ShellColor::rgb(16, 19, 25)
-            },
-        );
-        canvas.stroke_rounded_rect(
-            mr,
-            3.0 * scale,
-            1.0 * scale,
-            if active {
-                to_shell_color(theme.colors.accent_border)
-            } else {
-                ShellColor::rgba(255, 255, 255, 24)
-            },
-        );
-        canvas.draw_text(
-            mr,
-            *lbl,
-            8.0 * scale,
-            600,
-            true,
-            if active {
-                to_shell_color(theme.colors.accent)
-            } else {
-                to_shell_color(theme.colors.text_tertiary)
-            },
-            TextAlign::Center,
-            false,
-        );
-        mx += 26.0 * scale;
-    }
-    canvas.draw_text(
-        ShellRect::new(mx + 2.0 * scale, strip_y, 30.0 * scale, 13.0 * scale),
-        "· MR",
-        8.5 * scale,
-        600,
-        true,
-        to_shell_color(theme.colors.text_tertiary),
-        TextAlign::Left,
-        false,
-    );
-    canvas.draw_text(
-        ShellRect::new(
-            chassis.x + chassis.w * 0.55,
-            strip_y,
-            chassis.w * 0.45 - 10.0 * scale,
-            13.0 * scale,
-        ),
-        "Low-Profile TKL",
-        8.5 * scale,
-        600,
-        false,
-        to_shell_color(theme.colors.text_tertiary),
-        TextAlign::Right,
-        false,
-    );
-
-    let inner_x = chassis.x + 8.0 * scale;
-    let inner_y = chassis.y + 24.0 * scale;
-    let inner_w = (chassis.w - 16.0 * scale).max(100.0);
-    let inner_h = (chassis.h - 32.0 * scale).max(80.0);
-    let total_units = 18.0f32;
-    let key_u = inner_w / total_units;
-    let row_h = (inner_h - 5.0 * 3.0 * scale) / 6.0;
-    let gap = (2.0 * scale).max(1.0);
-    let accent = to_shell_color(theme.colors.accent);
-
+    let actual_row_step = ((chassis_h - inner_pad * 2.0 + key_gap) / 6.0).max(16.0);
+    let actual_key_h = (actual_row_step - key_gap).max(12.0);
     let highlight_keys = per_key_preset.highlight_keys();
-    let preset_accent = if rgb_alpha > 0.04 { rgb_color } else { accent };
+    let preset_accent = rgb_color;
 
     for (idx, spec) in TKL_KEYS.iter().enumerate() {
-        let kx = inner_x + spec.col_u * key_u + gap * 0.5;
-        let ky = inner_y + f32::from(spec.row) * (row_h + 3.0 * scale);
-        let kw = (spec.width_u * key_u - gap).max(4.0);
-        let kh = row_h.max(8.0);
+        let kx = chassis.x + inner_pad + spec.col_u * unit_w + key_gap * 0.5;
+        let ky = chassis.y + inner_pad + f32::from(spec.row) * actual_row_step;
+        let kw = (spec.width_u * unit_w - key_gap).max(10.0);
+        let kh = actual_key_h;
         let key_rect = ShellRect::new(kx, ky, kw, kh);
 
         let is_selected = idx == selected_key_index;
@@ -596,135 +712,253 @@ pub fn draw_keyboard_schematic(
                 .find(|entry| entry.key_code == usage)
                 .map(|entry| rgb_to_shell(entry.color.r, entry.color.g, entry.color.b))
         });
-        let is_preset_key = painted_color.is_none()
+        let is_preset_key = per_key_preset != PerKeyPreset::Off
             && !highlight_keys.is_empty()
             && hid_usage.is_some_and(|usage| highlight_keys.contains(&usage));
-        let key_accent = painted_color.unwrap_or(preset_accent);
+        let is_game_mode_blocked = game_mode
+            .is_some_and(|gm| hid_usage.is_some_and(|usage| gm.disabled_usages().contains(&usage)));
         let has_bind = mappings.iter().any(|m| m.control_id == spec.control_id);
+        let key_accent = painted_color.unwrap_or(preset_accent);
+        let key_r = (7.0 * scale).min(kh * 0.28).max(3.5);
 
-        canvas.fill_rounded_rect(
-            key_rect,
-            3.5 * scale,
-            if let Some(paint) = painted_color {
-                paint.with_alpha(92)
-            } else if is_selected {
-                accent.with_alpha(58)
-            } else if is_preset_key {
-                preset_accent.with_alpha(46)
+        let fill = if let Some(paint) = painted_color {
+            paint.with_alpha(86)
+        } else if is_selected && per_key_paint_mode {
+            accent.with_alpha(64)
+        } else if is_preset_key {
+            preset_accent.with_alpha(44)
+        } else if is_game_mode_blocked {
+            amber.with_alpha(24)
+        } else {
+            ShellColor::rgb(23, 30, 46)
+        };
+        let stroke = if is_selected {
+            accent
+        } else if is_game_mode_blocked {
+            amber.with_alpha(190)
+        } else if painted_color.is_some() || is_preset_key {
+            key_accent
+        } else {
+            ShellColor::rgba(255, 255, 255, 34)
+        };
+        let stroke_w =
+            if is_selected || is_game_mode_blocked || painted_color.is_some() || is_preset_key {
+                (1.4 * scale).max(1.0)
             } else {
-                ShellColor::rgb(21, 25, 34)
-            },
-        );
-        canvas.stroke_rounded_rect(
-            key_rect,
-            3.5 * scale,
-            if is_selected || is_preset_key || painted_color.is_some() {
-                1.4 * scale
-            } else {
-                0.9 * scale
-            },
-            if is_selected {
-                accent
-            } else if painted_color.is_some() || is_preset_key {
-                key_accent
-            } else {
-                ShellColor::rgba(255, 255, 255, 30)
-            },
-        );
+                (0.95 * scale).max(0.8)
+            };
 
+        canvas.fill_rounded_rect(key_rect, key_r, fill);
+        canvas.stroke_rounded_rect(key_rect, key_r, stroke_w, stroke);
+
+        let bar_h = (3.0 * scale).clamp(1.6, 3.6);
         if painted_color.is_some() || is_preset_key {
-            let bar_h = (2.4 * scale).max(1.8);
             canvas.fill_rect(
                 ShellRect::new(
-                    kx + 2.0 * scale,
-                    ky + kh - bar_h - 1.0,
-                    (kw - 4.0 * scale).max(1.0),
+                    kx + 3.0 * scale,
+                    ky + kh - bar_h - 1.2,
+                    (kw - 6.0 * scale).max(1.0),
                     bar_h,
                 ),
                 key_accent,
             );
-        } else if rgb_alpha > 0.02 {
-            let bar_h = (2.0 * scale).max(1.4);
-            let bar_color =
-                rgb_color.with_alpha((rgb_alpha * 230.0).round().clamp(0.0, 255.0) as u8);
+        } else if rgb_alpha > 0.02 && !is_game_mode_blocked {
             canvas.fill_rect(
                 ShellRect::new(
-                    kx + 2.0 * scale,
-                    ky + kh - bar_h - 1.0,
-                    (kw - 4.0 * scale).max(1.0),
+                    kx + 3.0 * scale,
+                    ky + kh - bar_h - 1.2,
+                    (kw - 6.0 * scale).max(1.0),
                     bar_h,
                 ),
-                bar_color,
+                rgb_color.with_alpha((rgb_alpha * 220.0).round().clamp(0.0, 255.0) as u8),
             );
         }
 
         if has_bind {
             canvas.fill_circle(
-                key_rect.right() - 3.6 * scale,
-                key_rect.y + 3.6 * scale,
-                (1.9 * scale).max(1.5),
+                key_rect.right() - 4.2 * scale,
+                key_rect.y + 4.2 * scale,
+                (2.3 * scale).max(1.8),
                 accent,
             );
         }
 
-        if kw >= 10.0 * scale && (spec.label.len() <= 3 || spec.label == "SPACE") {
-            let unit_w = measure_native_text_width(spec.label, 1.0, false).max(0.5);
-            let max_by_w = (kw - 1.5 * scale) / unit_w;
-            let max_by_h = (kh - 3.0 * scale) * 0.46;
-            let key_font = max_by_w.min(max_by_h).clamp(5.2 * scale, 8.2 * scale);
-            let legend_color = if spec.label == "SPACE" {
-                ShellColor::rgba(220, 228, 240, 140)
-            } else if is_selected {
-                ShellColor::rgb(241, 244, 249)
-            } else {
-                ShellColor::rgba(220, 228, 240, 210)
-            };
+        let is_arrow = matches!(spec.control_id, 0x014C | 0x0155 | 0x0156 | 0x0157);
+        let legend_color = if is_game_mode_blocked {
+            amber
+        } else if is_selected {
+            ShellColor::rgb(255, 255, 255)
+        } else {
+            ShellColor::rgba(232, 238, 248, 224)
+        };
+        if is_arrow {
+            let acx = kx + kw * 0.5;
+            let acy = ky + (kh - bar_h) * 0.5;
+            let ar = (3.4 * scale).min(kh * 0.16).max(2.2);
+            let at = (1.3 * scale).max(1.0);
+            match spec.control_id {
+                0x014C => {
+                    canvas.draw_line(acx, acy + ar, acx, acy - ar, at, legend_color);
+                    canvas.draw_line(
+                        acx - ar * 0.68,
+                        acy - ar * 0.22,
+                        acx,
+                        acy - ar,
+                        at,
+                        legend_color,
+                    );
+                    canvas.draw_line(
+                        acx + ar * 0.68,
+                        acy - ar * 0.22,
+                        acx,
+                        acy - ar,
+                        at,
+                        legend_color,
+                    );
+                }
+                0x0156 => {
+                    canvas.draw_line(acx, acy - ar, acx, acy + ar, at, legend_color);
+                    canvas.draw_line(
+                        acx - ar * 0.68,
+                        acy + ar * 0.22,
+                        acx,
+                        acy + ar,
+                        at,
+                        legend_color,
+                    );
+                    canvas.draw_line(
+                        acx + ar * 0.68,
+                        acy + ar * 0.22,
+                        acx,
+                        acy + ar,
+                        at,
+                        legend_color,
+                    );
+                }
+                0x0155 => {
+                    canvas.draw_line(acx + ar, acy, acx - ar, acy, at, legend_color);
+                    canvas.draw_line(
+                        acx - ar * 0.22,
+                        acy - ar * 0.68,
+                        acx - ar,
+                        acy,
+                        at,
+                        legend_color,
+                    );
+                    canvas.draw_line(
+                        acx - ar * 0.22,
+                        acy + ar * 0.68,
+                        acx - ar,
+                        acy,
+                        at,
+                        legend_color,
+                    );
+                }
+                _ => {
+                    canvas.draw_line(acx - ar, acy, acx + ar, acy, at, legend_color);
+                    canvas.draw_line(
+                        acx + ar * 0.22,
+                        acy - ar * 0.68,
+                        acx + ar,
+                        acy,
+                        at,
+                        legend_color,
+                    );
+                    canvas.draw_line(
+                        acx + ar * 0.22,
+                        acy + ar * 0.68,
+                        acx + ar,
+                        acy,
+                        at,
+                        legend_color,
+                    );
+                }
+            }
+        } else {
+            let display_legend = pretty_key_legend(spec.label);
+            let unit_w_txt = measure_ui_text(display_legend, 1.0, false).max(0.45);
+            let max_by_w = (kw - 4.0 * scale).max(4.0) / unit_w_txt;
+            let max_by_h = (kh - bar_h - 4.0 * scale).max(4.0) * 0.56;
+            let key_font = max_by_w.min(max_by_h).clamp(6.0 * scale, 10.5 * scale);
             canvas.draw_text_no_ellipsis(
-                ShellRect::new(kx, ky, kw, kh - 2.0 * scale),
-                spec.label,
+                ShellRect::new(
+                    kx + 1.0,
+                    ky + 1.0,
+                    (kw - 2.0).max(2.0),
+                    (kh - bar_h - 1.0).max(4.0),
+                ),
+                display_legend,
                 key_font,
-                600,
+                700,
                 false,
                 legend_color,
                 TextAlign::Center,
             );
         }
 
-        hits.push(HitRegion::new(key_rect, HitTarget::SelectTklKey(idx), true));
+        if is_game_mode_blocked {
+            let sy = ky + (kh - bar_h) * 0.5;
+            canvas.draw_line(
+                kx + kw * 0.16,
+                sy,
+                kx + kw * 0.84,
+                sy,
+                (1.4 * scale).max(1.0),
+                amber,
+            );
+        }
+
+        hits.push(HitRegion::new(
+            key_rect,
+            HitTarget::SelectTklKey(idx),
+            enabled,
+        ));
     }
 
-    let legend_y = chassis.bottom() + 10.0 * scale;
-    let mode_label = match lighting.first().map(|z| z.effect) {
-        Some(LightingEffect::Static { .. }) => "Mode: Solid",
-        Some(LightingEffect::Breathing { .. }) => "Mode: Breathing",
-        Some(LightingEffect::ColorCycle { .. }) => "Mode: Color Cycle",
-        Some(LightingEffect::Off) | None => "Mode: Off",
-    };
-    let full_legend = if per_key_paint_mode {
-        format!(
-            "{mode_label} · 0x8081: PAINT ({} keys)",
-            per_key_painted.len()
-        )
-    } else if !per_key_painted.is_empty() && per_key_preset == PerKeyPreset::Off {
-        format!(
-            "{mode_label} · 0x8081: Custom ({} keys)",
-            per_key_painted.len()
-        )
-    } else if per_key_preset == PerKeyPreset::Off {
-        mode_label.to_string()
+    chassis
+}
+
+/// Converts compact matrix keys into calm human keycap legends.
+#[must_use]
+fn pretty_key_legend(raw: &str) -> &str {
+    match raw {
+        "ESC" => "Esc",
+        "ENT" => "Enter",
+        "SHF" => "Shift",
+        "CTL" => "Ctrl",
+        "WIN" => "Win",
+        "ALT" => "Alt",
+        "MNU" => "Menu",
+        "SPACE" => "Space",
+        "TAB" => "Tab",
+        "CAP" => "Caps",
+        "BSP" => "Bksp",
+        "FN" => "Fn",
+        other => other,
+    }
+}
+
+/// Renders the calm Headset `Acoustic Monitor` visual card art (no duplicated header).
+pub fn draw_headset_studio_visual(
+    canvas: &mut Canvas,
+    bounds: ShellRect,
+    scale: f32,
+    theme: &DesignTheme,
+    sidetone: Option<SidetoneLevel>,
+    animation_phase: f32,
+    reduced_motion: bool,
+) {
+    let pct = sidetone.map_or(0, SidetoneLevel::as_percent);
+    let emerald = to_shell_color(theme.colors.success);
+    let cx = bounds.x + bounds.w * 0.5;
+    let cy = bounds.y + bounds.h * 0.48;
+    let r = (bounds.h * 0.30).min(bounds.w * 0.28).min(64.0 * scale);
+    let pulse = if reduced_motion || pct == 0 {
+        0.0
     } else {
-        format!("{mode_label} · 0x8081: {}", per_key_preset.label())
+        (animation_phase * std::f32::consts::TAU).sin() * 2.5 * scale
     };
-    canvas.draw_text(
-        ShellRect::new(bounds.x + pad, legend_y, bounds.w - pad * 2.0, 18.0 * scale),
-        full_legend,
-        12.0 * scale,
-        500,
-        false,
-        to_shell_color(theme.colors.text_secondary),
-        TextAlign::Center,
-        false,
-    );
+    draw_hero_headset_art(canvas, cx, cy, r + pulse, scale, emerald, pct);
 }
 
 fn resolve_lighting_glow(
@@ -733,17 +967,17 @@ fn resolve_lighting_glow(
     reduced_motion: bool,
 ) -> (ShellColor, f32) {
     let Some(zone) = lighting.first() else {
-        return (ShellColor::rgb(56, 189, 248), 0.0);
+        return (ShellColor::rgb(127, 212, 255), 0.0);
     };
     let brightness = f32::from(zone.brightness) / 100.0;
     match zone.effect {
-        LightingEffect::Off => (ShellColor::rgb(56, 189, 248), 0.0),
+        LightingEffect::Off => (ShellColor::rgb(127, 212, 255), 0.0),
         LightingEffect::Static { color } => (rgb_to_shell(color.r, color.g, color.b), brightness),
         LightingEffect::Breathing { color, .. } => {
             let breath = if reduced_motion {
                 1.0
             } else {
-                0.4 + 0.6 * (0.5 + 0.5 * (animation_phase * std::f32::consts::TAU).sin())
+                0.42 + 0.58 * (0.5 + 0.5 * (animation_phase * std::f32::consts::TAU).sin())
             };
             (rgb_to_shell(color.r, color.g, color.b), brightness * breath)
         }
@@ -775,243 +1009,4 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> ShellColor {
         ((g + m) * 255.0).round() as u8,
         ((b + m) * 255.0).round() as u8,
     )
-}
-
-/// Renders the G PRO X headset acoustic monitor vector schematic with sidetone waves.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_headset_schematic(
-    canvas: &mut Canvas,
-    bounds: ShellRect,
-    scale: f32,
-    theme: &DesignTheme,
-    connection_label: &str,
-    sidetone: Option<SidetoneLevel>,
-    animation_phase: f32,
-    reduced_motion: bool,
-) {
-    let pad = 12.0 * scale;
-    let pct = sidetone.map_or(0, SidetoneLevel::as_percent);
-    let status_text = if pct > 0 {
-        format!("Live sidetone · {pct}%")
-    } else {
-        "Sidetone 0%".to_string()
-    };
-    let status_color = if pct > 0 {
-        to_shell_color(theme.colors.success)
-    } else {
-        to_shell_color(theme.colors.text_secondary)
-    };
-
-    let header_font = 12.0 * scale;
-    let right_w = measure_native_text_width(&status_text, header_font, false) + 4.0 * scale;
-    let left_label = "G PRO X · Acoustic monitor";
-    let left_needed = measure_native_text_width(left_label, header_font, false) + 4.0 * scale;
-    let available = (bounds.w - pad * 2.0).max(80.0 * scale);
-
-    if left_needed + 10.0 * scale + right_w <= available {
-        canvas.draw_text(
-            ShellRect::new(
-                bounds.x + pad,
-                bounds.y + 8.0 * scale,
-                left_needed,
-                20.0 * scale,
-            ),
-            left_label,
-            header_font,
-            600,
-            false,
-            to_shell_color(theme.colors.text_tertiary),
-            TextAlign::Left,
-            false,
-        );
-        canvas.draw_numeric_text(
-            ShellRect::new(
-                bounds.right() - pad - right_w,
-                bounds.y + 8.0 * scale,
-                right_w,
-                20.0 * scale,
-            ),
-            status_text,
-            header_font,
-            600,
-            status_color,
-            TextAlign::Right,
-        );
-    } else {
-        canvas.draw_text(
-            ShellRect::new(
-                bounds.x + pad,
-                bounds.y + 6.0 * scale,
-                available,
-                18.0 * scale,
-            ),
-            left_label,
-            header_font,
-            600,
-            false,
-            to_shell_color(theme.colors.text_tertiary),
-            TextAlign::Left,
-            false,
-        );
-        canvas.draw_numeric_text(
-            ShellRect::new(
-                bounds.x + pad,
-                bounds.y + 24.0 * scale,
-                available,
-                18.0 * scale,
-            ),
-            status_text,
-            header_font,
-            600,
-            status_color,
-            TextAlign::Left,
-        );
-    }
-
-    let cx = bounds.x + bounds.w * 0.5;
-    let cy = bounds.y + bounds.h * 0.54;
-    let r = (bounds.h * 0.24).min(68.0 * scale);
-
-    let pill_y = if left_needed + 10.0 * scale + right_w <= available {
-        bounds.y + 38.0 * scale
-    } else {
-        bounds.y + 48.0 * scale
-    };
-    let pill_w = (measure_native_text_width(connection_label, 12.0 * scale, false) + 24.0 * scale)
-        .max(76.0 * scale);
-    let pill = ShellRect::new(cx - pill_w * 0.5, pill_y, pill_w, 24.0 * scale);
-    canvas.fill_rounded_rect(pill, 12.0 * scale, to_shell_color(theme.colors.accent_bg));
-    canvas.stroke_rounded_rect(
-        pill,
-        12.0 * scale,
-        1.0 * scale,
-        to_shell_color(theme.colors.accent_border),
-    );
-    canvas.draw_text(
-        pill,
-        connection_label,
-        12.0 * scale,
-        600,
-        false,
-        to_shell_color(theme.colors.accent),
-        TextAlign::Center,
-        false,
-    );
-
-    let wave_strength = (f32::from(pct) / 100.0) * 0.9;
-    let emerald = to_shell_color(theme.colors.success);
-    if wave_strength > 0.02 {
-        let pulse = if reduced_motion {
-            0.0
-        } else {
-            (animation_phase * std::f32::consts::TAU).sin() * 3.0 * scale
-        };
-        canvas.fill_radial_glow(
-            cx,
-            cy + 8.0 * scale,
-            r * 1.45,
-            emerald.with_alpha((wave_strength * 38.0).round() as u8),
-        );
-        for i in 0..3 {
-            let offset = (i as f32) * 14.0 * scale + pulse * (i as f32 * 0.4 + 0.4);
-            let alpha = ((wave_strength * (1.0 - i as f32 * 0.26)) * 230.0)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            canvas.stroke_arc(
-                cx - r * 0.92,
-                cy + 14.0 * scale,
-                16.0 * scale + offset,
-                std::f32::consts::PI * 0.72,
-                std::f32::consts::PI * 1.28,
-                1.8 * scale,
-                emerald.with_alpha(alpha),
-            );
-            canvas.stroke_arc(
-                cx + r * 0.92,
-                cy + 14.0 * scale,
-                16.0 * scale + offset,
-                -std::f32::consts::PI * 0.28,
-                std::f32::consts::PI * 0.28,
-                1.8 * scale,
-                emerald.with_alpha(alpha),
-            );
-        }
-    }
-
-    canvas.stroke_arc(
-        cx,
-        cy + 12.0 * scale,
-        r,
-        std::f32::consts::PI,
-        std::f32::consts::TAU,
-        10.0 * scale,
-        ShellColor::rgb(42, 49, 64),
-    );
-    canvas.stroke_arc(
-        cx,
-        cy + 12.0 * scale,
-        r + 5.0 * scale,
-        std::f32::consts::PI,
-        std::f32::consts::TAU,
-        1.2 * scale,
-        ShellColor::rgba(255, 255, 255, 42),
-    );
-
-    let cup_w = 30.0 * scale;
-    let cup_h = 56.0 * scale;
-    let left_cup = ShellRect::new(cx - r - cup_w * 0.48, cy + 4.0 * scale, cup_w, cup_h);
-    let right_cup = ShellRect::new(cx + r - cup_w * 0.52, cy + 4.0 * scale, cup_w, cup_h);
-
-    for cup in [left_cup, right_cup] {
-        canvas.fill_rounded_rect_gradient(
-            cup,
-            12.0 * scale,
-            ShellColor::rgb(38, 44, 58),
-            ShellColor::rgb(18, 22, 30),
-        );
-        canvas.stroke_rounded_rect(
-            cup,
-            12.0 * scale,
-            1.4 * scale,
-            ShellColor::rgba(255, 255, 255, 48),
-        );
-    }
-    canvas.fill_circle(
-        left_cup.x + cup_w * 0.5,
-        left_cup.y + cup_h * 0.5,
-        7.5 * scale,
-        ShellColor::rgb(16, 19, 26),
-    );
-    canvas.fill_circle(
-        right_cup.x + cup_w * 0.5,
-        right_cup.y + cup_h * 0.5,
-        7.5 * scale,
-        ShellColor::rgb(16, 19, 26),
-    );
-
-    canvas.draw_line(
-        left_cup.x + cup_w * 0.45,
-        left_cup.bottom() - 8.0 * scale,
-        cx - 14.0 * scale,
-        left_cup.bottom() + 26.0 * scale,
-        3.2 * scale,
-        ShellColor::rgb(52, 60, 76),
-    );
-    let mic_color = if pct > 0 {
-        emerald
-    } else {
-        ShellColor::rgb(110, 122, 144)
-    };
-    canvas.fill_circle(
-        cx - 14.0 * scale,
-        left_cup.bottom() + 26.0 * scale,
-        5.2 * scale,
-        ShellColor::rgb(38, 44, 58),
-    );
-    canvas.fill_circle(
-        cx - 14.0 * scale,
-        left_cup.bottom() + 26.0 * scale,
-        2.8 * scale,
-        mic_color,
-    );
 }

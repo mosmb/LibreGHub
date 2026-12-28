@@ -4,6 +4,7 @@ use domain::{
     AutoPowerOffTimeout, ButtonAction, HeadsetEqPreset, LiftOffDistance, MacroStep, PerKeyPreset,
     PollingRate,
 };
+use ui::{ActionCategory, Route, StudioTab};
 use win32_shell::ShellRect;
 
 /// Rich preset actions assignable from the Workbench button/key editor.
@@ -54,64 +55,123 @@ pub enum ButtonActionPreset {
 }
 
 impl ButtonActionPreset {
-    /// Compact preset list for mouse button editor pills.
-    pub const MOUSE_PRESETS: [Self; 11] = [
-        Self::Default,
-        Self::DpiCycle,
-        Self::DpiShift,
-        Self::ProfileCycle,
-        Self::MediaPlayPause,
-        Self::MediaMute,
-        Self::CtrlC,
-        Self::CtrlV,
-        Self::F13,
-        Self::PushToTalk,
-        Self::Disabled,
-    ];
-
-    /// Compact preset list for keyboard key remap pills.
-    pub const KEY_PRESETS: [Self; 9] = [
-        Self::Default,
-        Self::CtrlC,
-        Self::CtrlV,
-        Self::AltTab,
-        Self::F13,
-        Self::MediaPlayPause,
-        Self::MediaMute,
-        Self::MacroSlot1,
-        Self::Disabled,
-    ];
-
-    /// Short pill label for the Workbench button/key editor.
+    /// Action category used by button and key filter pills.
     #[must_use]
-    pub const fn short_label(self) -> &'static str {
+    pub const fn category(self) -> ActionCategory {
         match self {
-            Self::Default => "DEF",
-            Self::Disabled => "OFF",
-            Self::MouseButton(1) => "MB1",
-            Self::MouseButton(2) => "MB2",
-            Self::MouseButton(3) => "MB3",
-            Self::MouseButton(4) => "MB4",
-            Self::MouseButton(5) => "MB5",
-            Self::MouseButton(_) => "MB",
-            Self::MediaPlayPause => "PLAY",
-            Self::MediaMute => "MUTE",
-            Self::MediaVolUp => "VOL+",
-            Self::MediaVolDown => "VOL-",
-            Self::MediaNext => "NEXT",
-            Self::MediaPrev => "PREV",
-            Self::DpiCycle => "DPI",
-            Self::DpiShift => "SHIFT",
-            Self::DpiUp => "DPI+",
-            Self::DpiDown => "DPI-",
-            Self::ProfileCycle => "PROF",
-            Self::CtrlC => "C+C",
-            Self::CtrlV => "C+V",
-            Self::AltTab => "A+TAB",
+            Self::Default | Self::Disabled => ActionCategory::Standard,
+            Self::MouseButton(_)
+            | Self::DpiCycle
+            | Self::DpiShift
+            | Self::DpiUp
+            | Self::DpiDown
+            | Self::ProfileCycle => ActionCategory::Mouse,
+            Self::MediaPlayPause
+            | Self::MediaMute
+            | Self::MediaVolUp
+            | Self::MediaVolDown
+            | Self::MediaNext
+            | Self::MediaPrev => ActionCategory::Media,
+            Self::CtrlC | Self::CtrlV | Self::AltTab | Self::F13 | Self::F14 | Self::PushToTalk => {
+                ActionCategory::Shortcuts
+            }
+            Self::MacroSlot1 => ActionCategory::Macros,
+        }
+    }
+
+    /// Mouse action presets belonging to `category`.
+    #[must_use]
+    pub fn mouse_presets_for(category: ActionCategory) -> &'static [Self] {
+        match category {
+            ActionCategory::Standard => &[Self::Default, Self::Disabled],
+            ActionCategory::Mouse => &[
+                Self::MouseButton(1),
+                Self::MouseButton(2),
+                Self::MouseButton(3),
+                Self::MouseButton(4),
+                Self::MouseButton(5),
+                Self::DpiCycle,
+                Self::DpiShift,
+                Self::DpiUp,
+                Self::DpiDown,
+                Self::ProfileCycle,
+            ],
+            ActionCategory::Media => &[
+                Self::MediaPlayPause,
+                Self::MediaNext,
+                Self::MediaPrev,
+                Self::MediaVolUp,
+                Self::MediaVolDown,
+                Self::MediaMute,
+            ],
+            ActionCategory::Shortcuts => &[
+                Self::CtrlC,
+                Self::CtrlV,
+                Self::AltTab,
+                Self::F13,
+                Self::F14,
+                Self::PushToTalk,
+            ],
+            ActionCategory::Macros => &[Self::MacroSlot1],
+        }
+    }
+
+    /// Keyboard key action presets belonging to `category`.
+    #[must_use]
+    pub fn key_presets_for(category: ActionCategory) -> &'static [Self] {
+        match category {
+            ActionCategory::Standard => &[Self::Default, Self::Disabled],
+            ActionCategory::Mouse => &[Self::DpiCycle, Self::ProfileCycle],
+            ActionCategory::Media => &[
+                Self::MediaPlayPause,
+                Self::MediaNext,
+                Self::MediaPrev,
+                Self::MediaVolUp,
+                Self::MediaVolDown,
+                Self::MediaMute,
+            ],
+            ActionCategory::Shortcuts => &[
+                Self::CtrlC,
+                Self::CtrlV,
+                Self::AltTab,
+                Self::F13,
+                Self::F14,
+                Self::PushToTalk,
+            ],
+            ActionCategory::Macros => &[Self::MacroSlot1],
+        }
+    }
+
+    /// Human-readable label shown inside action picker pills.
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Disabled => "Disabled",
+            Self::MouseButton(1) => "Mouse 1",
+            Self::MouseButton(2) => "Mouse 2",
+            Self::MouseButton(3) => "Mouse 3",
+            Self::MouseButton(4) => "Mouse 4",
+            Self::MouseButton(5) => "Mouse 5",
+            Self::MouseButton(_) => "Mouse",
+            Self::MediaPlayPause => "Play / Pause",
+            Self::MediaMute => "Mute Audio",
+            Self::MediaVolUp => "Volume Up",
+            Self::MediaVolDown => "Volume Down",
+            Self::MediaNext => "Next Track",
+            Self::MediaPrev => "Previous Track",
+            Self::DpiCycle => "DPI Cycle",
+            Self::DpiShift => "DPI Shift",
+            Self::DpiUp => "DPI Up",
+            Self::DpiDown => "DPI Down",
+            Self::ProfileCycle => "Profile Cycle",
+            Self::CtrlC => "Copy (Ctrl+C)",
+            Self::CtrlV => "Paste (Ctrl+V)",
+            Self::AltTab => "Switch App (Alt+Tab)",
             Self::F13 => "F13",
             Self::F14 => "F14",
-            Self::PushToTalk => "PTT",
-            Self::MacroSlot1 => "MACRO",
+            Self::PushToTalk => "Push-to-Talk",
+            Self::MacroSlot1 => "Macro Slot 1",
         }
     }
 
@@ -162,18 +222,36 @@ impl ButtonActionPreset {
     }
 }
 
-/// Logical 96-DPI default desktop window width (`SPEC.md` Section 2.1).
+/// Logical 96-DPI compact desktop window width.
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1040.0;
-/// Logical 96-DPI default desktop window height (`SPEC.md` Section 2.1).
+/// Logical 96-DPI compact desktop window height.
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 680.0;
+/// Logical 96-DPI Nocturne default desktop window width.
+pub const NOCTURNE_DEFAULT_WIDTH: f32 = 1280.0;
+/// Logical 96-DPI Nocturne default desktop window height.
+pub const NOCTURNE_DEFAULT_HEIGHT: f32 = 800.0;
+/// Logical width threshold below which Studio 2-column splits stack vertically.
+pub const STUDIO_STACK_WIDTH: f32 = 1060.0;
 /// Logical width threshold below which the split pane collapses to a single column.
 pub const STACK_BREAKPOINT_WIDTH: f32 = 860.0;
 /// DPI/text scale threshold at or above which shell and split panes stack vertically.
-pub const STACK_DPI_SCALE: f32 = 1.8;
-/// Fixed left device rail logical width.
-pub const RAIL_WIDTH: f32 = 244.0;
-/// Maximum logical width for the inner controls card stack on wide/maximized windows.
-pub const MAX_CONTROLS_CONTENT_WIDTH: f32 = 880.0;
+pub const STACK_DPI_SCALE: f32 = 1.5;
+/// Collapsed left icon rail logical width.
+pub const RAIL_COLLAPSED_WIDTH: f32 = 72.0;
+/// Expanded left navigation rail logical width.
+pub const RAIL_EXPANDED_WIDTH: f32 = 224.0;
+/// Full-width Nocturne top bar height.
+pub const TOP_BAR_HEIGHT: f32 = 64.0;
+/// Full-width Nocturne slim bottom status bar height.
+pub const BOTTOM_BAR_HEIGHT: f32 = 40.0;
+/// Full-width amber read-only safety strip height when active.
+pub const READ_ONLY_BANNER_HEIGHT: f32 = 38.0;
+/// Maximum logical width for inner workspace content on wide/ultrawide displays.
+pub const CONTENT_MAX_WIDTH: f32 = 1320.0;
+/// Maximum logical width for the interactive TKL keyboard schematic.
+pub const TKL_MAX_WIDTH: f32 = 960.0;
+/// Logical width of the centered Global Quick Find modal.
+pub const QUICK_FIND_WIDTH: f32 = 560.0;
 
 /// Cached viewport geometry and dynamic scroll ceilings updated on each main render pass.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -215,12 +293,10 @@ pub fn measure_native_text_width(text: &str, size_px: f32, monospace: bool) -> f
         .sum::<f32>()
         * size_px
 }
-/// Logical titlebar height (`SPEC.md` Section 2.1).
-pub const TITLEBAR_HEIGHT: f32 = 40.0;
-/// Logical System Tray popover width (`SPEC.md` Section 4).
-pub const TRAY_POPOVER_WIDTH: f32 = 352.0;
-/// Logical import modal maximum width (`SPEC.md` Section 5).
-pub const IMPORT_MODAL_MAX_WIDTH: f32 = 680.0;
+/// Logical System Tray popover width.
+pub const TRAY_POPOVER_WIDTH: f32 = 356.0;
+/// Logical import modal maximum width.
+pub const IMPORT_MODAL_MAX_WIDTH: f32 = 640.0;
 /// Upper DPI slider ceiling matching HERO 25K / HERO 2 sensors in 50 DPI increments.
 pub const DPI_SLIDER_MAX: u16 = 25_600;
 
@@ -283,8 +359,34 @@ impl MouseZone {
 /// Interactive button/control action target associated with a screen rectangle.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HitTarget {
+    /// Absorbs pointer clicks on floating chrome so clicks do not fall through to underlying controls.
+    NoOp,
     /// Titlebar `Import G HUB` action button.
     OpenImportModal,
+    /// Toggle left navigation rail (`72 px` <-> `224 px`).
+    ToggleSidebar,
+    /// Navigate to a top-level shell route.
+    Navigate(Route),
+    /// Select the featured device index inside the Home Hero showcase card.
+    SelectHeroDevice(usize),
+    /// Run the Hero secondary quick action for `device_id`.
+    HeroQuickAction(String),
+    /// Switch active tab inside the current Device Studio.
+    SelectStudioTab(StudioTab),
+    /// Expand or collapse Mouse `Advanced Sensor` controls.
+    ToggleAdvancedSensor,
+    /// Filter button/key action presets by category.
+    SelectActionCategory(ActionCategory),
+    /// Open the global Quick Find overlay.
+    OpenQuickFind,
+    /// Close the global Quick Find overlay.
+    CloseQuickFind,
+    /// Execute a filtered Quick Find row by visible index.
+    ExecuteQuickFindHit(usize),
+    /// Expand or collapse Settings `Hardware Diagnostics`.
+    ToggleHardwareDiagnostics,
+    /// Export an anonymized diagnostics report.
+    ExportBugReport,
     /// Titlebar `Tray` / minimize-to-tray button.
     MinimizeToTray,
     /// Select a device in the left rail by ID.
@@ -293,6 +395,8 @@ pub enum HitTarget {
     SelectSlot(u8),
     /// Select an active DPI stage index (`0..=4`).
     SelectDpiStage(u8),
+    /// Set the active DPI stage to a quick-preset DPI value (`400`, `800`, `1600`, `3200`).
+    SetActiveDpiPreset(u16),
     /// Interactive DPI slider track (physical rect stored alongside).
     DpiSlider {
         /// Horizontal slider track bounds.
@@ -317,19 +421,17 @@ pub enum HitTarget {
     ImportProfileJson,
     /// Select a built-in hardware headset EQ preset (`0x8310`).
     SelectHeadsetEqPreset(HeadsetEqPreset),
-    /// Increment or decrement a single hardware headset EQ band gain (`0x8310`).
-    AdjustHeadsetEqBand {
+    /// Interactive vertical slider for a hardware headset EQ band (`0x8310`).
+    HeadsetEqBandSlider {
         /// Zero-based EQ band index.
         band_index: usize,
-        /// Signed gain step in dB (`+1` or `-1`).
-        delta_db: i8,
+        /// Vertical track bounds (`y` = `+max_db`, `bottom()` = `-min_db`).
+        track: ShellRect,
     },
     /// Select a headset auto-power-off timeout (`0x1F20` v2+).
     SelectAutoPowerOff(AutoPowerOffTimeout),
     /// Select a clickable mouse schematic zone.
     SelectMouseZone(MouseZone),
-    /// Cycle the onboard button action bound to the selected mouse zone.
-    CycleMouseButtonAction,
     /// Assign a rich action preset to the selected mouse zone.
     SelectMouseActionPreset(ButtonActionPreset),
     /// Append a bytecode step to the draft onboard macro editor.
@@ -363,8 +465,6 @@ pub enum HitTarget {
         /// Horizontal slider track bounds.
         track: ShellRect,
     },
-    /// Cycle the onboard binding for the currently selected keyboard key.
-    CycleKeyAction,
     /// Assign a rich action preset to the currently selected keyboard key.
     SelectKeyActionPreset(ButtonActionPreset),
     /// Interactive headset sidetone slider track (`0..=100`).

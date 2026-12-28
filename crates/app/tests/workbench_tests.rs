@@ -177,7 +177,7 @@ fn two_hundred_dpi_stacked_layout_renders_without_panic() {
     let frame = controller.render_main(1040, 1180, metrics);
     assert_eq!(frame.framebuffer.width, 1040);
     assert_eq!(frame.framebuffer.height, 1180);
-    assert!(frame.texts.iter().any(|t| t.text.contains("Connected (3)")));
+    assert!(frame.texts.iter().any(|t| t.text == "3 connected"));
 }
 
 #[test]
@@ -198,8 +198,7 @@ fn scrolled_controls_hits_are_clipped_to_controls_pane() {
             app::workbench::HitTarget::SelectSlot(_)
             | app::workbench::HitTarget::SelectDpiStage(_)
             | app::workbench::HitTarget::DpiSlider { .. }
-            | app::workbench::HitTarget::SelectPollingRate(_)
-            | app::workbench::HitTarget::CycleMouseButtonAction => {
+            | app::workbench::HitTarget::SelectPollingRate(_) => {
                 assert!(
                     region.rect.y >= header_bottom - 0.5,
                     "scrolled hit leaked into header: {:?}",
@@ -219,13 +218,17 @@ fn scrolled_controls_hits_are_clipped_to_controls_pane() {
 #[test]
 fn dpi_slider_drag_supports_25600_dpi_and_numeric_readouts_disable_ellipsis() {
     let mut controller = WorkbenchController::new_mock();
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
     let metrics = HostMetrics {
         memory_mb: Some(11.4),
         reduced_motion: true,
         dpi_scale: 1.0,
     };
     let (frame, hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
     assert!(frame
         .texts
         .iter()
@@ -233,7 +236,7 @@ fn dpi_slider_drag_supports_25600_dpi_and_numeric_readouts_disable_ellipsis() {
     assert!(frame
         .texts
         .iter()
-        .any(|t| t.text.contains("Memory:") && t.no_ellipsis));
+        .any(|t| t.text.contains("NOCTURNE") && t.no_ellipsis));
 
     let slider_hit = hits
         .iter()
@@ -242,7 +245,7 @@ fn dpi_slider_drag_supports_25600_dpi_and_numeric_readouts_disable_ellipsis() {
             _ => None,
         })
         .expect("dpi slider hit region");
-    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: slider_hit.right(),
@@ -709,7 +712,10 @@ fn select_slot_in_host_mode_skips_set_current_profile_and_banner() {
     controller.devices.clear();
     controller.selected_device_id = None;
     controller.add_hydrated_mock_session(DeviceSession::new(transport));
-    controller.select_device("g-pro-x-lightspeed");
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::Profiles,
+    });
 
     let metrics = HostMetrics {
         memory_mb: Some(12.0),
@@ -717,8 +723,8 @@ fn select_slot_in_host_mode_skips_set_current_profile_and_banner() {
         dpi_scale: 1.0,
     };
     let (_frame, hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
-    let _ = controller.render_main(1040, 680, metrics);
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
     let slot_rect = hits
         .iter()
         .find_map(|r| match r.target {
@@ -754,7 +760,10 @@ fn repeated_sidetone_drag_at_same_percent_emits_single_write() {
     controller.devices.clear();
     controller.selected_device_id = None;
     controller.add_hydrated_mock_session(DeviceSession::new(MockTransport::g_pro_x_headset()));
-    controller.select_device("g-pro-x-headset");
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-headset".to_string(),
+        tab: ui::StudioTab::HeadsetSound,
+    });
 
     let metrics = HostMetrics {
         memory_mb: Some(12.0),
@@ -762,8 +771,8 @@ fn repeated_sidetone_drag_at_same_percent_emits_single_write() {
         dpi_scale: 1.0,
     };
     let (_frame, hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
-    let _ = controller.render_main(1040, 680, metrics);
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
     let track = hits
         .iter()
         .find_map(|r| match r.target {
@@ -945,15 +954,15 @@ fn automation_card_hits_and_startup_menu_toggle_state() {
     let _ = controller.handle_event(ShellEvent::TrayMenuToggleStartup);
     assert!(controller.startup_enabled());
 
-    controller.controls_scroll_y = 320.0;
+    controller.navigate(ui::Route::Automation);
     let metrics = HostMetrics {
         memory_mb: Some(11.4),
         reduced_motion: true,
         dpi_scale: 1.0,
     };
     let (_frame, hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
-    let _ = controller.render_main(1040, 680, metrics);
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
 
     let master_rect = hits
         .iter()
@@ -969,20 +978,6 @@ fn automation_card_hits_and_startup_menu_toggle_state() {
             _ => None,
         })
         .expect("ToggleAutoSwitchRule(cs2) hit region");
-    let startup_rect = hits
-        .iter()
-        .find_map(|r| match r.target {
-            app::workbench::HitTarget::ToggleStartWithWindows => Some(r.rect),
-            _ => None,
-        })
-        .expect("ToggleStartWithWindows hit region");
-
-    let _ = controller.handle_event(ShellEvent::PointerDown {
-        window: WindowKind::Main,
-        x: master_rect.x + master_rect.w * 0.5,
-        y: master_rect.y + master_rect.h * 0.5,
-    });
-    assert!(!controller.auto_switch_config.enabled);
 
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
@@ -999,6 +994,24 @@ fn automation_card_hits_and_startup_menu_toggle_state() {
             .enabled
     );
 
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: master_rect.x + master_rect.w * 0.5,
+        y: master_rect.y + master_rect.h * 0.5,
+    });
+    assert!(!controller.auto_switch_config.enabled);
+
+    controller.navigate(ui::Route::Settings);
+    let (_s_frame, s_hits) =
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
+    let startup_rect = s_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::ToggleStartWithWindows => Some(r.rect),
+            _ => None,
+        })
+        .expect("ToggleStartWithWindows hit region");
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: startup_rect.x + startup_rect.w * 0.5,
@@ -1329,7 +1342,10 @@ fn keyboard_per_key_preset_pills_apply_ram_only_and_respect_read_only_and_clippi
     controller.selected_device_id = None;
     controller
         .add_hydrated_mock_session(DeviceSession::new(MockTransport::g915_x_lightspeed_tkl()));
-    controller.select_device("g915-x-lightspeed-tkl");
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardLighting,
+    });
     assert!(
         controller
             .active_device()
@@ -1344,9 +1360,9 @@ fn keyboard_per_key_preset_pills_apply_ram_only_and_respect_read_only_and_clippi
         dpi_scale: 1.0,
     };
     let (frame, hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
-    let _ = controller.render_main(1040, 680, metrics);
-    assert!(frame.texts.iter().any(|t| t.text.contains("PER-KEY")));
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
+    assert!(frame.texts.iter().any(|t| t.text == "Quick Key Zones"));
 
     let fps_hit = hits
         .iter()
@@ -1399,31 +1415,31 @@ fn keyboard_per_key_preset_pills_apply_ram_only_and_respect_read_only_and_clippi
         .any(|p| p.feature_index() == per_key_idx && p.function_id() == 0x07));
 
     let (fps_frame, _) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
     assert!(fps_frame
         .texts
         .iter()
         .any(|t| t.text.contains("FPS (WASD / ZQSD)")));
 
-    controller.controls_scroll_y = 220.0;
+    controller.controls_scroll_y = 120.0;
     let (_scrolled_frame, scrolled_hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
-    let header_bottom = 40.0 + 52.0;
-    let commit_top = 680.0 - 48.0;
+        app::workbench::renderer::render_main_window(&controller, 1280, 680, metrics);
+    let header_bottom = app::workbench::layout::TOP_BAR_HEIGHT;
+    let bottom_top = 680.0 - app::workbench::layout::BOTTOM_BAR_HEIGHT;
     for region in scrolled_hits {
         if matches!(
             region.target,
             app::workbench::HitTarget::SelectPerKeyPreset(_)
         ) {
             assert!(region.rect.y >= header_bottom - 0.5);
-            assert!(region.rect.bottom() <= commit_top + 0.5);
+            assert!(region.rect.bottom() <= bottom_top + 0.5);
         }
     }
 
     controller.controls_scroll_y = 0.0;
     controller.lock_active_read_only("test read-only");
     controller.clear_mock_recorded_requests("g915-x-lightspeed-tkl");
-    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: fps_hit.x + fps_hit.w * 0.5,
@@ -1438,6 +1454,11 @@ fn keyboard_per_key_preset_pills_apply_ram_only_and_respect_read_only_and_clippi
 #[test]
 fn lot_b_mouse_xy_lod_and_backup_restore_export_import() {
     let mut controller = WorkbenchController::new_mock();
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    controller.advanced_sensor_expanded = true;
     let metrics = HostMetrics {
         memory_mb: Some(11.4),
         reduced_motion: true,
@@ -1445,7 +1466,7 @@ fn lot_b_mouse_xy_lod_and_backup_restore_export_import() {
     };
 
     let (_frame, hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
     let toggle_xy = hits
         .iter()
         .find_map(|r| match r.target {
@@ -1460,15 +1481,8 @@ fn lot_b_mouse_xy_lod_and_backup_restore_export_import() {
             _ => None,
         })
         .expect("LOD HIGH pill");
-    let restore_btn = hits
-        .iter()
-        .find_map(|r| match r.target {
-            app::workbench::HitTarget::RestoreLatestBackup if r.enabled => Some(r.rect),
-            _ => None,
-        })
-        .expect("enabled Restore Latest button");
 
-    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: toggle_xy.x + toggle_xy.w * 0.5,
@@ -1483,7 +1497,7 @@ fn lot_b_mouse_xy_lod_and_backup_restore_export_import() {
     );
 
     let (_split_frame, split_hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
     assert!(split_hits
         .iter()
         .any(|r| matches!(r.target, app::workbench::HitTarget::DpiYSlider { .. })));
@@ -1498,7 +1512,20 @@ fn lot_b_mouse_xy_lod_and_backup_restore_export_import() {
         Some(domain::LiftOffDistance::High)
     );
 
-    let _ = controller.render_main(1040, 680, metrics);
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::Profiles,
+    });
+    let (_p_frame, p_hits) =
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
+    let restore_btn = p_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::RestoreLatestBackup if r.enabled => Some(r.rect),
+            _ => None,
+        })
+        .expect("enabled Restore Latest button");
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: restore_btn.x + restore_btn.w * 0.5,
@@ -1537,7 +1564,10 @@ fn lot_b_mouse_xy_lod_and_backup_restore_export_import() {
 #[test]
 fn lot_b_headset_eq_and_auto_power_off_controls_and_ro_guard() {
     let mut controller = WorkbenchController::new_mock();
-    controller.select_device("g-pro-x-headset");
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-headset".to_string(),
+        tab: ui::StudioTab::HeadsetSound,
+    });
     let metrics = HostMetrics {
         memory_mb: Some(11.4),
         reduced_motion: true,
@@ -1545,11 +1575,12 @@ fn lot_b_headset_eq_and_auto_power_off_controls_and_ro_guard() {
     };
 
     let (frame, hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
-    assert!(frame.texts.iter().any(|t| t.text == "Hardware EQ"));
-    assert!(frame.texts.iter().any(|t| t.text.contains("HID++ 0x8310")));
-    assert!(frame.texts.iter().any(|t| t.text == "Auto Power Off"));
-    assert!(frame.texts.iter().any(|t| t.text.contains("HID++ 0x1F20")));
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
+    assert!(frame.texts.iter().any(|t| t.text == "Equalizer"));
+    assert!(
+        !frame.texts.iter().any(|t| t.text.contains("0x8310")),
+        "primary Headset Studio must not leak raw hex 0x8310"
+    );
 
     let fps_pill = hits
         .iter()
@@ -1560,27 +1591,18 @@ fn lot_b_headset_eq_and_auto_power_off_controls_and_ro_guard() {
             _ => None,
         })
         .expect("FPS EQ preset pill");
-    let off_pill = hits
+    let band0_slider = hits
         .iter()
         .find_map(|r| match r.target {
-            app::workbench::HitTarget::SelectAutoPowerOff(t) if t.as_minutes() == 30 => {
-                Some(r.rect)
-            }
-            _ => None,
-        })
-        .expect("30m auto-off pill");
-    let band0_up = hits
-        .iter()
-        .find_map(|r| match r.target {
-            app::workbench::HitTarget::AdjustHeadsetEqBand {
+            app::workbench::HitTarget::HeadsetEqBandSlider {
                 band_index: 0,
-                delta_db: 1,
-            } => Some(r.rect),
+                track,
+            } => Some(track),
             _ => None,
         })
-        .expect("band 0 +1 dB zone");
+        .expect("band 0 vertical EQ slider track");
 
-    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: fps_pill.x + fps_pill.w * 0.5,
@@ -1601,8 +1623,13 @@ fn lot_b_headset_eq_and_auto_power_off_controls_and_ro_guard() {
         .gains_db[0];
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
-        x: band0_up.x + band0_up.w * 0.5,
-        y: band0_up.y + band0_up.h * 0.5,
+        x: band0_slider.x,
+        y: band0_slider.y + band0_slider.h * 0.1,
+    });
+    let _ = controller.handle_event(ShellEvent::PointerUp {
+        window: WindowKind::Main,
+        x: band0_slider.x,
+        y: band0_slider.y + band0_slider.h * 0.1,
     });
     let gain_after = controller
         .active_device()
@@ -1612,8 +1639,32 @@ fn lot_b_headset_eq_and_auto_power_off_controls_and_ro_guard() {
         .as_ref()
         .unwrap()
         .gains_db[0];
-    assert_eq!(gain_after, gain_before + 1);
+    assert!(
+        gain_after > gain_before,
+        "expected vertical EQ drag upward to increase gain ({gain_before} -> {gain_after})"
+    );
 
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-headset".to_string(),
+        tab: ui::StudioTab::HeadsetPower,
+    });
+    let (pwr_frame, pwr_hits) =
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
+    assert!(pwr_frame.texts.iter().any(|t| t.text == "Auto Sleep"));
+    assert!(
+        !pwr_frame.texts.iter().any(|t| t.text.contains("0x1F20")),
+        "Headset Power tab must not leak raw hex 0x1F20"
+    );
+    let off_pill = pwr_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SelectAutoPowerOff(t) if t.as_minutes() == 30 => {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("30m auto-off pill");
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: off_pill.x + off_pill.w * 0.5,
@@ -1631,16 +1682,21 @@ fn lot_b_headset_eq_and_auto_power_off_controls_and_ro_guard() {
 
     controller.lock_active_read_only("headset test lock");
     controller.clear_mock_recorded_requests("g-pro-x-headset");
-    let _ = controller.render_main(1040, 680, metrics);
-    let _ = controller.handle_event(ShellEvent::PointerDown {
-        window: WindowKind::Main,
-        x: fps_pill.x + fps_pill.w * 0.5,
-        y: fps_pill.y + fps_pill.h * 0.5,
-    });
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: off_pill.x + off_pill.w * 0.5,
         y: off_pill.y + off_pill.h * 0.5,
+    });
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-headset".to_string(),
+        tab: ui::StudioTab::HeadsetSound,
+    });
+    let _ = controller.render_main(1280, 800, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: fps_pill.x + fps_pill.w * 0.5,
+        y: fps_pill.y + fps_pill.h * 0.5,
     });
     assert!(controller
         .mock_recorded_requests("g-pro-x-headset")
@@ -1665,8 +1721,14 @@ fn select_lod_preserves_unrelated_dirty_onboard_edits() {
         .expect("4kHz supported");
     assert!(controller.active_device().unwrap().panel.is_dirty);
 
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    controller.advanced_sensor_expanded = true;
+
     let (_frame, hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
     let lod_high = hits
         .iter()
         .find_map(|r| match r.target {
@@ -1675,7 +1737,7 @@ fn select_lod_preserves_unrelated_dirty_onboard_edits() {
         })
         .expect("LOD HIGH pill");
 
-    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: lod_high.x + lod_high.w * 0.5,
@@ -1714,9 +1776,13 @@ fn lot_d_workbench_button_macro_gamemode_fn_and_per_key_painter() {
         dpi_scale: 1.0,
     };
 
-    controller.controls_scroll_y = 120.0;
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseButtons,
+    });
+    controller.selected_action_category = ui::ActionCategory::Mouse;
     let (_frame, hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
     let shift_pill = hits
         .iter()
         .find_map(|r| match r.target {
@@ -1726,24 +1792,16 @@ fn lot_d_workbench_button_macro_gamemode_fn_and_per_key_painter() {
             _ => None,
         })
         .expect("DPI Shift preset pill");
-    let add_key_a = hits
+    let add_key_m = hits
         .iter()
         .find_map(|r| match r.target {
-            app::workbench::HitTarget::AddMacroStep(domain::MacroStep::KeyDown(0x04)) => {
+            app::workbench::HitTarget::AddMacroStep(domain::MacroStep::KeyDown(0x10)) => {
                 Some(r.rect)
             }
             _ => None,
         })
-        .expect("+A macro step button");
-    let save_macro = hits
-        .iter()
-        .find_map(|r| match r.target {
-            app::workbench::HitTarget::SaveMacroSector => Some(r.rect),
-            _ => None,
-        })
-        .expect("SAVE macro button");
-
-    let _ = controller.render_main(1040, 680, metrics);
+        .expect("+ Key Step macro button");
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: shift_pill.x + shift_pill.w * 0.5,
@@ -1763,9 +1821,19 @@ fn lot_d_workbench_button_macro_gamemode_fn_and_per_key_painter() {
 
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
-        x: add_key_a.x + add_key_a.w * 0.5,
-        y: add_key_a.y + add_key_a.h * 0.5,
+        x: add_key_m.x + add_key_m.w * 0.5,
+        y: add_key_m.y + add_key_m.h * 0.5,
     });
+    let (_m_frame, m_hits) =
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
+    let save_macro = m_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SaveMacroSector => Some(r.rect),
+            _ => None,
+        })
+        .expect("Save Macro button");
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: save_macro.x + save_macro.w * 0.5,
@@ -1782,30 +1850,26 @@ fn lot_d_workbench_button_macro_gamemode_fn_and_per_key_painter() {
         Some("Macro saved to sector 6")
     );
 
-    controller.select_device("g915-x-lightspeed-tkl");
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardKeys,
+    });
     let (_kb_frame, kb_hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
     let win_toggle = kb_hits
         .iter()
         .find_map(|r| match r.target {
             app::workbench::HitTarget::ToggleGameModeKey(0xE3) => Some(r.rect),
             _ => None,
         })
-        .expect("WIN KEY toggle");
+        .expect("Win toggle");
     let fn_toggle = kb_hits
         .iter()
         .find_map(|r| match r.target {
             app::workbench::HitTarget::ToggleFnInversion => Some(r.rect),
             _ => None,
         })
-        .expect("FN LOCK toggle");
-    let paint_toggle = kb_hits
-        .iter()
-        .find_map(|r| match r.target {
-            app::workbench::HitTarget::TogglePerKeyPaintMode => Some(r.rect),
-            _ => None,
-        })
-        .expect("PAINT toggle");
+        .expect("Fn inversion toggle");
     let w_key_idx = app::workbench::layout::TKL_KEYS
         .iter()
         .position(|k| k.label == "W")
@@ -1818,7 +1882,7 @@ fn lot_d_workbench_button_macro_gamemode_fn_and_per_key_painter() {
         })
         .expect("W keycap rect");
 
-    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: win_toggle.x + win_toggle.w * 0.5,
@@ -1844,6 +1908,27 @@ fn lot_d_workbench_button_macro_gamemode_fn_and_per_key_painter() {
         .fn_inversion
         .is_some_and(|s| s.inverted));
 
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardLighting,
+    });
+    let (_l_frame, l_hits) =
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
+    let paint_toggle = l_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::TogglePerKeyPaintMode => Some(r.rect),
+            _ => None,
+        })
+        .expect("Paint Keys toggle");
+    let w_paint_rect = l_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SelectTklKey(idx) if idx == w_key_idx => Some(r.rect),
+            _ => None,
+        })
+        .expect("W keycap rect in Lighting tab");
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: paint_toggle.x + paint_toggle.w * 0.5,
@@ -1851,8 +1936,8 @@ fn lot_d_workbench_button_macro_gamemode_fn_and_per_key_painter() {
     });
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
-        x: w_rect.x + w_rect.w * 0.5,
-        y: w_rect.y + w_rect.h * 0.5,
+        x: w_paint_rect.x + w_paint_rect.w * 0.5,
+        y: w_paint_rect.y + w_paint_rect.h * 0.5,
     });
     assert_eq!(
         controller
@@ -1872,7 +1957,17 @@ fn lot_d_workbench_button_macro_gamemode_fn_and_per_key_painter() {
 
     controller.lock_active_read_only("lot-d ro check");
     controller.clear_mock_recorded_requests("g915-x-lightspeed-tkl");
-    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
+    let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: w_paint_rect.x + w_paint_rect.w * 0.5,
+        y: w_paint_rect.y + w_paint_rect.h * 0.5,
+    });
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardKeys,
+    });
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: win_toggle.x + win_toggle.w * 0.5,
@@ -1937,7 +2032,10 @@ fn lot_d_review_regressions_backup_filter_theme_sync_painter_and_macro_sector() 
         Some("Restored slot 7 (pre-restore backup saved)")
     );
 
-    controller.select_device("g915-x-lightspeed-tkl");
+    controller.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardLighting,
+    });
     assert_eq!(controller.active_device().unwrap().panel.macro_sector, 4);
 
     let kb = controller.active_device_mut().unwrap();
@@ -1946,7 +2044,7 @@ fn lot_d_review_regressions_backup_filter_theme_sync_painter_and_macro_sector() 
     controller
         .save_current_per_key_theme("Custom 2".into())
         .expect("save Custom 2");
-    let (_f, hits) = app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+    let (_f, hits) = app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
     let save_btn = hits
         .iter()
         .find_map(|r| match r.target {
@@ -1954,7 +2052,7 @@ fn lot_d_review_regressions_backup_filter_theme_sync_painter_and_macro_sector() 
             _ => None,
         })
         .expect("save custom theme button");
-    let _ = controller.render_main(1040, 680, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: save_btn.x + save_btn.w * 0.5,
@@ -2012,19 +2110,18 @@ fn lot_e_workbench_lightsync_sync_button_and_battery_alert_pills_with_notifier()
     let _ = fs::remove_file(&prefs_path);
     controller.set_preferences_store(data::FilePreferencesStore::new(&prefs_path));
 
-    controller.select_device("g915-x-lightspeed-tkl");
+    controller.navigate(ui::Route::Automation);
     let metrics = HostMetrics {
         memory_mb: Some(12.0),
         reduced_motion: true,
         dpi_scale: 1.0,
     };
     let (frame, hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 1280, metrics);
-    assert!(frame.texts.iter().any(|t| t.text.contains("SYNC ALL RGB")));
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
     assert!(frame
         .texts
         .iter()
-        .any(|t| t.text.contains("Low Battery Alert")));
+        .any(|t| t.text.contains("Sync All Lighting")));
 
     let sync_btn = hits
         .iter()
@@ -2032,16 +2129,9 @@ fn lot_e_workbench_lightsync_sync_button_and_battery_alert_pills_with_notifier()
             app::workbench::HitTarget::SyncLightingAllDevices if r.enabled => Some(r.rect),
             _ => None,
         })
-        .expect("SYNC ALL RGB hit region");
-    let alert_20_btn = hits
-        .iter()
-        .find_map(|r| match r.target {
-            app::workbench::HitTarget::SelectBatteryAlertThreshold(Some(20)) => Some(r.rect),
-            _ => None,
-        })
-        .expect("20% battery alert pill");
+        .expect("Sync All Lights hit region");
 
-    let _ = controller.render_main(1040, 1280, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: sync_btn.x + sync_btn.w * 0.5,
@@ -2052,6 +2142,21 @@ fn lot_e_workbench_lightsync_sync_button_and_battery_alert_pills_with_notifier()
         .as_deref()
         .is_some_and(|s| s.contains("Synced LIGHTSYNC RGB across")));
 
+    controller.navigate(ui::Route::Settings);
+    let (s_frame, s_hits) =
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
+    assert!(s_frame
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Low-Battery Alert")));
+    let alert_20_btn = s_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SelectBatteryAlertThreshold(Some(20)) => Some(r.rect),
+            _ => None,
+        })
+        .expect("20% battery alert pill");
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: alert_20_btn.x + alert_20_btn.w * 0.5,
@@ -2108,7 +2213,7 @@ fn workbench_check_updates_is_manual_only_and_preserves_read_only_banner() {
     assert!(controller.update_status.is_none());
     assert!(controller.app_view_state().update_status.is_none());
 
-    controller.select_device("g915-x-lightspeed-tkl");
+    controller.navigate(ui::Route::Settings);
     controller.devices[1].panel.is_read_only = true;
     controller.devices[1].summary.is_read_only = true;
     let ro_banner = ui::SafetyBanner::read_only("unrecognized feature 0xBEEF", &controller.theme);
@@ -2125,12 +2230,12 @@ fn workbench_check_updates_is_manual_only_and_preserves_read_only_banner() {
         dpi_scale: 1.0,
     };
     let (frame, hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 1280, metrics);
-    assert!(frame.texts.iter().any(|t| t.text == "Check updates"));
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
+    assert!(frame.texts.iter().any(|t| t.text == "Check Now"));
     assert!(frame
         .texts
         .iter()
-        .any(|t| t.text.contains("Updates: manual only")));
+        .any(|t| t.text.contains("Manual check only")));
 
     let btn = hits
         .iter()
@@ -2138,9 +2243,9 @@ fn workbench_check_updates_is_manual_only_and_preserves_read_only_banner() {
             app::workbench::HitTarget::CheckForUpdates if r.enabled => Some(r.rect),
             _ => None,
         })
-        .expect("Check updates enabled hit region");
+        .expect("Check Now enabled hit region");
 
-    let _ = controller.render_main(1040, 1280, metrics);
+    let _ = controller.render_main(1280, 800, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: btn.x + btn.w * 0.5,
@@ -2157,27 +2262,11 @@ fn workbench_check_updates_is_manual_only_and_preserves_read_only_banner() {
     );
 
     let (frame_after, _) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 1280, metrics);
+        app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
     assert!(frame_after
         .texts
         .iter()
         .any(|t| t.text.contains("Update v99.0.0 available")));
-}
-
-fn independent_windows_text_width_bound(text: &str, size_px: f32, monospace: bool) -> f32 {
-    if monospace {
-        return text.chars().count() as f32 * size_px * 0.59;
-    }
-    text.chars()
-        .map(|ch| match ch {
-            'M' | 'W' | 'm' | 'w' | '→' | '←' | '●' => 0.78,
-            'I' | 'i' | 'l' | '!' | '.' | ',' | ':' | ';' | '·' | ' ' => 0.30,
-            '0'..='9' => 0.56,
-            'A'..='Z' | '%' | '+' => 0.68,
-            _ => 0.54,
-        })
-        .sum::<f32>()
-        * size_px
 }
 
 #[test]
@@ -2207,343 +2296,6 @@ fn measure_native_text_width_orders_wide_normal_and_narrow_glyphs() {
 }
 
 #[test]
-fn titlebar_header_and_buttons_fit_windows_font_widths_across_dpi_scales() {
-    for scale in [1.0f32, 1.5, 2.0] {
-        let w = (1040.0 * scale).round() as u32;
-        let h = (1460.0 * scale).round() as u32;
-        let metrics = HostMetrics {
-            memory_mb: Some(11.4),
-            reduced_motion: true,
-            dpi_scale: scale,
-        };
-        let stacked = scale >= app::workbench::layout::STACK_DPI_SCALE;
-
-        let mut mouse = WorkbenchController::new_mock();
-        mouse.draw_caption_buttons = true;
-        let (mouse_frame, _) = app::workbench::renderer::render_main_window(&mouse, w, h, metrics);
-        let title_status = if stacked {
-            "HID++ 2.0"
-        } else {
-            "HID++ 2.0 verified"
-        };
-        let import_btn = if stacked { "Import" } else { "Import G HUB" };
-        for label in [
-            title_status,
-            import_btn,
-            "Tray",
-            "Check updates",
-            "Restore Latest",
-            "Export JSON",
-            "Import JSON",
-            "USB 046D:C094",
-            "1 backup ready",
-        ] {
-            let cmd = mouse_frame
-                .texts
-                .iter()
-                .find(|t| t.text == label)
-                .unwrap_or_else(|| panic!("scale={scale} missing mouse label {label:?}"));
-            let needed =
-                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace)
-                    + 6.0 * scale;
-            assert!(
-                cmd.rect.w >= needed,
-                "scale={scale} label={label:?} rect.w={:.1} < needed={:.1}",
-                cmd.rect.w,
-                needed
-            );
-        }
-        for preset in app::workbench::layout::ButtonActionPreset::MOUSE_PRESETS {
-            let label = preset.short_label();
-            let cmd = mouse_frame
-                .texts
-                .iter()
-                .find(|t| t.text == label)
-                .unwrap_or_else(|| panic!("scale={scale} missing mouse preset {label:?}"));
-            let needed =
-                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace)
-                    + 4.0 * scale;
-            assert!(
-                cmd.rect.w >= needed,
-                "scale={scale} preset={label:?} rect.w={:.1} < needed={:.1}",
-                cmd.rect.w,
-                needed
-            );
-        }
-
-        let mut mouse_slot = WorkbenchController::new_mock();
-        mouse_slot.devices[0].identity_pill =
-            app::workbench::controller::format_identity_pill("046d:c094", 0x01);
-        let (slot_frame, _) =
-            app::workbench::renderer::render_main_window(&mouse_slot, w, h, metrics);
-        let slot_pill = slot_frame
-            .texts
-            .iter()
-            .find(|t| t.text == "USB 046D:C094 · Slot 1")
-            .unwrap_or_else(|| panic!("scale={scale} missing slot identity pill"));
-        let slot_needed = independent_windows_text_width_bound(
-            &slot_pill.text,
-            slot_pill.size_px,
-            slot_pill.monospace,
-        ) + 6.0 * scale;
-        assert!(
-            slot_pill.rect.w >= slot_needed,
-            "scale={scale} slot pill rect.w={:.1} < needed={:.1}",
-            slot_pill.rect.w,
-            slot_needed
-        );
-
-        let mut ro = WorkbenchController::new_mock();
-        ro.devices[0]
-            .panel
-            .set_read_only("unverified".to_string(), &ro.theme);
-        ro.devices[0].summary.is_read_only = true;
-        let (ro_frame, _) = app::workbench::renderer::render_main_window(&ro, w, h, metrics);
-        let ro_label = if stacked {
-            "Read-only"
-        } else {
-            "Read-only · HID++ unverified"
-        };
-        let ro_pill = ro_frame
-            .texts
-            .iter()
-            .find(|t| t.text == ro_label)
-            .unwrap_or_else(|| panic!("scale={scale} missing read-only title pill {ro_label:?}"));
-        let ro_needed =
-            independent_windows_text_width_bound(&ro_pill.text, ro_pill.size_px, ro_pill.monospace)
-                + 6.0 * scale;
-        assert!(
-            ro_pill.rect.w >= ro_needed,
-            "scale={scale} ro pill rect.w={:.1} < needed={:.1}",
-            ro_pill.rect.w,
-            ro_needed
-        );
-
-        let mut kb = WorkbenchController::new_mock();
-        kb.select_device("g915-x-lightspeed-tkl");
-        kb.controls_scroll_y = 320.0;
-        let (kb_frame, _) = app::workbench::renderer::render_main_window(&kb, w, h, metrics);
-        for label in [
-            "SYNC ALL RGB",
-            "PAINT",
-            "SAVE THEME",
-            "Import JSON",
-            "Export JSON",
-            "No backups yet",
-        ] {
-            let cmd = kb_frame
-                .texts
-                .iter()
-                .find(|t| t.text == label)
-                .unwrap_or_else(|| panic!("scale={scale} missing keyboard label {label:?}"));
-            let needed =
-                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace)
-                    + 6.0 * scale;
-            assert!(
-                cmd.rect.w >= needed,
-                "scale={scale} kb label={label:?} rect.w={:.1} < needed={:.1}",
-                cmd.rect.w,
-                needed
-            );
-        }
-        for preset in app::workbench::layout::ButtonActionPreset::KEY_PRESETS {
-            let label = preset.short_label();
-            let cmd = kb_frame
-                .texts
-                .iter()
-                .find(|t| t.text == label)
-                .unwrap_or_else(|| panic!("scale={scale} missing keyboard preset {label:?}"));
-            let needed =
-                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace)
-                    + 4.0 * scale;
-            assert!(
-                cmd.rect.w >= needed,
-                "scale={scale} kb preset={label:?} rect.w={:.1} < needed={:.1}",
-                cmd.rect.w,
-                needed
-            );
-        }
-
-        let mut mouse_macro = WorkbenchController::new_mock();
-        for _ in 0..12 {
-            let _ = mouse_macro.devices[0]
-                .panel
-                .add_macro_step(domain::MacroStep::DelayMs(50));
-        }
-        let (macro_frame, macro_hits) =
-            app::workbench::renderer::render_main_window(&mouse_macro, w, h, metrics);
-        let macro_lbl = "MACRO (12 steps)";
-        let macro_cmd = macro_frame
-            .texts
-            .iter()
-            .find(|t| t.text == macro_lbl)
-            .unwrap_or_else(|| panic!("scale={scale} missing {macro_lbl:?}"));
-        assert!(
-            !macro_cmd.monospace,
-            "scale={scale} {macro_lbl:?} must use proportional UI font"
-        );
-        let macro_needed = independent_windows_text_width_bound(
-            &macro_cmd.text,
-            macro_cmd.size_px,
-            macro_cmd.monospace,
-        ) + 6.0 * scale;
-        assert!(
-            macro_cmd.rect.w >= macro_needed,
-            "scale={scale} {macro_lbl:?} rect.w={:.1} < needed={:.1}",
-            macro_cmd.rect.w,
-            macro_needed
-        );
-        let first_macro_btn = macro_hits
-            .iter()
-            .find(|hit| {
-                matches!(
-                    hit.target,
-                    app::workbench::layout::HitTarget::AddMacroStep(domain::MacroStep::KeyDown(
-                        0x04
-                    ))
-                )
-            })
-            .unwrap_or_else(|| panic!("scale={scale} missing +A macro button hit region"));
-        assert!(
-            macro_cmd.rect.right() <= first_macro_btn.rect.x,
-            "scale={scale} {macro_lbl:?} overlaps +A button ({:.1} > {:.1})",
-            macro_cmd.rect.right(),
-            first_macro_btn.rect.x
-        );
-
-        let mut hs = WorkbenchController::new_mock();
-        hs.select_device("g-pro-x-headset");
-        let (hs_frame, _) = app::workbench::renderer::render_main_window(&hs, w, h, metrics);
-        for label in [
-            "Flat",
-            "Bass",
-            "FPS",
-            "Voice",
-            "Off",
-            "10%",
-            "15%",
-            "20%",
-            "USB 046D:0AAA",
-        ] {
-            let cmd = hs_frame
-                .texts
-                .iter()
-                .find(|t| t.text == label)
-                .unwrap_or_else(|| panic!("scale={scale} missing headset label {label:?}"));
-            let needed =
-                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace)
-                    + 4.0 * scale;
-            assert!(
-                cmd.rect.w >= needed,
-                "scale={scale} label={label:?} rect.w={:.1} < needed={:.1}",
-                cmd.rect.w,
-                needed
-            );
-        }
-
-        let mut imp = WorkbenchController::new_mock();
-        imp.open_import_modal();
-        let (imp_frame, _) = app::workbench::renderer::render_main_window(&imp, w, h, metrics);
-        for label in ["Read-only SQLite", "File untouched"] {
-            let cmd = imp_frame
-                .texts
-                .iter()
-                .find(|t| t.text == label)
-                .unwrap_or_else(|| panic!("scale={scale} missing import modal label {label:?}"));
-            let needed =
-                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace)
-                    + 6.0 * scale;
-            assert!(
-                cmd.rect.w >= needed,
-                "scale={scale} import label={label:?} rect.w={:.1} < needed={:.1}",
-                cmd.rect.w,
-                needed
-            );
-        }
-    }
-}
-
-#[test]
-fn mouse_preset_pills_fit_at_default_and_wide_resolutions() {
-    for (w, h) in [(1040u32, 680u32), (1920, 1080)] {
-        let mut controller = WorkbenchController::new_mock();
-        controller.controls_scroll_y = 120.0;
-        let metrics = HostMetrics {
-            memory_mb: Some(11.4),
-            reduced_motion: true,
-            dpi_scale: 1.0,
-        };
-        let (frame, _) = app::workbench::renderer::render_main_window(&controller, w, h, metrics);
-        for preset in app::workbench::layout::ButtonActionPreset::MOUSE_PRESETS {
-            let label = preset.short_label();
-            let cmd = frame
-                .texts
-                .iter()
-                .find(|t| t.text == label)
-                .unwrap_or_else(|| panic!("{w}x{h} missing mouse preset {label:?}"));
-            let needed =
-                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace) + 6.0;
-            assert!(
-                cmd.rect.w >= needed,
-                "{w}x{h} preset={label:?} rect.w={:.1} < needed={:.1}",
-                cmd.rect.w,
-                needed
-            );
-        }
-
-        let mut kb = WorkbenchController::new_mock();
-        kb.select_device("g915-x-lightspeed-tkl");
-        kb.controls_scroll_y = 360.0;
-        let (kb_frame, _) = app::workbench::renderer::render_main_window(&kb, w, h, metrics);
-        for preset in app::workbench::layout::ButtonActionPreset::KEY_PRESETS {
-            let label = preset.short_label();
-            let cmd = kb_frame
-                .texts
-                .iter()
-                .find(|t| t.text == label)
-                .unwrap_or_else(|| panic!("{w}x{h} missing keyboard preset {label:?}"));
-            let needed =
-                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace) + 6.0;
-            assert!(
-                cmd.rect.w >= needed,
-                "{w}x{h} kb preset={label:?} rect.w={:.1} < needed={:.1}",
-                cmd.rect.w,
-                needed
-            );
-        }
-    }
-}
-
-#[test]
-fn keyboard_schematic_emits_esc_and_f12_without_ellipsis() {
-    let mut kb = WorkbenchController::new_mock();
-    kb.select_device("g915-x-lightspeed-tkl");
-    let metrics = HostMetrics {
-        memory_mb: Some(11.4),
-        reduced_motion: true,
-        dpi_scale: 1.0,
-    };
-    let (frame, _) = app::workbench::renderer::render_main_window(&kb, 1040, 680, metrics);
-    for key in [
-        "ESC", "F10", "F11", "F12", "PRT", "INS", "DEL", "END", "PGD",
-    ] {
-        let cmd = frame
-            .texts
-            .iter()
-            .find(|t| t.text == key)
-            .unwrap_or_else(|| panic!("keyboard schematic missing keycap legend {key:?}"));
-        assert!(
-            cmd.no_ellipsis,
-            "keycap legend {key:?} must set no_ellipsis=true"
-        );
-        assert!(
-            !cmd.monospace,
-            "keycap legend {key:?} should use proportional font to fit 1.0u keycaps"
-        );
-    }
-}
-
-#[test]
 fn tray_popover_status_label_uses_sans_font() {
     let controller = WorkbenchController::new_mock();
     let metrics = HostMetrics {
@@ -2551,256 +2303,19 @@ fn tray_popover_status_label_uses_sans_font() {
         reduced_motion: true,
         dpi_scale: 1.0,
     };
-    let (frame, _) = app::workbench::renderer::render_tray_popover(&controller, 352, 310, metrics);
+    let pop_h = app::workbench::renderer::desired_tray_height(&controller);
+    let (frame, _) = app::workbench::renderer::render_tray_popover(
+        &controller,
+        app::workbench::layout::TRAY_POPOVER_WIDTH as u32,
+        pop_h,
+        metrics,
+    );
     let status = frame
         .texts
         .iter()
-        .find(|t| t.text == "3 Ready")
-        .expect("tray ready status pill");
-    assert!(
-        !status.monospace,
-        "tray ready status pill must use sans font matching its width measurement"
-    );
-}
-
-#[test]
-fn card_headings_share_title_case_and_fluent_scale_across_devices() {
-    let metrics = HostMetrics {
-        memory_mb: Some(11.4),
-        reduced_motion: true,
-        dpi_scale: 1.0,
-    };
-    let cases = [
-        (
-            "g-pro-x-lightspeed",
-            vec![
-                "Onboard Memory Slots",
-                "DPI Stages",
-                "USB Polling Rate",
-                "Button Mapping",
-                "Automation & Startup",
-            ],
-        ),
-        (
-            "g915-x-lightspeed-tkl",
-            vec![
-                "Onboard Profiles",
-                "LIGHTSYNC RGB",
-                "Game Mode & Fn",
-                "Key Remap & Macros",
-                "Automation & Startup",
-            ],
-        ),
-        (
-            "g-pro-x-headset",
-            vec![
-                "Native USB HID Sidetone",
-                "Hardware EQ",
-                "Auto Power Off",
-                "Automation & Startup",
-            ],
-        ),
-    ];
-
-    for (device_id, expected_headings) in cases {
-        let mut controller = WorkbenchController::new_mock();
-        controller.select_device(device_id);
-        let (frame, _) =
-            app::workbench::renderer::render_main_window(&controller, 1040, 1400, metrics);
-        assert!(
-            !frame.texts.iter().any(|t| t.text == "GAME MODE & FN"),
-            "all-caps heading leaked on {device_id}"
-        );
-        for heading in expected_headings {
-            let cmd = frame
-                .texts
-                .iter()
-                .find(|t| t.text == heading)
-                .unwrap_or_else(|| panic!("missing heading {heading:?} on {device_id}"));
-            assert!(
-                (cmd.size_px - 14.5).abs() < 0.01 && cmd.weight == 700,
-                "heading {heading:?} on {device_id} expected 14.5px/700, got {}px/{}",
-                cmd.size_px,
-                cmd.weight
-            );
-        }
-    }
-}
-
-#[test]
-fn controls_scroll_clamps_on_resize_and_thumb_shows_for_small_overflow() {
-    let mut controller = WorkbenchController::new_mock();
-    let metrics = HostMetrics {
-        memory_mb: Some(11.4),
-        reduced_motion: true,
-        dpi_scale: 1.0,
-    };
-
-    let _ = controller.render_main(1040, 680, metrics);
-    let small_max = controller.scroll_bounds().controls_max_scroll;
-    assert!(small_max > 100.0);
-    controller.controls_scroll_y = small_max;
-
-    let frame_big = controller.render_main(1920, 1080, metrics);
-    let big_max = controller.scroll_bounds().controls_max_scroll;
-    assert!(big_max < small_max);
-    assert_eq!(controller.controls_scroll_y, big_max);
-
-    let first_card = frame_big
-        .texts
-        .iter()
-        .find(|t| t.text == "Onboard Memory Slots")
-        .expect("first card title visible after maximize clamp");
-    assert!(
-        first_card.rect.y >= 90.0 && first_card.rect.y < 140.0,
-        "expected first card near top after maximize, got {:?}",
-        first_card.rect
-    );
-
-    let mut hs = WorkbenchController::new_mock();
-    hs.select_device("g-pro-x-headset");
-    let _ = hs.render_main(1040, 1280, metrics);
-    let full_h = hs.scroll_bounds().controls_max_scroll;
-    assert_eq!(full_h, 0.0);
-
-    let mut found_height = None;
-    for test_h in (600u32..1000).step_by(2) {
-        let _ = hs.render_main(1040, test_h, metrics);
-        let overflow = hs.scroll_bounds().controls_max_scroll;
-        if overflow > 2.0 && overflow <= 18.0 {
-            found_height = Some(test_h);
-            break;
-        }
-    }
-    let test_h = found_height.expect("expected height producing 2..=18px overflow");
-    let frame_overflow = hs.render_main(1040, test_h, metrics);
-    let bounds = hs.scroll_bounds();
-    let thumb_x = (bounds.controls_rect.right() - 5.0).round() as u32;
-    let thumb_y = (bounds.controls_rect.y + 30.0).round() as u32;
-    let idx = ((thumb_y * frame_overflow.framebuffer.width + thumb_x) * 4) as usize;
-    let bg = hs.theme.colors.background;
-    let dr = (frame_overflow.framebuffer.pixels[idx] as i32 - bg.r as i32).abs();
-    let dg = (frame_overflow.framebuffer.pixels[idx + 1] as i32 - bg.g as i32).abs();
-    let db = (frame_overflow.framebuffer.pixels[idx + 2] as i32 - bg.b as i32).abs();
-    assert!(
-        dr + dg + db > 25,
-        "expected visible scrollbar thumb at ({thumb_x},{thumb_y}) for overflow={:.1}px",
-        bounds.controls_max_scroll
-    );
-}
-
-#[test]
-fn headset_schematic_header_labels_do_not_overlap() {
-    for (base_w, base_h) in [(1040.0f32, 680.0f32), (1920.0, 1080.0)] {
-        for scale in [1.0f32, 1.5, 2.0] {
-            let w = (base_w * scale).round() as u32;
-            let h = (base_h * scale).round() as u32;
-            let metrics = HostMetrics {
-                memory_mb: Some(11.4),
-                reduced_motion: true,
-                dpi_scale: scale,
-            };
-            let mut hs = WorkbenchController::new_mock();
-            hs.select_device("g-pro-x-headset");
-            let (frame, _) = app::workbench::renderer::render_main_window(&hs, w, h, metrics);
-            let left = frame
-                .texts
-                .iter()
-                .find(|t| t.text.contains("Acoustic monitor"))
-                .expect("headset schematic left header");
-            let right = frame
-                .texts
-                .iter()
-                .find(|t| t.text.contains("sidetone") && t.text.contains('%'))
-                .expect("headset schematic right status");
-
-            let disjoint_x = left.rect.right() <= right.rect.x;
-            let disjoint_y = left.rect.bottom() <= right.rect.y;
-            assert!(
-                disjoint_x || disjoint_y,
-                "{base_w}x{base_h} scale={scale} bounding boxes overlap: left={:?} right={:?}",
-                left.rect,
-                right.rect
-            );
-            if base_w >= 1920.0 && scale < 1.8 {
-                assert!(
-                    disjoint_x,
-                    "{base_w}x{base_h} scale={scale} wide headset header should sit on one non-overlapping row: left={:?} right={:?}",
-                    left.rect,
-                    right.rect
-                );
-            }
-            let left_needed =
-                independent_windows_text_width_bound(&left.text, left.size_px, left.monospace);
-            let right_needed =
-                independent_windows_text_width_bound(&right.text, right.size_px, right.monospace);
-            assert!(
-                left.rect.w >= left_needed && right.rect.w >= right_needed,
-                "{base_w}x{base_h} scale={scale} header text overflows: left_w={:.1}/{:.1} right_w={:.1}/{:.1}",
-                left.rect.w,
-                left_needed,
-                right.rect.w,
-                right_needed
-            );
-        }
-    }
-}
-
-#[test]
-fn pointer_aware_wheel_routes_rail_and_controls_independently() {
-    let mut controller = WorkbenchController::new_mock();
-    for i in 3..12 {
-        let mut transport = MockTransport::g_pro_x_lightspeed();
-        transport.state_mut().info.name = format!("Logitech Test Device {i}");
-        controller.add_hydrated_mock_session(DeviceSession::new(transport));
-    }
-    let metrics = HostMetrics {
-        memory_mb: Some(11.4),
-        reduced_motion: true,
-        dpi_scale: 1.0,
-    };
-    let _ = controller.render_main(1040, 680, metrics);
-    let bounds = controller.scroll_bounds();
-    assert!(bounds.rail_max_scroll > 100.0);
-    assert!(bounds.controls_max_scroll > 50.0);
-
-    let rail_x = bounds.rail_rect.x + bounds.rail_rect.w * 0.5;
-    let rail_y = bounds.rail_rect.y + bounds.rail_rect.h * 0.5;
-    let _ = controller.handle_event(ShellEvent::Wheel {
-        window: WindowKind::Main,
-        x: rail_x,
-        y: rail_y,
-        delta_y: -120.0,
-    });
-    assert_eq!(controller.rail_scroll_y, 120.0);
-    assert_eq!(controller.controls_scroll_y, 0.0);
-
-    let ctrl_x = bounds.controls_rect.x + bounds.controls_rect.w * 0.5;
-    let ctrl_y = bounds.controls_rect.y + bounds.controls_rect.h * 0.5;
-    let _ = controller.handle_event(ShellEvent::Wheel {
-        window: WindowKind::Main,
-        x: ctrl_x,
-        y: ctrl_y,
-        delta_y: -96.0,
-    });
-    assert_eq!(controller.rail_scroll_y, 120.0);
-    assert_eq!(controller.controls_scroll_y, 96.0);
-
-    let _ = controller.handle_event(ShellEvent::Wheel {
-        window: WindowKind::Main,
-        x: rail_x,
-        y: rail_y,
-        delta_y: -9999.0,
-    });
-    assert_eq!(controller.rail_scroll_y, bounds.rail_max_scroll);
-
-    let _ = controller.handle_event(ShellEvent::Wheel {
-        window: WindowKind::Main,
-        x: ctrl_x,
-        y: ctrl_y,
-        delta_y: -9999.0,
-    });
-    assert_eq!(controller.controls_scroll_y, bounds.controls_max_scroll);
+        .find(|t| t.text.ends_with("Ready"))
+        .expect("tray status pill");
+    assert!(!status.monospace);
 }
 
 #[test]
@@ -2820,191 +2335,1159 @@ fn format_identity_pill_cleans_hex_and_slot_range() {
 }
 
 #[test]
-fn wide_window_caps_controls_content_width() {
-    let controller = WorkbenchController::new_mock();
+fn ui_v2_home_hero_gear_navigation_and_empty_state() {
+    let mut ctrl = WorkbenchController::new_mock();
     let metrics = HostMetrics {
         memory_mb: Some(11.4),
         reduced_motion: true,
         dpi_scale: 1.0,
     };
-    let (frame, hits) =
-        app::workbench::renderer::render_main_window(&controller, 1920, 1080, metrics);
-    let slot_left = hits
-        .iter()
-        .filter_map(|r| match r.target {
-            app::workbench::HitTarget::SelectSlot(_) => Some(r.rect.x),
-            _ => None,
-        })
-        .fold(f32::INFINITY, f32::min);
-    let slot_right = hits
-        .iter()
-        .filter_map(|r| match r.target {
-            app::workbench::HitTarget::SelectSlot(_) => Some(r.rect.right()),
-            _ => None,
-        })
-        .fold(0.0f32, f32::max);
-    let stack_w = slot_right - slot_left;
-    assert!(
-        stack_w <= app::workbench::layout::MAX_CONTROLS_CONTENT_WIDTH,
-        "wide 1920x1080 controls stack stretched to {stack_w}px > cap {}",
-        app::workbench::layout::MAX_CONTROLS_CONTENT_WIDTH
-    );
-    assert!(
-        frame.texts.iter().any(|t| t.text == "HID++ 2.0 verified"),
-        "missing titlebar status pill at 1920x1080"
-    );
-}
+    let (frame, hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    assert!(frame.texts.iter().any(|t| t.text == "Your gear"));
+    assert!(frame.texts.iter().any(|t| t.text == "3 connected"));
+    assert!(frame.texts.iter().any(|t| t.text == "Quick actions"));
+    assert!(frame.texts.iter().any(|t| t.text.contains("Sky Blue")));
+    assert!(!frame.texts.iter().any(|t| t.text.contains("Open studio")));
 
-#[test]
-fn fluent_minimum_font_scale_and_sans_status_copy() {
-    let metrics = HostMetrics {
-        memory_mb: Some(11.4),
-        reduced_motion: true,
-        dpi_scale: 1.0,
-    };
-    let mut hs = WorkbenchController::new_mock();
-    hs.select_device("g-pro-x-headset");
-    let (frame, _) = app::workbench::renderer::render_main_window(&hs, 1040, 1280, metrics);
-
-    for cmd in &frame.texts {
-        if cmd.text.contains("Live sidetone")
-            || cmd.text.contains("Memory:")
-            || cmd.text.contains("Charging")
-            || cmd.text.contains("Full")
-            || cmd.text.ends_with('%')
-                && cmd.text.len() <= 4
-                && cmd.rect.w > 40.0
-                && cmd.rect.x < 240.0
-        {
-            assert!(
-                !cmd.monospace,
-                "UI status copy {:?} must use sans font, not monospace",
-                cmd.text
-            );
-        }
-        assert!(
-            cmd.size_px >= 12.0,
-            "text {:?} uses tiny font size {} < 12.0",
-            cmd.text,
-            cmd.size_px
-        );
-    }
-
-    assert!(frame.texts.iter().any(|t| t.text == "Hardware EQ"));
-    assert!(frame.texts.iter().any(|t| t.text == "Automation & Startup"));
-    assert!(frame.texts.iter().any(|t| t.text == "Check updates"));
-}
-
-#[test]
-fn rail_with_twelve_devices_pins_footer_and_clips_hits() {
-    let mut controller = WorkbenchController::new_mock();
-    for i in 3..12 {
-        let mut transport = MockTransport::g_pro_x_lightspeed();
-        transport.state_mut().info.name = format!("Logitech Test Device {i}");
-        controller.add_hydrated_mock_session(DeviceSession::new(transport));
-    }
-    const { assert!(app::workbench::layout::RAIL_WIDTH >= 244.0) };
-
-    let metrics = HostMetrics {
-        memory_mb: Some(11.4),
-        reduced_motion: true,
-        dpi_scale: 1.0,
-    };
-    let (frame, hits) =
-        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
-
-    let header = frame
-        .texts
-        .iter()
-        .find(|t| t.text == "Connected (12)")
-        .expect("rail header");
-    let footer = frame
-        .texts
-        .iter()
-        .find(|t| t.text == "Local-only · No account")
-        .expect("rail footer");
-    assert!(
-        footer.rect.bottom() <= 680.0,
-        "rail footer pushed off-screen: {:?}",
-        footer.rect
-    );
-    assert!(
-        footer.rect.y > header.rect.bottom(),
-        "rail footer collided with header"
-    );
-
-    for region in &hits {
-        if matches!(region.target, app::workbench::HitTarget::SelectDevice(_)) {
-            assert!(
-                region.rect.y >= header.rect.bottom() - 0.5,
-                "device tile hit leaked into header: {:?}",
-                region
-            );
-            assert!(
-                region.rect.bottom() <= footer.rect.y + 0.5,
-                "device tile hit leaked into footer: {:?}",
-                region
-            );
-        }
-    }
-}
-
-#[test]
-fn headset_eq_renders_readable_labels_and_zero_db_thumb() {
-    let mut hs = WorkbenchController::new_mock();
-    hs.select_device("g-pro-x-headset");
-    if let Some(dev) = hs.active_device_mut() {
-        let _ = dev
-            .panel
-            .apply_headset_eq_preset(domain::HeadsetEqPreset::Flat);
-    }
-    let metrics = HostMetrics {
-        memory_mb: Some(11.4),
-        reduced_motion: true,
-        dpi_scale: 1.0,
-    };
-    let (frame, hits) = app::workbench::renderer::render_main_window(&hs, 1040, 680, metrics);
-    let freq_texts: Vec<_> = frame
-        .texts
-        .iter()
-        .filter(|t| t.text.ends_with("Hz"))
-        .collect();
-    assert!(
-        freq_texts.len() >= 5,
-        "expected >= 5 readable Hz/kHz EQ labels, got: {:?}",
-        freq_texts.iter().map(|t| &t.text).collect::<Vec<_>>()
-    );
-    for t in freq_texts {
-        assert!(
-            t.size_px >= 12.0,
-            "EQ label {:?} too small: {}",
-            t.text,
-            t.size_px
-        );
-    }
-
-    let band0_up = hits
+    let kb_hit = hits
         .iter()
         .find(|r| {
             matches!(
-                r.target,
-                app::workbench::HitTarget::AdjustHeadsetEqBand {
-                    band_index: 0,
-                    delta_db: 1
-                }
+                &r.target,
+                app::workbench::HitTarget::Navigate(ui::Route::DeviceStudio { device_id, .. })
+                    if device_id == "g915-x-lightspeed-tkl"
             )
         })
-        .expect("band 0 up hit");
-    let center_x = (band0_up.rect.x + band0_up.rect.w * 0.5).round() as u32;
-    let center_y = band0_up.rect.bottom().round() as u32;
-    let idx = ((center_y * frame.framebuffer.width + center_x) * 4) as usize;
-    let r = frame.framebuffer.pixels[idx];
-    let g = frame.framebuffer.pixels[idx + 1];
-    let b = frame.framebuffer.pixels[idx + 2];
-    let accent = core_designsystem::DesignTheme::dark_default().colors.accent;
+        .expect("one-click keyboard gear card hit");
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: kb_hit.rect.x + kb_hit.rect.w * 0.5,
+        y: kb_hit.rect.y + kb_hit.rect.h * 0.5,
+    });
+    assert!(matches!(
+        &ctrl.route,
+        ui::Route::DeviceStudio { device_id, tab: ui::StudioTab::KeyboardLighting }
+            if device_id == "g915-x-lightspeed-tkl"
+    ));
+
+    let _ = ctrl.handle_event(ShellEvent::KeyDown {
+        vk: 0x1B,
+        ctrl: false,
+    });
+    assert_eq!(ctrl.route, ui::Route::Home);
+
+    ctrl.devices.clear();
+    ctrl.selected_device_id = None;
+    let (empty_frame, empty_hits) =
+        app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    assert!(empty_frame
+        .texts
+        .iter()
+        .any(|t| t.text == "No Logitech G gear detected"));
+    assert!(empty_hits
+        .iter()
+        .any(|r| matches!(r.target, app::workbench::HitTarget::RescanDevices)));
+}
+
+#[test]
+fn ui_v2_quick_find_keyboard_typing_arrow_and_enter_jump() {
+    let mut ctrl = WorkbenchController::new_mock();
+    assert!(ctrl.quick_find.is_none());
+
+    let _ = ctrl.handle_event(ShellEvent::TextInput { ch: '/' });
+    assert!(ctrl.quick_find.is_some());
+
+    for ch in ['e', 'q'] {
+        let _ = ctrl.handle_event(ShellEvent::TextInput { ch });
+    }
+    let filtered = ctrl
+        .quick_find
+        .as_ref()
+        .expect("quick find open")
+        .filtered_items();
+    assert!(!filtered.is_empty());
+
+    let _ = ctrl.handle_event(ShellEvent::KeyDown {
+        vk: 0x0D,
+        ctrl: false,
+    });
+    assert!(ctrl.quick_find.is_none());
+    assert!(matches!(
+        &ctrl.route,
+        ui::Route::DeviceStudio { device_id, tab: ui::StudioTab::HeadsetSound }
+            if device_id == "g-pro-x-headset"
+    ));
+
+    let _ = ctrl.handle_event(ShellEvent::KeyDown {
+        vk: b'K' as u32,
+        ctrl: true,
+    });
+    assert!(ctrl.quick_find.is_some());
+    let _ = ctrl.handle_event(ShellEvent::KeyDown {
+        vk: 0x28,
+        ctrl: false,
+    });
+    assert_eq!(ctrl.quick_find.as_ref().unwrap().selected_index, 1);
+    let _ = ctrl.handle_event(ShellEvent::KeyDown {
+        vk: 0x1B,
+        ctrl: false,
+    });
+    assert!(ctrl.quick_find.is_none());
+}
+
+#[test]
+fn ui_v2_floating_pending_changes_bar_commit_and_revert_toast() {
+    let mut ctrl = WorkbenchController::new_mock();
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    let (clean_frame, _) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    assert!(!clean_frame
+        .texts
+        .iter()
+        .any(|t| t.text == "Unsaved changes"));
+
+    let _ = ctrl
+        .active_device_mut()
+        .unwrap()
+        .panel
+        .set_active_dpi_stage(2);
+    let (dirty_frame, dirty_hits) =
+        app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    assert!(dirty_frame
+        .texts
+        .iter()
+        .any(|t| t.text == "Unsaved changes"));
+    let save_rect = dirty_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::CommitOnboard if r.enabled => Some(r.rect),
+            _ => None,
+        })
+        .expect("Save to Device hit region");
+
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: save_rect.x + save_rect.w * 0.5,
+        y: save_rect.y + save_rect.h * 0.5,
+    });
+    assert!(!ctrl.active_device().unwrap().panel.is_dirty);
+    assert!(ctrl
+        .saved_toast
+        .as_deref()
+        .is_some_and(|s| s.contains("Saved to") && s.contains("Backup created")));
+
+    let _ = ctrl
+        .active_device_mut()
+        .unwrap()
+        .panel
+        .set_active_dpi_stage(1);
+    let (_, revert_hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    let revert_rect = revert_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::RevertChanges if r.enabled => Some(r.rect),
+            _ => None,
+        })
+        .expect("Revert hit region");
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: revert_rect.x + revert_rect.w * 0.5,
+        y: revert_rect.y + revert_rect.h * 0.5,
+    });
+    assert!(!ctrl.active_device().unwrap().panel.is_dirty);
+}
+
+#[test]
+fn ui_v2_wide_1920x1080_caps_content_1320_and_tkl_960() {
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let mut kb = WorkbenchController::new_mock();
+    kb.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardLighting,
+    });
+    let (_frame, hits) = app::workbench::renderer::render_main_window(&kb, 1920, 1080, metrics);
+    let mut min_x = f32::INFINITY;
+    let mut max_r = 0.0f32;
+    for region in &hits {
+        if matches!(region.target, app::workbench::HitTarget::SelectTklKey(_)) {
+            min_x = min_x.min(region.rect.x);
+            max_r = max_r.max(region.rect.right());
+        }
+    }
+    let tkl_w = max_r - min_x;
+    assert!(
+        tkl_w > 500.0 && tkl_w <= app::workbench::layout::TKL_MAX_WIDTH + 1.0,
+        "TKL board width {tkl_w}px exceeded 960px cap at 1920x1080"
+    );
+    let home = WorkbenchController::new_mock();
+    let (_hf, h_hits) = app::workbench::renderer::render_main_window(&home, 1920, 1080, metrics);
+    let content_left = h_hits
+        .iter()
+        .filter_map(|r| match r.target {
+            app::workbench::HitTarget::Navigate(ui::Route::DeviceStudio { .. })
+                if r.rect.w > 200.0 =>
+            {
+                Some(r.rect.x)
+            }
+            _ => None,
+        })
+        .fold(f32::INFINITY, f32::min);
+    let content_right = h_hits
+        .iter()
+        .filter_map(|r| match r.target {
+            app::workbench::HitTarget::Navigate(ui::Route::DeviceStudio { .. })
+                if r.rect.w > 200.0 =>
+            {
+                Some(r.rect.right())
+            }
+            _ => None,
+        })
+        .fold(0.0f32, f32::max);
+    let grid_w = content_right - content_left;
+    assert!(
+        grid_w <= app::workbench::layout::CONTENT_MAX_WIDTH + 1.0,
+        "Home grid width {grid_w}px exceeded 1320px cap at 1920x1080"
+    );
+}
+
+#[test]
+fn ui_v2_headset_5band_and_10band_eq_thumbs_and_no_overlap() {
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    for (count, freqs, gains) in [
+        (5u8, vec![64, 250, 1000, 4000, 16000], vec![0i8, 0, 0, 0, 0]),
+        (
+            10,
+            vec![32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
+            vec![-2, 1, 3, 6, 4, 2, 0, 3, 5, 2],
+        ),
+    ] {
+        let mut hs = WorkbenchController::new_mock();
+        hs.navigate(ui::Route::DeviceStudio {
+            device_id: "g-pro-x-headset".to_string(),
+            tab: ui::StudioTab::HeadsetSound,
+        });
+        let info = domain::HeadsetEqInfo::new(count, -12, 12, freqs).unwrap();
+        let cfg = domain::HeadsetEqConfig::new(info, gains).unwrap();
+        hs.active_device_mut()
+            .unwrap()
+            .panel
+            .hydrate_headset_eq(cfg);
+
+        let (frame, hits) = app::workbench::renderer::render_main_window(&hs, 1280, 800, metrics);
+        let sliders: Vec<_> = hits
+            .iter()
+            .filter_map(|r| match r.target {
+                app::workbench::HitTarget::HeadsetEqBandSlider { band_index, track } => {
+                    Some((band_index, r.rect, track))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sliders.len(), usize::from(count));
+
+        for pair in sliders.windows(2) {
+            assert!(
+                pair[0].1.right() <= pair[1].1.x + 1.0,
+                "EQ slider hitboxes overlap on {count}-band EQ: {:?} vs {:?}",
+                pair[0].1,
+                pair[1].1
+            );
+        }
+
+        if count == 5 {
+            let track = sliders[0].2;
+            let cx = (track.x + 10.0).round() as u32;
+            let cy = (track.y + track.h * 0.5).round() as u32;
+            let idx = ((cy * frame.framebuffer.width + cx) * 4) as usize;
+            let accent = hs.theme.colors.accent;
+            assert_eq!(
+                (
+                    frame.framebuffer.pixels[idx],
+                    frame.framebuffer.pixels[idx + 1],
+                    frame.framebuffer.pixels[idx + 2],
+                ),
+                (accent.r, accent.g, accent.b),
+                "expected visible accent ring on 0 dB EQ thumb"
+            );
+        }
+    }
+}
+
+#[test]
+fn ui_v2_zero_hex_jargon_and_zero_v2_notices_across_primary_screens() {
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let routes = [
+        ui::Route::Home,
+        ui::Route::DeviceStudio {
+            device_id: "g-pro-x-lightspeed".to_string(),
+            tab: ui::StudioTab::MouseSensitivity,
+        },
+        ui::Route::DeviceStudio {
+            device_id: "g-pro-x-lightspeed".to_string(),
+            tab: ui::StudioTab::MouseButtons,
+        },
+        ui::Route::DeviceStudio {
+            device_id: "g915-x-lightspeed-tkl".to_string(),
+            tab: ui::StudioTab::KeyboardLighting,
+        },
+        ui::Route::DeviceStudio {
+            device_id: "g915-x-lightspeed-tkl".to_string(),
+            tab: ui::StudioTab::KeyboardKeys,
+        },
+        ui::Route::DeviceStudio {
+            device_id: "g-pro-x-headset".to_string(),
+            tab: ui::StudioTab::HeadsetSound,
+        },
+        ui::Route::DeviceStudio {
+            device_id: "g-pro-x-headset".to_string(),
+            tab: ui::StudioTab::HeadsetPower,
+        },
+        ui::Route::Automation,
+        ui::Route::Settings,
+    ];
+    let v2 = concat!("V", "2");
+    let planned_v2 = format!("Planned for {v2}");
+    let available_v2 = format!("Available in {v2}");
+    let coming_notice = concat!("Coming ", "soon");
+    let scope_notice = format!("{v2}ScopeNotice");
+    let forbidden = [
+        "0x8310",
+        "0x8081",
+        "0x1F20",
+        "0x2202",
+        "0x8100",
+        "0x1B04",
+        "046D:",
+        "HID++ 2.0 verified",
+        planned_v2.as_str(),
+        available_v2.as_str(),
+        coming_notice,
+        scope_notice.as_str(),
+    ];
+    for route in routes {
+        let mut ctrl = WorkbenchController::new_mock();
+        ctrl.navigate(route.clone());
+        let (frame, _) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+        for cmd in &frame.texts {
+            for pat in forbidden {
+                assert!(
+                    !cmd.text.to_lowercase().contains(&pat.to_lowercase()),
+                    "route {route:?} leaked forbidden string {pat:?} in {:?}",
+                    cmd.text
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ui_v2_settings_hides_search_pill_and_diagnostics_collapsed_by_default() {
+    let mut ctrl = WorkbenchController::new_mock();
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    ctrl.navigate(ui::Route::Settings);
+    let (collapsed_frame, collapsed_hits) =
+        app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    assert!(!collapsed_frame
+        .texts
+        .iter()
+        .any(|t| t.text == "Search gear or settings"));
+    assert!(!collapsed_frame
+        .texts
+        .iter()
+        .any(|t| t.text.contains("046D:")));
+
+    let show_diag = collapsed_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::ToggleHardwareDiagnostics => Some(r.rect),
+            _ => None,
+        })
+        .expect("Hardware Diagnostics Show pill");
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: show_diag.x + show_diag.w * 0.5,
+        y: show_diag.y + show_diag.h * 0.5,
+    });
+    assert!(ctrl.diagnostics_expanded);
+    let (expanded_frame, _) =
+        app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    assert!(expanded_frame
+        .texts
+        .iter()
+        .any(|t| t.text.contains("046D:C094")));
+}
+
+#[test]
+fn ui_v2_tray_keyboard_toggle_uses_explicit_lights_label_and_bool() {
+    let mut ctrl = WorkbenchController::new_mock();
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let pop_h = app::workbench::renderer::desired_tray_height(&ctrl);
+    let (frame, hits) = app::workbench::renderer::render_tray_popover(
+        &ctrl,
+        app::workbench::layout::TRAY_POPOVER_WIDTH as u32,
+        pop_h,
+        metrics,
+    );
+    assert!(frame
+        .texts
+        .iter()
+        .any(|t| t.text.starts_with("Lights On · ")));
+    let toggle_rect = hits
+        .iter()
+        .find_map(|r| match &r.target {
+            app::workbench::HitTarget::TrayToggleRgb { device_id }
+                if device_id == "g915-x-lightspeed-tkl" =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("Tray keyboard RGB toggle");
+    let _ = ctrl.render_popover(
+        app::workbench::layout::TRAY_POPOVER_WIDTH as u32,
+        pop_h,
+        metrics,
+    );
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::TrayPopover,
+        x: toggle_rect.x + toggle_rect.w * 0.5,
+        y: toggle_rect.y + toggle_rect.h * 0.5,
+    });
+    let (after_frame, _) = app::workbench::renderer::render_tray_popover(
+        &ctrl,
+        app::workbench::layout::TRAY_POPOVER_WIDTH as u32,
+        pop_h,
+        metrics,
+    );
+    assert!(after_frame.texts.iter().any(|t| t.text == "Lights Off"));
+}
+
+fn rects_overlap(a: win32_shell::ShellRect, b: win32_shell::ShellRect) -> bool {
+    a.x < b.right() - 0.5
+        && a.right() > b.x + 0.5
+        && a.y < b.bottom() - 0.5
+        && a.bottom() > b.y + 0.5
+}
+
+#[test]
+fn review_fix_export_bug_report_writes_redacted_markdown_and_surfaces_error() {
+    let mut ctrl = WorkbenchController::new_mock();
+    let unique = format!(
+        "libreghub-diag-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    );
+    let temp_dir = std::env::temp_dir().join(unique);
+    let _ = fs::remove_dir_all(&temp_dir);
+    ctrl.diagnostics_export_dir = temp_dir.clone();
+    ctrl.clear_mock_recorded_requests("g-pro-x-lightspeed");
+
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    ctrl.navigate(ui::Route::Settings);
+    ctrl.diagnostics_expanded = true;
+    let _ = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    ctrl.controls_scroll_y = ctrl.scroll_bounds().controls_max_scroll;
+    let (_, hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    let export_rect = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::ExportBugReport => Some(r.rect),
+            _ => None,
+        })
+        .expect("ExportBugReport button");
+    assert!(
+        export_rect.h > 0.0,
+        "ExportBugReport button must be visible"
+    );
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: export_rect.x + export_rect.w * 0.5,
+        y: export_rect.y + export_rect.h * 0.5,
+    });
+
+    let entries: Vec<_> = fs::read_dir(&temp_dir)
+        .expect("temp dir created")
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let report_path = entries[0].path();
+    let body = fs::read_to_string(&report_path).expect("read bug report");
+    assert!(body.contains("## LibreGHub Diagnostic Bug Report (Anonymized)"));
+    assert!(body.contains("No write commands were sent."));
+    assert!(ctrl
+        .saved_toast
+        .as_deref()
+        .is_some_and(|t| t.contains("Diagnostics report saved:")));
+    assert!(ctrl
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .is_some_and(|reqs| reqs.is_empty()));
+    if let Ok(home) = std::env::var("HOME") {
+        if home.trim().len() >= 4 {
+            assert!(!body.contains(home.trim()));
+        }
+    }
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    ctrl.diagnostics_export_dir = PathBuf::from("invalid/../traversal");
+    let err = ctrl.export_bug_report();
+    assert!(err.is_err());
+    assert!(ctrl.saved_toast.is_none());
+    let (err_frame, _) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    assert!(err_frame
+        .texts
+        .iter()
+        .any(|t| t.text == "Diagnostics export failed"));
+}
+
+#[test]
+fn review_fix_mouse_quick_presets_work_after_custom_dpi_drag() {
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    if let Some(dev) = ctrl.active_device_mut() {
+        let mut dpi = dev.panel.dpi.clone().expect("dpi");
+        let active = dpi.active_stage;
+        if let Some(stage) = dpi.stages.iter_mut().find(|s| s.index == active) {
+            stage.x = 1350;
+            stage.y = 1350;
+        }
+        dev.panel.set_dpi(dpi).expect("custom dpi");
+    }
+
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (_, hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    for expected in [400u16, 800, 1600, 3200] {
+        let region = hits
+            .iter()
+            .find(|r| r.target == app::workbench::HitTarget::SetActiveDpiPreset(expected))
+            .expect("quick preset hit");
+        assert!(region.enabled, "preset {expected} must be enabled");
+    }
+
+    let p1600 = hits
+        .iter()
+        .find(|r| r.target == app::workbench::HitTarget::SetActiveDpiPreset(1600))
+        .expect("1600 preset")
+        .rect;
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: p1600.x + p1600.w * 0.5,
+        y: p1600.y + p1600.h * 0.5,
+    });
+    let stage = ctrl
+        .active_device()
+        .expect("mouse")
+        .panel
+        .dpi
+        .as_ref()
+        .and_then(DpiConfig::current)
+        .expect("current stage");
+    assert_eq!((stage.x, stage.y), (1600, 1600));
+
+    if let Some(dev) = ctrl.active_device_mut() {
+        dev.panel
+            .set_independent_xy_enabled(true)
+            .expect("split xy");
+        let mut dpi = dev.panel.dpi.clone().expect("dpi");
+        let active = dpi.active_stage;
+        if let Some(s) = dpi.stages.iter_mut().find(|s| s.index == active) {
+            s.y = 950;
+        }
+        dev.panel.set_dpi(dpi).expect("split y");
+    }
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let p800 = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics)
+        .1
+        .into_iter()
+        .find(|r| r.target == app::workbench::HitTarget::SetActiveDpiPreset(800))
+        .expect("800 preset")
+        .rect;
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: p800.x + p800.w * 0.5,
+        y: p800.y + p800.h * 0.5,
+    });
+    let stage = ctrl
+        .active_device()
+        .expect("mouse")
+        .panel
+        .dpi
+        .as_ref()
+        .and_then(DpiConfig::current)
+        .expect("current stage");
+    assert_eq!((stage.x, stage.y), (800, 950));
+}
+
+#[test]
+fn review_fix_hero_quick_action_syncs_live_and_clears_dirty_state() {
+    let mut ctrl = WorkbenchController::new_mock();
+
+    let before_stage = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g-pro-x-lightspeed")
+        .expect("mouse")
+        .panel
+        .dpi
+        .as_ref()
+        .expect("dpi")
+        .active_stage;
+    ctrl.clear_mock_recorded_requests("g-pro-x-lightspeed");
+    ctrl.run_hero_quick_action("g-pro-x-lightspeed");
+    let mouse = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g-pro-x-lightspeed")
+        .expect("mouse");
+    let after_stage = mouse.panel.dpi.as_ref().expect("dpi").active_stage;
+    assert_ne!(after_stage, before_stage);
+    assert!(!mouse.panel.is_dirty);
+    assert!(ctrl
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .is_some_and(|reqs| !reqs.is_empty()));
+
+    ctrl.clear_mock_recorded_requests("g915-x-lightspeed-tkl");
+    ctrl.run_hero_quick_action("g915-x-lightspeed-tkl");
+    let kb_off = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g915-x-lightspeed-tkl")
+        .expect("kb");
+    assert!(!kb_off.panel.is_dirty);
+    assert!(matches!(
+        kb_off.panel.lighting.first().map(|z| z.effect),
+        Some(LightingEffect::Off)
+    ));
+    ctrl.run_hero_quick_action("g915-x-lightspeed-tkl");
+    let kb_on = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g915-x-lightspeed-tkl")
+        .expect("kb");
+    assert!(!kb_on.panel.is_dirty);
     assert_eq!(
-        (r, g, b),
-        (accent.r, accent.g, accent.b),
-        "expected Nocturne accent EQ thumb at 0 dB center ({center_x},{center_y}), got rgb({r},{g},{b})"
+        kb_on.panel.lighting.first().map(|z| z.effect),
+        Some(LightingEffect::Static {
+            color: RgbColor::new(127, 212, 255)
+        })
+    );
+
+    let eq_before = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g-pro-x-headset")
+        .expect("hs")
+        .panel
+        .headset_eq_preset;
+    ctrl.run_hero_quick_action("g-pro-x-headset");
+    let hs = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g-pro-x-headset")
+        .expect("hs");
+    assert_ne!(hs.panel.headset_eq_preset, eq_before);
+    assert!(!hs.panel.is_dirty);
+
+    ctrl.lock_active_read_only("unverified device");
+    ctrl.clear_mock_recorded_requests("g-pro-x-lightspeed");
+    let stage_locked = ctrl
+        .active_device()
+        .expect("mouse")
+        .panel
+        .dpi
+        .as_ref()
+        .expect("dpi")
+        .active_stage;
+    ctrl.run_hero_quick_action("g-pro-x-lightspeed");
+    assert_eq!(
+        ctrl.active_device()
+            .expect("mouse")
+            .panel
+            .dpi
+            .as_ref()
+            .expect("dpi")
+            .active_stage,
+        stage_locked
+    );
+    assert!(ctrl
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .is_some_and(|reqs| reqs.is_empty()));
+}
+
+#[test]
+fn review_fix_safety_banner_error_renders_inline() {
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    let danger = ctrl.theme.colors.danger;
+    if let Some(dev) = ctrl.active_device_mut() {
+        dev.panel.safety_banner = Some(ui::SafetyBanner {
+            severity: ui::BannerSeverity::Error,
+            title: "Hardware write failed".to_string(),
+            detail: "Transport timed out while saving profile".to_string(),
+            accent_color: danger,
+        });
+    }
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (studio_frame, _) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    assert!(studio_frame
+        .texts
+        .iter()
+        .any(|t| t.text == "Hardware write failed"));
+    assert!(studio_frame
+        .texts
+        .iter()
+        .any(|t| t.text == "Transport timed out while saving profile"));
+
+    ctrl.navigate(ui::Route::Home);
+    let (home_frame, _) = app::workbench::renderer::render_main_window(&ctrl, 1920, 1080, metrics);
+    let banner_cmd = home_frame
+        .texts
+        .iter()
+        .find(|t| t.text == "Hardware write failed")
+        .expect("banner on home");
+    assert!(banner_cmd.rect.w <= 1320.0);
+}
+
+#[test]
+fn review_fix_pending_bar_and_toast_cull_texts_and_absorb_clicks() {
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseButtons,
+    });
+    ctrl.selected_action_category = ui::ActionCategory::Mouse;
+    if let Some(dev) = ctrl.active_device_mut() {
+        dev.panel
+            .set_polling_rate(PollingRate::Hz500)
+            .expect("dirty");
+    }
+    ctrl.saved_toast = Some("Saved to G PRO X · Backup created".to_string());
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, hits) = app::workbench::renderer::render_main_window(&ctrl, 1040, 680, metrics);
+    let bar = hits
+        .iter()
+        .find(|r| r.target == app::workbench::HitTarget::NoOp && r.rect.h >= 50.0)
+        .expect("floating bar absorber");
+    assert!(!bar.enabled);
+
+    for t in &frame.texts {
+        if matches!(
+            t.text.as_str(),
+            "Unsaved changes" | "· Auto-backup enabled" | "Revert" | "Save to Device"
+        ) {
+            continue;
+        }
+        assert!(
+            !rects_overlap(t.rect, bar.rect),
+            "background text {:?} leaked under pending bar {:?}",
+            t.text,
+            bar.rect
+        );
+    }
+
+    let _ = ctrl.render_main(1040, 680, metrics);
+    let bar_mid_hit = app::workbench::layout::hit_test(
+        &hits,
+        bar.rect.x + bar.rect.w * 0.25,
+        bar.rect.y + bar.rect.h * 0.5,
+    )
+    .expect("bar hit");
+    assert_eq!(bar_mid_hit.target, app::workbench::HitTarget::NoOp);
+    assert!(!bar_mid_hit.enabled);
+    assert_eq!(
+        ctrl.handle_event(ShellEvent::PointerDown {
+            window: WindowKind::Main,
+            x: bar.rect.x + bar.rect.w * 0.25,
+            y: bar.rect.y + bar.rect.h * 0.5,
+        }),
+        win32_shell::ShellAction::None
+    );
+
+    let toast = hits
+        .iter()
+        .find(|r| r.target == app::workbench::HitTarget::NoOp && r.rect.h < 50.0)
+        .expect("toast absorber");
+    for t in &frame.texts {
+        if t.text == "Saved to G PRO X · Backup created" {
+            continue;
+        }
+        assert!(
+            !rects_overlap(t.rect, toast.rect),
+            "background text {:?} leaked under toast {:?}",
+            t.text,
+            toast.rect
+        );
+    }
+}
+
+#[test]
+fn review_fix_select_tkl_key_never_paints_on_keys_tab() {
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardLighting,
+    });
+    if let Some(dev) = ctrl.active_device_mut() {
+        dev.panel
+            .set_per_key_paint_mode(true)
+            .expect("enable paint mode");
+    }
+
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (_, hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    let keys_tab = hits
+        .iter()
+        .find(|r| {
+            r.target == app::workbench::HitTarget::SelectStudioTab(ui::StudioTab::KeyboardKeys)
+        })
+        .expect("Keys & Macros tab")
+        .rect;
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: keys_tab.x + keys_tab.w * 0.5,
+        y: keys_tab.y + keys_tab.h * 0.5,
+    });
+    assert!(!ctrl.active_device().expect("kb").panel.per_key_paint_mode);
+
+    if let Some(dev) = ctrl.active_device_mut() {
+        dev.panel.per_key_paint_mode = true;
+    }
+    let (_, key_hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    let any_key = key_hits
+        .iter()
+        .find(|r| matches!(r.target, app::workbench::HitTarget::SelectTklKey(_)))
+        .expect("TKL key hit")
+        .rect;
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: any_key.x + any_key.w * 0.5,
+        y: any_key.y + any_key.h * 0.5,
+    });
+    assert!(ctrl
+        .active_device()
+        .expect("kb")
+        .panel
+        .per_key_painted
+        .is_empty());
+
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardLighting,
+    });
+    assert!(!ctrl.active_device().expect("kb").panel.per_key_paint_mode);
+}
+
+#[test]
+fn review_fix_responsive_layouts_and_macro_keyup() {
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseButtons,
+    });
+    ctrl.selected_action_category = ui::ActionCategory::Mouse;
+
+    for (w, h, scale) in [
+        (1040u32, 900u32, 1.0f32),
+        (1040, 2200, 1.5),
+        (1040, 2800, 2.0),
+    ] {
+        let metrics = HostMetrics {
+            memory_mb: Some(11.4),
+            reduced_motion: true,
+            dpi_scale: scale,
+        };
+        let (frame, hits) = app::workbench::renderer::render_main_window(&ctrl, w, h, metrics);
+        let title_rect = frame
+            .texts
+            .iter()
+            .find(|t| t.text == "Macro Builder · Slot 1")
+            .expect("Macro Builder title")
+            .rect;
+        let release_btn = hits
+            .iter()
+            .find(|r| {
+                r.target == app::workbench::HitTarget::AddMacroStep(domain::MacroStep::KeyUp(0x10))
+            })
+            .expect("+ Release Key button");
+        assert!(
+            !rects_overlap(release_btn.rect, title_rect),
+            "Release Key overlapped title at scale {scale}"
+        );
+        for preset in hits.iter().filter(|r| {
+            matches!(
+                r.target,
+                app::workbench::HitTarget::SelectMouseActionPreset(_)
+            )
+        }) {
+            assert!(
+                preset.rect.bottom() <= title_rect.y + 1.0,
+                "Mouse preset {:?} overlapped Macro Builder at scale {scale}",
+                preset.target
+            );
+        }
+        for macro_btn in hits.iter().filter(|r| {
+            matches!(
+                r.target,
+                app::workbench::HitTarget::AddMacroStep(_)
+                    | app::workbench::HitTarget::ClearMacroSteps
+                    | app::workbench::HitTarget::SaveMacroSector
+            )
+        }) {
+            assert!(
+                !rects_overlap(macro_btn.rect, title_rect),
+                "Macro button {:?} overlapped title at scale {scale}",
+                macro_btn.target
+            );
+        }
+    }
+
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardKeys,
+    });
+    ctrl.selected_action_category = ui::ActionCategory::Media;
+    let metrics_15 = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.5,
+    };
+    let (keys_frame, keys_hits) =
+        app::workbench::renderer::render_main_window(&ctrl, 1040, 2200, metrics_15);
+    let preset_hits = keys_hits
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.target,
+                app::workbench::HitTarget::SelectKeyActionPreset(_)
+            )
+        })
+        .count();
+    assert_eq!(
+        preset_hits, 6,
+        "all 6 Media presets must render without breaking"
+    );
+    let gm_title = keys_frame
+        .texts
+        .iter()
+        .find(|t| t.text == "Game Mode")
+        .expect("Game Mode title")
+        .rect;
+    for preset in keys_hits.iter().filter(|r| {
+        matches!(
+            r.target,
+            app::workbench::HitTarget::SelectKeyActionPreset(_)
+        )
+    }) {
+        assert!(preset.rect.bottom() <= gm_title.y + 1.0);
+    }
+
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardLighting,
+    });
+    ctrl.rail_expanded = true;
+    for (h, scale) in [(900u32, 1.0f32), (2200, 1.5), (2800, 2.0)] {
+        let metrics = HostMetrics {
+            memory_mb: Some(11.4),
+            reduced_motion: true,
+            dpi_scale: scale,
+        };
+        let (lt_frame, lt_hits) =
+            app::workbench::renderer::render_main_window(&ctrl, 1040, h, metrics);
+        let base_color = lt_frame
+            .texts
+            .iter()
+            .find(|t| t.text.starts_with("Base color:"))
+            .expect("Base color subtitle")
+            .rect;
+        for sw in lt_hits
+            .iter()
+            .filter(|r| matches!(r.target, app::workbench::HitTarget::SelectLightingSwatch(_)))
+        {
+            assert!(
+                !rects_overlap(sw.rect, base_color),
+                "swatch overlapped Base color at scale {scale}"
+            );
+        }
+        let zones_sub = lt_frame
+            .texts
+            .iter()
+            .find(|t| t.text == "Highlight gaming clusters in one click")
+            .expect("zones subtitle")
+            .rect;
+        for zp in lt_hits
+            .iter()
+            .filter(|r| matches!(r.target, app::workbench::HitTarget::SelectPerKeyPreset(_)))
+        {
+            assert!(
+                !rects_overlap(zp.rect, zones_sub),
+                "zone pill overlapped subtitle at scale {scale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn review_fix_automation_single_status_cyan_fallback_and_modal_scroll_lock() {
+    let mut ctrl = WorkbenchController::new_mock();
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+
+    ctrl.navigate(ui::Route::Automation);
+    let _ = ctrl.update_foreground_process(Some("cs2.exe"));
+    let expected_status = ctrl.auto_switch_view_state().status_label;
+    let (auto_frame, _) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    let status_count = auto_frame
+        .texts
+        .iter()
+        .filter(|t| t.text == expected_status)
+        .count();
+    assert_eq!(status_count, 1, "status_label must appear only in top bar");
+
+    ctrl.controls_scroll_y = 42.0;
+    ctrl.open_quick_find();
+    let _ = ctrl.handle_event(ShellEvent::Wheel {
+        window: WindowKind::Main,
+        x: 400.0,
+        y: 400.0,
+        delta_y: -120.0,
+    });
+    assert_eq!(ctrl.controls_scroll_y, 42.0);
+    ctrl.close_quick_find();
+
+    ctrl.open_import_modal();
+    if let Some(modal) = ctrl.import_modal.as_mut() {
+        if let Some(preview) = modal.preview.as_mut() {
+            let extra = preview.rows[0].clone();
+            while preview.rows.len() < 7 {
+                let mut cloned = extra.clone();
+                cloned.profile_name = format!("Extra Profile {}", preview.rows.len() + 1);
+                preview.rows.push(cloned);
+                modal.selected_rows.push(false);
+            }
+        }
+    }
+    let _ = ctrl.handle_event(ShellEvent::Wheel {
+        window: WindowKind::Main,
+        x: 640.0,
+        y: 400.0,
+        delta_y: -120.0,
+    });
+    assert_eq!(ctrl.controls_scroll_y, 42.0);
+    assert_eq!(ctrl.import_scroll_offset, 1);
+    let (imp_frame, _) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    assert!(imp_frame
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Extra Profile")));
+
+    let pop_h = app::workbench::renderer::desired_tray_height(&ctrl);
+    let _ = ctrl.render_popover(
+        app::workbench::layout::TRAY_POPOVER_WIDTH as u32,
+        pop_h,
+        metrics,
+    );
+    let kb_id = "g915-x-lightspeed-tkl".to_string();
+    let (_, pop_hits) = app::workbench::renderer::render_tray_popover(
+        &ctrl,
+        app::workbench::layout::TRAY_POPOVER_WIDTH as u32,
+        pop_h,
+        metrics,
+    );
+    let tg = pop_hits
+        .iter()
+        .find(|r| {
+            r.target
+                == app::workbench::HitTarget::TrayToggleRgb {
+                    device_id: kb_id.clone(),
+                }
+        })
+        .expect("tray rgb toggle")
+        .rect;
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::TrayPopover,
+        x: tg.x + tg.w * 0.5,
+        y: tg.y + tg.h * 0.5,
+    });
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::TrayPopover,
+        x: tg.x + tg.w * 0.5,
+        y: tg.y + tg.h * 0.5,
+    });
+    let kb = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == kb_id)
+        .expect("kb");
+    assert_eq!(
+        kb.panel.lighting.first().map(|z| z.effect),
+        Some(LightingEffect::Static {
+            color: RgbColor::new(127, 212, 255)
+        })
     );
 }
