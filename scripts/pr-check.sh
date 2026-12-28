@@ -1167,8 +1167,8 @@ PY
   cargo run --quiet --bin libreghub-probe -- --self-test
   cargo run --quiet --bin libreghub-cli -- --mock list --json >/dev/null
   cli_version="$(cargo run --quiet --bin libreghub-cli -- --version)"
-  if [[ "$cli_version" != *"0.6.1"* ]]; then
-    fail "Expected libreghub-cli --version to report 0.6.1, got: $cli_version"
+  if [[ "$cli_version" != *"0.7.0"* ]]; then
+    fail "Expected libreghub-cli --version to report 0.7.0, got: $cli_version"
   fi
   if rustup target list --installed 2>/dev/null | grep -qx "x86_64-pc-windows-gnu"; then
     echo "Checking Windows cross-compile target (x86_64-pc-windows-gnu)."
