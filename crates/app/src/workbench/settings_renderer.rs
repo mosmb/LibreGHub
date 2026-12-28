@@ -30,31 +30,11 @@ pub fn render_automation(
 
     draw_section_kicker(
         canvas,
-        ShellRect::new(content.x, y, content.w * 0.65, 22.0 * scale),
+        ShellRect::new(content.x, y, content.w, 22.0 * scale),
         "AUTO-SWITCH PROFILES",
         scale,
         theme,
     );
-    if view.active_rule_id.is_some() {
-        let pill_w = measure_pill_width(&view.status_label, 12.0 * scale, 12.0 * scale, false);
-        draw_badge_pill(
-            canvas,
-            ShellRect::new(
-                content.right() - pill_w,
-                y - 2.0 * scale,
-                pill_w,
-                26.0 * scale,
-            ),
-            &view.status_label,
-            scale,
-            12.0 * scale,
-            false,
-            to_shell_color(theme.colors.success_bg),
-            to_shell_color(theme.colors.success_border),
-            to_shell_color(theme.colors.success),
-            None,
-        );
-    }
     y += 28.0 * scale;
 
     let master_h = 74.0 * scale;

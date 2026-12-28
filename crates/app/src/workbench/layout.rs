@@ -55,34 +55,6 @@ pub enum ButtonActionPreset {
 }
 
 impl ButtonActionPreset {
-    /// Compact preset list for mouse button editor pills.
-    pub const MOUSE_PRESETS: [Self; 11] = [
-        Self::Default,
-        Self::DpiCycle,
-        Self::DpiShift,
-        Self::ProfileCycle,
-        Self::MediaPlayPause,
-        Self::MediaMute,
-        Self::CtrlC,
-        Self::CtrlV,
-        Self::F13,
-        Self::PushToTalk,
-        Self::Disabled,
-    ];
-
-    /// Compact preset list for keyboard key remap pills.
-    pub const KEY_PRESETS: [Self; 9] = [
-        Self::Default,
-        Self::CtrlC,
-        Self::CtrlV,
-        Self::AltTab,
-        Self::F13,
-        Self::MediaPlayPause,
-        Self::MediaMute,
-        Self::MacroSlot1,
-        Self::Disabled,
-    ];
-
     /// Action category used by button and key filter pills.
     #[must_use]
     pub const fn category(self) -> ActionCategory {
@@ -203,39 +175,6 @@ impl ButtonActionPreset {
         }
     }
 
-    /// Short pill label for the Workbench button/key editor.
-    #[must_use]
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            Self::Default => "DEF",
-            Self::Disabled => "OFF",
-            Self::MouseButton(1) => "MB1",
-            Self::MouseButton(2) => "MB2",
-            Self::MouseButton(3) => "MB3",
-            Self::MouseButton(4) => "MB4",
-            Self::MouseButton(5) => "MB5",
-            Self::MouseButton(_) => "MB",
-            Self::MediaPlayPause => "PLAY",
-            Self::MediaMute => "MUTE",
-            Self::MediaVolUp => "VOL+",
-            Self::MediaVolDown => "VOL-",
-            Self::MediaNext => "NEXT",
-            Self::MediaPrev => "PREV",
-            Self::DpiCycle => "DPI",
-            Self::DpiShift => "SHIFT",
-            Self::DpiUp => "DPI+",
-            Self::DpiDown => "DPI-",
-            Self::ProfileCycle => "PROF",
-            Self::CtrlC => "C+C",
-            Self::CtrlV => "C+V",
-            Self::AltTab => "A+TAB",
-            Self::F13 => "F13",
-            Self::F14 => "F14",
-            Self::PushToTalk => "PTT",
-            Self::MacroSlot1 => "MACRO",
-        }
-    }
-
     /// Converts this preset into its typed domain [`ButtonAction`].
     #[must_use]
     pub fn to_action(self) -> ButtonAction {
@@ -313,10 +252,6 @@ pub const CONTENT_MAX_WIDTH: f32 = 1320.0;
 pub const TKL_MAX_WIDTH: f32 = 960.0;
 /// Logical width of the centered Global Quick Find modal.
 pub const QUICK_FIND_WIDTH: f32 = 560.0;
-/// Fixed left device rail logical width (legacy alias for tests).
-pub const RAIL_WIDTH: f32 = RAIL_COLLAPSED_WIDTH;
-/// Maximum logical width for the inner controls card stack.
-pub const MAX_CONTROLS_CONTENT_WIDTH: f32 = CONTENT_MAX_WIDTH;
 
 /// Cached viewport geometry and dynamic scroll ceilings updated on each main render pass.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -358,8 +293,6 @@ pub fn measure_native_text_width(text: &str, size_px: f32, monospace: bool) -> f
         .sum::<f32>()
         * size_px
 }
-/// Logical titlebar height.
-pub const TITLEBAR_HEIGHT: f32 = TOP_BAR_HEIGHT;
 /// Logical System Tray popover width.
 pub const TRAY_POPOVER_WIDTH: f32 = 356.0;
 /// Logical import modal maximum width.
@@ -426,6 +359,8 @@ impl MouseZone {
 /// Interactive button/control action target associated with a screen rectangle.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HitTarget {
+    /// Absorbs pointer clicks on floating chrome so clicks do not fall through to underlying controls.
+    NoOp,
     /// Titlebar `Import G HUB` action button.
     OpenImportModal,
     /// Toggle left navigation rail (`72 px` <-> `224 px`).
@@ -460,6 +395,8 @@ pub enum HitTarget {
     SelectSlot(u8),
     /// Select an active DPI stage index (`0..=4`).
     SelectDpiStage(u8),
+    /// Set the active DPI stage to a quick-preset DPI value (`400`, `800`, `1600`, `3200`).
+    SetActiveDpiPreset(u16),
     /// Interactive DPI slider track (physical rect stored alongside).
     DpiSlider {
         /// Horizontal slider track bounds.
@@ -484,13 +421,6 @@ pub enum HitTarget {
     ImportProfileJson,
     /// Select a built-in hardware headset EQ preset (`0x8310`).
     SelectHeadsetEqPreset(HeadsetEqPreset),
-    /// Increment or decrement a single hardware headset EQ band gain (`0x8310`).
-    AdjustHeadsetEqBand {
-        /// Zero-based EQ band index.
-        band_index: usize,
-        /// Signed gain step in dB (`+1` or `-1`).
-        delta_db: i8,
-    },
     /// Interactive vertical slider for a hardware headset EQ band (`0x8310`).
     HeadsetEqBandSlider {
         /// Zero-based EQ band index.
@@ -502,8 +432,6 @@ pub enum HitTarget {
     SelectAutoPowerOff(AutoPowerOffTimeout),
     /// Select a clickable mouse schematic zone.
     SelectMouseZone(MouseZone),
-    /// Cycle the onboard button action bound to the selected mouse zone.
-    CycleMouseButtonAction,
     /// Assign a rich action preset to the selected mouse zone.
     SelectMouseActionPreset(ButtonActionPreset),
     /// Append a bytecode step to the draft onboard macro editor.
@@ -537,8 +465,6 @@ pub enum HitTarget {
         /// Horizontal slider track bounds.
         track: ShellRect,
     },
-    /// Cycle the onboard binding for the currently selected keyboard key.
-    CycleKeyAction,
     /// Assign a rich action preset to the currently selected keyboard key.
     SelectKeyActionPreset(ButtonActionPreset),
     /// Interactive headset sidetone slider track (`0..=100`).

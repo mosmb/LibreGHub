@@ -198,8 +198,7 @@ fn scrolled_controls_hits_are_clipped_to_controls_pane() {
             app::workbench::HitTarget::SelectSlot(_)
             | app::workbench::HitTarget::SelectDpiStage(_)
             | app::workbench::HitTarget::DpiSlider { .. }
-            | app::workbench::HitTarget::SelectPollingRate(_)
-            | app::workbench::HitTarget::CycleMouseButtonAction => {
+            | app::workbench::HitTarget::SelectPollingRate(_) => {
                 assert!(
                     region.rect.y >= header_bottom - 0.5,
                     "scrolled hit leaked into header: {:?}",
@@ -2792,4 +2791,703 @@ fn ui_v2_tray_keyboard_toggle_uses_explicit_lights_label_and_bool() {
         metrics,
     );
     assert!(after_frame.texts.iter().any(|t| t.text == "Lights Off"));
+}
+
+fn rects_overlap(a: win32_shell::ShellRect, b: win32_shell::ShellRect) -> bool {
+    a.x < b.right() - 0.5
+        && a.right() > b.x + 0.5
+        && a.y < b.bottom() - 0.5
+        && a.bottom() > b.y + 0.5
+}
+
+#[test]
+fn review_fix_export_bug_report_writes_redacted_markdown_and_surfaces_error() {
+    let mut ctrl = WorkbenchController::new_mock();
+    let unique = format!(
+        "libreghub-diag-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    );
+    let temp_dir = std::env::temp_dir().join(unique);
+    let _ = fs::remove_dir_all(&temp_dir);
+    ctrl.diagnostics_export_dir = temp_dir.clone();
+    ctrl.clear_mock_recorded_requests("g-pro-x-lightspeed");
+
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    ctrl.navigate(ui::Route::Settings);
+    ctrl.diagnostics_expanded = true;
+    let _ = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    ctrl.controls_scroll_y = ctrl.scroll_bounds().controls_max_scroll;
+    let (_, hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    let export_rect = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::ExportBugReport => Some(r.rect),
+            _ => None,
+        })
+        .expect("ExportBugReport button");
+    assert!(
+        export_rect.h > 0.0,
+        "ExportBugReport button must be visible"
+    );
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: export_rect.x + export_rect.w * 0.5,
+        y: export_rect.y + export_rect.h * 0.5,
+    });
+
+    let entries: Vec<_> = fs::read_dir(&temp_dir)
+        .expect("temp dir created")
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let report_path = entries[0].path();
+    let body = fs::read_to_string(&report_path).expect("read bug report");
+    assert!(body.contains("## LibreGHub Diagnostic Bug Report (Anonymized)"));
+    assert!(body.contains("No write commands were sent."));
+    assert!(ctrl
+        .saved_toast
+        .as_deref()
+        .is_some_and(|t| t.contains("Diagnostics report saved:")));
+    assert!(ctrl
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .is_some_and(|reqs| reqs.is_empty()));
+    if let Ok(home) = std::env::var("HOME") {
+        if home.trim().len() >= 4 {
+            assert!(!body.contains(home.trim()));
+        }
+    }
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    ctrl.diagnostics_export_dir = PathBuf::from("invalid/../traversal");
+    let err = ctrl.export_bug_report();
+    assert!(err.is_err());
+    assert!(ctrl.saved_toast.is_none());
+    let (err_frame, _) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    assert!(err_frame
+        .texts
+        .iter()
+        .any(|t| t.text == "Diagnostics export failed"));
+}
+
+#[test]
+fn review_fix_mouse_quick_presets_work_after_custom_dpi_drag() {
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    if let Some(dev) = ctrl.active_device_mut() {
+        let mut dpi = dev.panel.dpi.clone().expect("dpi");
+        let active = dpi.active_stage;
+        if let Some(stage) = dpi.stages.iter_mut().find(|s| s.index == active) {
+            stage.x = 1350;
+            stage.y = 1350;
+        }
+        dev.panel.set_dpi(dpi).expect("custom dpi");
+    }
+
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (_, hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    for expected in [400u16, 800, 1600, 3200] {
+        let region = hits
+            .iter()
+            .find(|r| r.target == app::workbench::HitTarget::SetActiveDpiPreset(expected))
+            .expect("quick preset hit");
+        assert!(region.enabled, "preset {expected} must be enabled");
+    }
+
+    let p1600 = hits
+        .iter()
+        .find(|r| r.target == app::workbench::HitTarget::SetActiveDpiPreset(1600))
+        .expect("1600 preset")
+        .rect;
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: p1600.x + p1600.w * 0.5,
+        y: p1600.y + p1600.h * 0.5,
+    });
+    let stage = ctrl
+        .active_device()
+        .expect("mouse")
+        .panel
+        .dpi
+        .as_ref()
+        .and_then(DpiConfig::current)
+        .expect("current stage");
+    assert_eq!((stage.x, stage.y), (1600, 1600));
+
+    if let Some(dev) = ctrl.active_device_mut() {
+        dev.panel
+            .set_independent_xy_enabled(true)
+            .expect("split xy");
+        let mut dpi = dev.panel.dpi.clone().expect("dpi");
+        let active = dpi.active_stage;
+        if let Some(s) = dpi.stages.iter_mut().find(|s| s.index == active) {
+            s.y = 950;
+        }
+        dev.panel.set_dpi(dpi).expect("split y");
+    }
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let p800 = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics)
+        .1
+        .into_iter()
+        .find(|r| r.target == app::workbench::HitTarget::SetActiveDpiPreset(800))
+        .expect("800 preset")
+        .rect;
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: p800.x + p800.w * 0.5,
+        y: p800.y + p800.h * 0.5,
+    });
+    let stage = ctrl
+        .active_device()
+        .expect("mouse")
+        .panel
+        .dpi
+        .as_ref()
+        .and_then(DpiConfig::current)
+        .expect("current stage");
+    assert_eq!((stage.x, stage.y), (800, 950));
+}
+
+#[test]
+fn review_fix_hero_quick_action_syncs_live_and_clears_dirty_state() {
+    let mut ctrl = WorkbenchController::new_mock();
+
+    let before_stage = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g-pro-x-lightspeed")
+        .expect("mouse")
+        .panel
+        .dpi
+        .as_ref()
+        .expect("dpi")
+        .active_stage;
+    ctrl.clear_mock_recorded_requests("g-pro-x-lightspeed");
+    ctrl.run_hero_quick_action("g-pro-x-lightspeed");
+    let mouse = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g-pro-x-lightspeed")
+        .expect("mouse");
+    let after_stage = mouse.panel.dpi.as_ref().expect("dpi").active_stage;
+    assert_ne!(after_stage, before_stage);
+    assert!(!mouse.panel.is_dirty);
+    assert!(ctrl
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .is_some_and(|reqs| !reqs.is_empty()));
+
+    ctrl.clear_mock_recorded_requests("g915-x-lightspeed-tkl");
+    ctrl.run_hero_quick_action("g915-x-lightspeed-tkl");
+    let kb_off = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g915-x-lightspeed-tkl")
+        .expect("kb");
+    assert!(!kb_off.panel.is_dirty);
+    assert!(matches!(
+        kb_off.panel.lighting.first().map(|z| z.effect),
+        Some(LightingEffect::Off)
+    ));
+    ctrl.run_hero_quick_action("g915-x-lightspeed-tkl");
+    let kb_on = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g915-x-lightspeed-tkl")
+        .expect("kb");
+    assert!(!kb_on.panel.is_dirty);
+    assert_eq!(
+        kb_on.panel.lighting.first().map(|z| z.effect),
+        Some(LightingEffect::Static {
+            color: RgbColor::new(127, 212, 255)
+        })
+    );
+
+    let eq_before = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g-pro-x-headset")
+        .expect("hs")
+        .panel
+        .headset_eq_preset;
+    ctrl.run_hero_quick_action("g-pro-x-headset");
+    let hs = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == "g-pro-x-headset")
+        .expect("hs");
+    assert_ne!(hs.panel.headset_eq_preset, eq_before);
+    assert!(!hs.panel.is_dirty);
+
+    ctrl.lock_active_read_only("unverified device");
+    ctrl.clear_mock_recorded_requests("g-pro-x-lightspeed");
+    let stage_locked = ctrl
+        .active_device()
+        .expect("mouse")
+        .panel
+        .dpi
+        .as_ref()
+        .expect("dpi")
+        .active_stage;
+    ctrl.run_hero_quick_action("g-pro-x-lightspeed");
+    assert_eq!(
+        ctrl.active_device()
+            .expect("mouse")
+            .panel
+            .dpi
+            .as_ref()
+            .expect("dpi")
+            .active_stage,
+        stage_locked
+    );
+    assert!(ctrl
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .is_some_and(|reqs| reqs.is_empty()));
+}
+
+#[test]
+fn review_fix_safety_banner_error_renders_inline() {
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    let danger = ctrl.theme.colors.danger;
+    if let Some(dev) = ctrl.active_device_mut() {
+        dev.panel.safety_banner = Some(ui::SafetyBanner {
+            severity: ui::BannerSeverity::Error,
+            title: "Hardware write failed".to_string(),
+            detail: "Transport timed out while saving profile".to_string(),
+            accent_color: danger,
+        });
+    }
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (studio_frame, _) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    assert!(studio_frame
+        .texts
+        .iter()
+        .any(|t| t.text == "Hardware write failed"));
+    assert!(studio_frame
+        .texts
+        .iter()
+        .any(|t| t.text == "Transport timed out while saving profile"));
+
+    ctrl.navigate(ui::Route::Home);
+    let (home_frame, _) = app::workbench::renderer::render_main_window(&ctrl, 1920, 1080, metrics);
+    let banner_cmd = home_frame
+        .texts
+        .iter()
+        .find(|t| t.text == "Hardware write failed")
+        .expect("banner on home");
+    assert!(banner_cmd.rect.w <= 1320.0);
+}
+
+#[test]
+fn review_fix_pending_bar_and_toast_cull_texts_and_absorb_clicks() {
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseButtons,
+    });
+    ctrl.selected_action_category = ui::ActionCategory::Mouse;
+    if let Some(dev) = ctrl.active_device_mut() {
+        dev.panel
+            .set_polling_rate(PollingRate::Hz500)
+            .expect("dirty");
+    }
+    ctrl.saved_toast = Some("Saved to G PRO X · Backup created".to_string());
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, hits) = app::workbench::renderer::render_main_window(&ctrl, 1040, 680, metrics);
+    let bar = hits
+        .iter()
+        .find(|r| r.target == app::workbench::HitTarget::NoOp && r.rect.h >= 50.0)
+        .expect("floating bar absorber");
+    assert!(!bar.enabled);
+
+    for t in &frame.texts {
+        if matches!(
+            t.text.as_str(),
+            "Unsaved changes" | "· Auto-backup enabled" | "Revert" | "Save to Device"
+        ) {
+            continue;
+        }
+        assert!(
+            !rects_overlap(t.rect, bar.rect),
+            "background text {:?} leaked under pending bar {:?}",
+            t.text,
+            bar.rect
+        );
+    }
+
+    let _ = ctrl.render_main(1040, 680, metrics);
+    let bar_mid_hit = app::workbench::layout::hit_test(
+        &hits,
+        bar.rect.x + bar.rect.w * 0.25,
+        bar.rect.y + bar.rect.h * 0.5,
+    )
+    .expect("bar hit");
+    assert_eq!(bar_mid_hit.target, app::workbench::HitTarget::NoOp);
+    assert!(!bar_mid_hit.enabled);
+    assert_eq!(
+        ctrl.handle_event(ShellEvent::PointerDown {
+            window: WindowKind::Main,
+            x: bar.rect.x + bar.rect.w * 0.25,
+            y: bar.rect.y + bar.rect.h * 0.5,
+        }),
+        win32_shell::ShellAction::None
+    );
+
+    let toast = hits
+        .iter()
+        .find(|r| r.target == app::workbench::HitTarget::NoOp && r.rect.h < 50.0)
+        .expect("toast absorber");
+    for t in &frame.texts {
+        if t.text == "Saved to G PRO X · Backup created" {
+            continue;
+        }
+        assert!(
+            !rects_overlap(t.rect, toast.rect),
+            "background text {:?} leaked under toast {:?}",
+            t.text,
+            toast.rect
+        );
+    }
+}
+
+#[test]
+fn review_fix_select_tkl_key_never_paints_on_keys_tab() {
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardLighting,
+    });
+    if let Some(dev) = ctrl.active_device_mut() {
+        dev.panel
+            .set_per_key_paint_mode(true)
+            .expect("enable paint mode");
+    }
+
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (_, hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    let keys_tab = hits
+        .iter()
+        .find(|r| {
+            r.target == app::workbench::HitTarget::SelectStudioTab(ui::StudioTab::KeyboardKeys)
+        })
+        .expect("Keys & Macros tab")
+        .rect;
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: keys_tab.x + keys_tab.w * 0.5,
+        y: keys_tab.y + keys_tab.h * 0.5,
+    });
+    assert!(!ctrl.active_device().expect("kb").panel.per_key_paint_mode);
+
+    if let Some(dev) = ctrl.active_device_mut() {
+        dev.panel.per_key_paint_mode = true;
+    }
+    let (_, key_hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    let any_key = key_hits
+        .iter()
+        .find(|r| matches!(r.target, app::workbench::HitTarget::SelectTklKey(_)))
+        .expect("TKL key hit")
+        .rect;
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: any_key.x + any_key.w * 0.5,
+        y: any_key.y + any_key.h * 0.5,
+    });
+    assert!(ctrl
+        .active_device()
+        .expect("kb")
+        .panel
+        .per_key_painted
+        .is_empty());
+
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardLighting,
+    });
+    assert!(!ctrl.active_device().expect("kb").panel.per_key_paint_mode);
+}
+
+#[test]
+fn review_fix_responsive_layouts_and_macro_keyup() {
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseButtons,
+    });
+    ctrl.selected_action_category = ui::ActionCategory::Mouse;
+
+    for (w, h, scale) in [
+        (1040u32, 900u32, 1.0f32),
+        (1040, 2200, 1.5),
+        (1040, 2800, 2.0),
+    ] {
+        let metrics = HostMetrics {
+            memory_mb: Some(11.4),
+            reduced_motion: true,
+            dpi_scale: scale,
+        };
+        let (frame, hits) = app::workbench::renderer::render_main_window(&ctrl, w, h, metrics);
+        let title_rect = frame
+            .texts
+            .iter()
+            .find(|t| t.text == "Macro Builder · Slot 1")
+            .expect("Macro Builder title")
+            .rect;
+        let release_btn = hits
+            .iter()
+            .find(|r| {
+                r.target == app::workbench::HitTarget::AddMacroStep(domain::MacroStep::KeyUp(0x10))
+            })
+            .expect("+ Release Key button");
+        assert!(
+            !rects_overlap(release_btn.rect, title_rect),
+            "Release Key overlapped title at scale {scale}"
+        );
+        for preset in hits.iter().filter(|r| {
+            matches!(
+                r.target,
+                app::workbench::HitTarget::SelectMouseActionPreset(_)
+            )
+        }) {
+            assert!(
+                preset.rect.bottom() <= title_rect.y + 1.0,
+                "Mouse preset {:?} overlapped Macro Builder at scale {scale}",
+                preset.target
+            );
+        }
+        for macro_btn in hits.iter().filter(|r| {
+            matches!(
+                r.target,
+                app::workbench::HitTarget::AddMacroStep(_)
+                    | app::workbench::HitTarget::ClearMacroSteps
+                    | app::workbench::HitTarget::SaveMacroSector
+            )
+        }) {
+            assert!(
+                !rects_overlap(macro_btn.rect, title_rect),
+                "Macro button {:?} overlapped title at scale {scale}",
+                macro_btn.target
+            );
+        }
+    }
+
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardKeys,
+    });
+    ctrl.selected_action_category = ui::ActionCategory::Media;
+    let metrics_15 = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.5,
+    };
+    let (keys_frame, keys_hits) =
+        app::workbench::renderer::render_main_window(&ctrl, 1040, 2200, metrics_15);
+    let preset_hits = keys_hits
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.target,
+                app::workbench::HitTarget::SelectKeyActionPreset(_)
+            )
+        })
+        .count();
+    assert_eq!(
+        preset_hits, 6,
+        "all 6 Media presets must render without breaking"
+    );
+    let gm_title = keys_frame
+        .texts
+        .iter()
+        .find(|t| t.text == "Game Mode")
+        .expect("Game Mode title")
+        .rect;
+    for preset in keys_hits.iter().filter(|r| {
+        matches!(
+            r.target,
+            app::workbench::HitTarget::SelectKeyActionPreset(_)
+        )
+    }) {
+        assert!(preset.rect.bottom() <= gm_title.y + 1.0);
+    }
+
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardLighting,
+    });
+    ctrl.rail_expanded = true;
+    for (h, scale) in [(900u32, 1.0f32), (2200, 1.5), (2800, 2.0)] {
+        let metrics = HostMetrics {
+            memory_mb: Some(11.4),
+            reduced_motion: true,
+            dpi_scale: scale,
+        };
+        let (lt_frame, lt_hits) =
+            app::workbench::renderer::render_main_window(&ctrl, 1040, h, metrics);
+        let base_color = lt_frame
+            .texts
+            .iter()
+            .find(|t| t.text.starts_with("Base color:"))
+            .expect("Base color subtitle")
+            .rect;
+        for sw in lt_hits
+            .iter()
+            .filter(|r| matches!(r.target, app::workbench::HitTarget::SelectLightingSwatch(_)))
+        {
+            assert!(
+                !rects_overlap(sw.rect, base_color),
+                "swatch overlapped Base color at scale {scale}"
+            );
+        }
+        let zones_sub = lt_frame
+            .texts
+            .iter()
+            .find(|t| t.text == "Highlight gaming clusters in one click")
+            .expect("zones subtitle")
+            .rect;
+        for zp in lt_hits
+            .iter()
+            .filter(|r| matches!(r.target, app::workbench::HitTarget::SelectPerKeyPreset(_)))
+        {
+            assert!(
+                !rects_overlap(zp.rect, zones_sub),
+                "zone pill overlapped subtitle at scale {scale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn review_fix_automation_single_status_cyan_fallback_and_modal_scroll_lock() {
+    let mut ctrl = WorkbenchController::new_mock();
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+
+    ctrl.navigate(ui::Route::Automation);
+    let _ = ctrl.update_foreground_process(Some("cs2.exe"));
+    let expected_status = ctrl.auto_switch_view_state().status_label;
+    let (auto_frame, _) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    let status_count = auto_frame
+        .texts
+        .iter()
+        .filter(|t| t.text == expected_status)
+        .count();
+    assert_eq!(status_count, 1, "status_label must appear only in top bar");
+
+    ctrl.controls_scroll_y = 42.0;
+    ctrl.open_quick_find();
+    let _ = ctrl.handle_event(ShellEvent::Wheel {
+        window: WindowKind::Main,
+        x: 400.0,
+        y: 400.0,
+        delta_y: -120.0,
+    });
+    assert_eq!(ctrl.controls_scroll_y, 42.0);
+    ctrl.close_quick_find();
+
+    ctrl.open_import_modal();
+    if let Some(modal) = ctrl.import_modal.as_mut() {
+        if let Some(preview) = modal.preview.as_mut() {
+            let extra = preview.rows[0].clone();
+            while preview.rows.len() < 7 {
+                let mut cloned = extra.clone();
+                cloned.profile_name = format!("Extra Profile {}", preview.rows.len() + 1);
+                preview.rows.push(cloned);
+                modal.selected_rows.push(false);
+            }
+        }
+    }
+    let _ = ctrl.handle_event(ShellEvent::Wheel {
+        window: WindowKind::Main,
+        x: 640.0,
+        y: 400.0,
+        delta_y: -120.0,
+    });
+    assert_eq!(ctrl.controls_scroll_y, 42.0);
+    assert_eq!(ctrl.import_scroll_offset, 1);
+    let (imp_frame, _) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    assert!(imp_frame
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Extra Profile")));
+
+    let pop_h = app::workbench::renderer::desired_tray_height(&ctrl);
+    let _ = ctrl.render_popover(
+        app::workbench::layout::TRAY_POPOVER_WIDTH as u32,
+        pop_h,
+        metrics,
+    );
+    let kb_id = "g915-x-lightspeed-tkl".to_string();
+    let (_, pop_hits) = app::workbench::renderer::render_tray_popover(
+        &ctrl,
+        app::workbench::layout::TRAY_POPOVER_WIDTH as u32,
+        pop_h,
+        metrics,
+    );
+    let tg = pop_hits
+        .iter()
+        .find(|r| {
+            r.target
+                == app::workbench::HitTarget::TrayToggleRgb {
+                    device_id: kb_id.clone(),
+                }
+        })
+        .expect("tray rgb toggle")
+        .rect;
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::TrayPopover,
+        x: tg.x + tg.w * 0.5,
+        y: tg.y + tg.h * 0.5,
+    });
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::TrayPopover,
+        x: tg.x + tg.w * 0.5,
+        y: tg.y + tg.h * 0.5,
+    });
+    let kb = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.id == kb_id)
+        .expect("kb");
+    assert_eq!(
+        kb.panel.lighting.first().map(|z| z.effect),
+        Some(LightingEffect::Static {
+            color: RgbColor::new(127, 212, 255)
+        })
+    );
 }

@@ -452,7 +452,21 @@ pub fn render_import_modal(
 
                 let row_h = 60.0 * scale;
                 let row_gap = 10.0 * scale;
-                for (idx, row) in preview.rows.iter().enumerate() {
+                let max_visible = (((body_bottom - y + row_gap) / (row_h + row_gap))
+                    .floor()
+                    .max(1.0) as usize)
+                    .min(4);
+                let total_rows = preview.rows.len();
+                let max_offset = total_rows.saturating_sub(max_visible);
+                let start_idx = ctrl.import_scroll_offset.min(max_offset);
+                let list_top = y;
+                for (idx, row) in preview
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .skip(start_idx)
+                    .take(max_visible)
+                {
                     if y + row_h > body_bottom {
                         break;
                     }
@@ -554,6 +568,18 @@ pub fn render_import_modal(
 
                     hits.push(HitRegion::new(card, HitTarget::ToggleImportRow(idx), true));
                     y += row_h + row_gap;
+                }
+                if total_rows > max_visible {
+                    let track_h = (body_bottom - list_top - 10.0 * scale).max(24.0 * scale);
+                    let ratio = (max_visible as f32 / total_rows as f32).clamp(0.15, 0.90);
+                    let thumb_h = (track_h * ratio).max(24.0 * scale);
+                    let scroll_t = start_idx as f32 / max_offset.max(1) as f32;
+                    let thumb_y = list_top + (track_h - thumb_h) * scroll_t;
+                    canvas.fill_rounded_rect(
+                        ShellRect::new(modal.right() - 10.0 * scale, thumb_y, 4.0 * scale, thumb_h),
+                        2.0 * scale,
+                        ShellColor::rgba(255, 255, 255, 72),
+                    );
                 }
             }
         }

@@ -1,7 +1,7 @@
 //! Nocturne Rail + Hero shell renderer delegating screen bodies to focused modules.
 
 use domain::{DeviceKind, LightingEffect};
-use ui::{Route, StudioTab};
+use ui::{BannerSeverity, Route, SafetyBanner, StudioTab};
 use win32_shell::{HostMetrics, RenderedFrame, ShellColor, ShellRect, TextAlign};
 
 use crate::workbench::canvas::{to_shell_color, Canvas};
@@ -104,14 +104,33 @@ pub fn render_main_window(
     let avail_w = (viewport.w - inset_x * 2.0).max(120.0);
     let inner_w = avail_w.min(CONTENT_MAX_WIDTH * scale);
     let inner_x = viewport.x + (viewport.w - inner_w) * 0.5;
+    let mut content_top = viewport.y + 16.0 * scale;
+    let mut content_viewport = viewport;
+    if let Some(inline_banner) = active_inline_banner(ctrl) {
+        let rendered_h = render_inline_safety_banner(
+            &mut canvas,
+            ShellRect::new(inner_x, viewport.y + 12.0 * scale, inner_w, 0.0),
+            scale,
+            theme,
+            inline_banner,
+        );
+        let after_banner = viewport.y + 12.0 * scale + rendered_h + 12.0 * scale;
+        content_top = after_banner;
+        content_viewport = ShellRect::new(
+            viewport.x,
+            after_banner - 4.0 * scale,
+            viewport.w,
+            (bottom_rect.y - (after_banner - 4.0 * scale)).max(40.0),
+        );
+    }
     let content_rect = ShellRect::new(
         inner_x,
-        viewport.y + 16.0 * scale,
+        content_top,
         inner_w,
-        (viewport.h - 24.0 * scale).max(60.0),
+        (bottom_rect.y - content_top - 8.0 * scale).max(60.0),
     );
 
-    canvas.push_clip(viewport);
+    canvas.push_clip(content_viewport);
     let hits_before_content = hits.len();
     let total_logical_h = match &ctrl.route {
         Route::Home => render_home(
@@ -152,24 +171,24 @@ pub fn render_main_window(
     };
     canvas.pop_clip();
 
-    clip_hit_regions(&mut hits[hits_before_content..], viewport);
+    clip_hit_regions(&mut hits[hits_before_content..], content_viewport);
 
-    let visible_logical_h = (viewport.h - 16.0 * scale).max(1.0) / scale;
+    let visible_logical_h = (content_viewport.h - 16.0 * scale).max(1.0) / scale;
     let max_scroll = (total_logical_h - visible_logical_h).max(0.0);
     ctrl.set_scroll_bounds(ScrollBounds {
         rail_rect,
         rail_max_scroll: 0.0,
-        controls_rect: viewport,
+        controls_rect: content_viewport,
         controls_max_scroll: max_scroll,
     });
     if max_scroll > 1.0 {
-        let track_h = (viewport.h - 20.0 * scale).max(24.0);
+        let track_h = (content_viewport.h - 20.0 * scale).max(24.0);
         let ratio = (visible_logical_h / total_logical_h.max(1.0)).clamp(0.10, 0.90);
         let thumb_h = (track_h * ratio).max(28.0 * scale);
         let scroll_t = (ctrl.controls_scroll_y / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = viewport.y + 10.0 * scale + (track_h - thumb_h) * scroll_t;
+        let thumb_y = content_viewport.y + 10.0 * scale + (track_h - thumb_h) * scroll_t;
         let thumb = ShellRect::new(
-            viewport.right() - 8.0 * scale,
+            content_viewport.right() - 8.0 * scale,
             thumb_y,
             4.0 * scale,
             thumb_h,
@@ -190,7 +209,20 @@ pub fn render_main_window(
     }
 
     if let Some(msg) = &ctrl.saved_toast {
-        render_saved_toast(&mut canvas, viewport, bottom_rect.y, scale, ctrl, msg);
+        let toast_bottom = if show_pending_bar {
+            bottom_rect.y - 12.0 * scale - 52.0 * scale - 10.0 * scale
+        } else {
+            bottom_rect.y - 16.0 * scale
+        };
+        render_saved_toast(
+            &mut canvas,
+            viewport,
+            toast_bottom,
+            scale,
+            ctrl,
+            msg,
+            &mut hits,
+        );
     }
 
     if ctrl.import_modal.is_some() {
@@ -654,6 +686,9 @@ fn render_pending_changes_bar(
         bar_h,
     );
 
+    cull_overlapping_texts(canvas, bar);
+    hits.push(HitRegion::new(bar, HitTarget::NoOp, false));
+
     canvas.fill_rounded_rect(bar, bar_h * 0.5, ShellColor::rgb(23, 32, 49));
     canvas.stroke_rounded_rect(
         bar,
@@ -734,10 +769,11 @@ fn render_pending_changes_bar(
 fn render_saved_toast(
     canvas: &mut Canvas,
     viewport: ShellRect,
-    bottom_y: f32,
+    toast_bottom: f32,
     scale: f32,
     ctrl: &WorkbenchController,
     msg: &str,
+    hits: &mut Vec<HitRegion>,
 ) {
     let theme = &ctrl.theme;
     let tw =
@@ -745,10 +781,12 @@ fn render_saved_toast(
     let th = 38.0 * scale;
     let toast = ShellRect::new(
         viewport.right() - 24.0 * scale - tw,
-        bottom_y - 16.0 * scale - th,
+        toast_bottom - th,
         tw,
         th,
     );
+    cull_overlapping_texts(canvas, toast);
+    hits.push(HitRegion::new(toast, HitTarget::NoOp, false));
     canvas.fill_rounded_rect(toast, 12.0 * scale, ShellColor::rgb(17, 30, 32));
     canvas.stroke_rounded_rect(
         toast,
@@ -795,6 +833,118 @@ fn active_shell_accent(ctrl: &WorkbenchController) -> ShellColor {
         }
     }
     to_shell_color(theme.colors.accent)
+}
+
+fn active_inline_banner(ctrl: &WorkbenchController) -> Option<&SafetyBanner> {
+    let is_actionable = |banner: &SafetyBanner, is_read_only: bool| -> bool {
+        match banner.severity {
+            BannerSeverity::Error => true,
+            BannerSeverity::Warning => !(is_read_only && banner.title == "Read-only safety mode"),
+            BannerSeverity::Info => false,
+        }
+    };
+    if let Some(banner) = ctrl.shell_error_banner.as_ref() {
+        if is_actionable(banner, false) {
+            return Some(banner);
+        }
+    }
+    if let Route::DeviceStudio { device_id, .. } = &ctrl.route {
+        if let Some(dev) = ctrl.devices.iter().find(|d| d.summary.id == *device_id) {
+            return dev
+                .panel
+                .safety_banner
+                .as_ref()
+                .filter(|b| is_actionable(b, dev.panel.is_read_only));
+        }
+    }
+    if let Some(dev) = ctrl.active_device() {
+        if let Some(b) = dev
+            .panel
+            .safety_banner
+            .as_ref()
+            .filter(|b| is_actionable(b, dev.panel.is_read_only))
+        {
+            return Some(b);
+        }
+    }
+    ctrl.devices.iter().find_map(|d| {
+        d.panel
+            .safety_banner
+            .as_ref()
+            .filter(|b| is_actionable(b, d.panel.is_read_only))
+    })
+}
+
+fn render_inline_safety_banner(
+    canvas: &mut Canvas,
+    bounds: ShellRect,
+    scale: f32,
+    theme: &core_designsystem::DesignTheme,
+    banner: &SafetyBanner,
+) -> f32 {
+    let (bg, border, dot_col, body_col) = if banner.severity == BannerSeverity::Error {
+        (
+            to_shell_color(theme.colors.danger_bg),
+            to_shell_color(theme.colors.danger_border),
+            to_shell_color(theme.colors.danger),
+            to_shell_color(theme.colors.text_primary),
+        )
+    } else {
+        (
+            to_shell_color(theme.colors.warning_bg),
+            to_shell_color(theme.colors.warning_border),
+            to_shell_color(theme.colors.warning),
+            to_shell_color(theme.colors.warning_ink),
+        )
+    };
+    let text_x = bounds.x + 36.0 * scale;
+    let text_w = (bounds.w - 52.0 * scale).max(100.0 * scale);
+    let detail_needed_w = measure_ui_text(&banner.detail, 12.5 * scale, false);
+    let detail_lines = (detail_needed_w / text_w).ceil().clamp(1.0, 2.0);
+    let banner_h = (36.0 + detail_lines * 18.0) * scale;
+    let rect = ShellRect::new(bounds.x, bounds.y, bounds.w, banner_h);
+    canvas.fill_rounded_rect(rect, 12.0 * scale, bg);
+    canvas.stroke_rounded_rect(rect, 12.0 * scale, (1.0 * scale).max(0.9), border);
+    canvas.fill_circle(
+        bounds.x + 18.0 * scale,
+        bounds.y + 20.0 * scale,
+        (4.2 * scale).max(3.0),
+        dot_col,
+    );
+    canvas.draw_text_no_ellipsis(
+        ShellRect::new(text_x, bounds.y + 10.0 * scale, text_w, 20.0 * scale),
+        &banner.title,
+        13.5 * scale,
+        800,
+        false,
+        dot_col,
+        TextAlign::Left,
+    );
+    canvas.draw_text(
+        ShellRect::new(
+            text_x,
+            bounds.y + 30.0 * scale,
+            text_w,
+            detail_lines * 18.0 * scale,
+        ),
+        &banner.detail,
+        12.5 * scale,
+        500,
+        false,
+        body_col,
+        TextAlign::Left,
+        detail_lines > 1.0,
+    );
+    banner_h
+}
+
+fn cull_overlapping_texts(canvas: &mut Canvas, rect: ShellRect) {
+    canvas.texts.retain(|cmd| {
+        !(cmd.rect.x < rect.right()
+            && cmd.rect.right() > rect.x
+            && cmd.rect.y < rect.bottom()
+            && cmd.rect.bottom() > rect.y)
+    });
 }
 
 fn clip_hit_regions(regions: &mut [HitRegion], clip: ShellRect) {

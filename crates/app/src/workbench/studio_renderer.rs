@@ -612,11 +612,6 @@ fn render_mouse_sensitivity(
     for preset_dpi in [400u16, 800, 1600, 3200] {
         let lbl = preset_dpi.to_string();
         let pw = measure_pill_width(&lbl, 12.0 * scale, 12.0 * scale, true).max(52.0 * scale);
-        let stage_idx = dev
-            .panel
-            .dpi
-            .as_ref()
-            .and_then(|d| d.stages.iter().find(|s| s.x == preset_dpi).map(|s| s.index));
         let active = cur_dpi_x == preset_dpi;
         draw_secondary_pill(
             canvas,
@@ -625,8 +620,8 @@ fn render_mouse_sensitivity(
             scale,
             theme,
             active,
-            enabled && stage_idx.is_some(),
-            stage_idx.map(HitTarget::SelectDpiStage),
+            enabled,
+            Some(HitTarget::SetActiveDpiPreset(preset_dpi)),
             hits,
         );
         px += pw + 8.0 * scale;
@@ -960,9 +955,88 @@ fn render_mouse_buttons(
     let theme = &ctrl.theme;
     let enabled = !dev.panel.is_read_only;
     let gap = 18.0 * scale;
+    let pad_x = 22.0 * scale;
     let left_h = 336.0 * scale;
-    let action_h = 196.0 * scale;
-    let macro_h = 148.0 * scale;
+
+    let lw = (w * 0.28).clamp(260.0 * scale, 340.0 * scale);
+    let rw = if stacked { w } else { w - lw - gap };
+    let right_inner_w = (rw - pad_x * 2.0).max(120.0 * scale);
+
+    let cat_labels: Vec<&str> = ActionCategory::ALL.iter().map(|c| c.label()).collect();
+    let cats_h = wrap_pill_rows_height(
+        &cat_labels,
+        right_inner_w,
+        12.5 * scale,
+        14.0 * scale,
+        32.0 * scale,
+        6.0 * scale,
+        8.0 * scale,
+    );
+    let presets = ButtonActionPreset::mouse_presets_for(ctrl.selected_action_category);
+    let preset_labels: Vec<&str> = presets.iter().map(|p| p.display_label()).collect();
+    let presets_h = wrap_pill_rows_height(
+        &preset_labels,
+        right_inner_w,
+        12.5 * scale,
+        14.0 * scale,
+        32.0 * scale,
+        6.0 * scale,
+        8.0 * scale,
+    );
+    let action_cats_y_off = 72.0 * scale;
+    let action_presets_y_off = action_cats_y_off + cats_h + 14.0 * scale;
+    let action_h = action_presets_y_off + presets_h + 18.0 * scale;
+
+    let save_w =
+        measure_pill_width("Save Macro", 12.5 * scale, 18.0 * scale, false).max(112.0 * scale);
+    let clr_w = measure_pill_width("Clear", 12.5 * scale, 14.0 * scale, false).max(66.0 * scale);
+    let dly_w = measure_pill_width("+ 25 ms Delay", 12.5 * scale, 14.0 * scale, false);
+    let rel_w = measure_pill_width("+ Release Key", 12.5 * scale, 14.0 * scale, false);
+    let key_w = measure_pill_width("+ Key Step", 12.5 * scale, 14.0 * scale, false);
+    let macro_btn_widths = [key_w, rel_w, dly_w, clr_w, save_w];
+    let btn_gap = 8.0 * scale;
+    let macro_btns_total_w: f32 =
+        macro_btn_widths.iter().sum::<f32>() + btn_gap * (macro_btn_widths.len() - 1) as f32;
+    let title_min_w = 240.0 * scale;
+    let stack_macro_btns = right_inner_w < title_min_w + macro_btns_total_w + 16.0 * scale;
+    let macro_btn_rows_h = if stack_macro_btns {
+        wrap_width_rows_height(
+            &macro_btn_widths,
+            right_inner_w,
+            34.0 * scale,
+            6.0 * scale,
+            btn_gap,
+        )
+    } else {
+        34.0 * scale
+    };
+    let macro_well_y_off = if stack_macro_btns {
+        68.0 * scale + macro_btn_rows_h + 14.0 * scale
+    } else {
+        72.0 * scale
+    };
+    let step_labels: Vec<String> = dev
+        .panel
+        .macro_steps
+        .iter()
+        .map(|s| human_macro_step(*s))
+        .collect();
+    let step_well_h = if step_labels.is_empty() {
+        56.0 * scale
+    } else {
+        let refs: Vec<&str> = step_labels.iter().map(String::as_str).collect();
+        let chips_h = wrap_pill_rows_height(
+            &refs,
+            (right_inner_w - 24.0 * scale).max(80.0 * scale),
+            12.0 * scale,
+            11.0 * scale,
+            28.0 * scale,
+            6.0 * scale,
+            8.0 * scale,
+        );
+        (chips_h + 26.0 * scale).max(56.0 * scale)
+    };
+    let macro_h = macro_well_y_off + step_well_h + 20.0 * scale;
 
     let (left_card, action_card, macro_card) = if stacked {
         (
@@ -971,8 +1045,6 @@ fn render_mouse_buttons(
             ShellRect::new(x, y + left_h + gap + action_h + gap, w, macro_h),
         )
     } else {
-        let lw = (w * 0.28).clamp(260.0 * scale, 340.0 * scale);
-        let rw = w - lw - gap;
         (
             ShellRect::new(x, y, lw, left_h),
             ShellRect::new(x + lw + gap, y, rw, action_h),
@@ -1029,7 +1101,6 @@ fn render_mouse_buttons(
     );
 
     draw_settings_card(canvas, action_card, scale, theme);
-    let pad_x = 22.0 * scale;
     let current_binding = dev
         .panel
         .button_mappings
@@ -1062,7 +1133,7 @@ fn render_mouse_buttons(
         ShellRect::new(
             action_card.x + pad_x,
             action_card.y + 16.0 * scale,
-            action_card.w - reset_w - pad_x * 2.0,
+            (action_card.w - reset_w - pad_x * 2.0 - 8.0 * scale).max(80.0 * scale),
             22.0 * scale,
         ),
         zone.display_name(),
@@ -1076,7 +1147,7 @@ fn render_mouse_buttons(
         ShellRect::new(
             action_card.x + pad_x,
             action_card.y + 39.0 * scale,
-            action_card.w - reset_w - pad_x * 2.0,
+            (action_card.w - reset_w - pad_x * 2.0 - 8.0 * scale).max(80.0 * scale),
             18.0 * scale,
         ),
         format!("Current action: {current_action_str}"),
@@ -1088,9 +1159,13 @@ fn render_mouse_buttons(
     );
 
     let mut cx = action_card.x + pad_x;
-    let cy = action_card.y + 72.0 * scale;
+    let mut cy = action_card.y + action_cats_y_off;
     for cat in ActionCategory::ALL {
         let cw = measure_pill_width(cat.label(), 12.5 * scale, 14.0 * scale, false);
+        if cx + cw > action_card.right() - pad_x && cx > action_card.x + pad_x {
+            cx = action_card.x + pad_x;
+            cy += 38.0 * scale;
+        }
         draw_filter_pill(
             canvas,
             ShellRect::new(cx, cy, cw, 32.0 * scale),
@@ -1106,9 +1181,8 @@ fn render_mouse_buttons(
         cx += cw + 8.0 * scale;
     }
 
-    let presets = ButtonActionPreset::mouse_presets_for(ctrl.selected_action_category);
     let mut px = action_card.x + pad_x;
-    let mut py = action_card.y + 118.0 * scale;
+    let mut py = action_card.y + action_presets_y_off;
     for preset in presets {
         let lbl = preset.display_label();
         let pw = measure_pill_width(lbl, 12.5 * scale, 14.0 * scale, false);
@@ -1148,68 +1222,16 @@ fn render_mouse_buttons(
     }
 
     draw_settings_card(canvas, macro_card, scale, theme);
-    let save_w =
-        measure_pill_width("Save Macro", 12.5 * scale, 18.0 * scale, false).max(112.0 * scale);
-    let clr_w = measure_pill_width("Clear", 12.5 * scale, 14.0 * scale, false).max(66.0 * scale);
-    let dly_w = measure_pill_width("+ 25 ms Delay", 12.5 * scale, 14.0 * scale, false);
-    let key_w = measure_pill_width("+ Key Step", 12.5 * scale, 14.0 * scale, false);
-    let btn_y = macro_card.y + 18.0 * scale;
-
-    let mut bx = macro_card.right() - pad_x - save_w;
-    draw_primary_cta(
-        canvas,
-        ShellRect::new(bx, btn_y, save_w, 34.0 * scale),
-        "Save Macro",
-        scale,
-        theme,
-        enabled && !dev.panel.macro_steps.is_empty(),
-        false,
-        None,
-        Some(HitTarget::SaveMacroSector),
-        hits,
-    );
-    bx -= clr_w + 8.0 * scale;
-    draw_secondary_pill(
-        canvas,
-        ShellRect::new(bx, btn_y, clr_w, 34.0 * scale),
-        "Clear",
-        scale,
-        theme,
-        false,
-        enabled && !dev.panel.macro_steps.is_empty(),
-        Some(HitTarget::ClearMacroSteps),
-        hits,
-    );
-    bx -= dly_w + 8.0 * scale;
-    draw_secondary_pill(
-        canvas,
-        ShellRect::new(bx, btn_y, dly_w, 34.0 * scale),
-        "+ 25 ms Delay",
-        scale,
-        theme,
-        false,
-        enabled,
-        Some(HitTarget::AddMacroStep(MacroStep::DelayMs(25))),
-        hits,
-    );
-    bx -= key_w + 8.0 * scale;
-    draw_secondary_pill(
-        canvas,
-        ShellRect::new(bx, btn_y, key_w, 34.0 * scale),
-        "+ Key Step",
-        scale,
-        theme,
-        false,
-        enabled,
-        Some(HitTarget::AddMacroStep(MacroStep::KeyDown(0x10))),
-        hits,
-    );
-
+    let title_w = if stack_macro_btns {
+        right_inner_w
+    } else {
+        (right_inner_w - macro_btns_total_w - 16.0 * scale).max(title_min_w)
+    };
     canvas.draw_text_no_ellipsis(
         ShellRect::new(
             macro_card.x + pad_x,
             macro_card.y + 16.0 * scale,
-            (bx - macro_card.x - pad_x - 10.0).max(120.0 * scale),
+            title_w,
             20.0 * scale,
         ),
         "Macro Builder · Slot 1",
@@ -1223,7 +1245,7 @@ fn render_mouse_buttons(
         ShellRect::new(
             macro_card.x + pad_x,
             macro_card.y + 39.0 * scale,
-            (bx - macro_card.x - pad_x - 10.0).max(120.0 * scale),
+            title_w,
             18.0 * scale,
         ),
         "Chain keystrokes and delays for any button",
@@ -1234,11 +1256,121 @@ fn render_mouse_buttons(
         TextAlign::Left,
     );
 
+    let macro_buttons: [(&str, f32, bool, bool, HitTarget); 5] = [
+        (
+            "+ Key Step",
+            key_w,
+            false,
+            enabled,
+            HitTarget::AddMacroStep(MacroStep::KeyDown(0x10)),
+        ),
+        (
+            "+ Release Key",
+            rel_w,
+            false,
+            enabled,
+            HitTarget::AddMacroStep(MacroStep::KeyUp(0x10)),
+        ),
+        (
+            "+ 25 ms Delay",
+            dly_w,
+            false,
+            enabled,
+            HitTarget::AddMacroStep(MacroStep::DelayMs(25)),
+        ),
+        (
+            "Clear",
+            clr_w,
+            false,
+            enabled && !dev.panel.macro_steps.is_empty(),
+            HitTarget::ClearMacroSteps,
+        ),
+        (
+            "Save Macro",
+            save_w,
+            true,
+            enabled && !dev.panel.macro_steps.is_empty(),
+            HitTarget::SaveMacroSector,
+        ),
+    ];
+
+    if stack_macro_btns {
+        let mut bx = macro_card.x + pad_x;
+        let mut by = macro_card.y + 68.0 * scale;
+        for (lbl, bw, primary, is_en, target) in macro_buttons {
+            if bx + bw > macro_card.right() - pad_x && bx > macro_card.x + pad_x {
+                bx = macro_card.x + pad_x;
+                by += 40.0 * scale;
+            }
+            let br = ShellRect::new(bx, by, bw, 34.0 * scale);
+            if primary {
+                draw_primary_cta(
+                    canvas,
+                    br,
+                    lbl,
+                    scale,
+                    theme,
+                    is_en,
+                    false,
+                    None,
+                    Some(target),
+                    hits,
+                );
+            } else {
+                draw_secondary_pill(
+                    canvas,
+                    br,
+                    lbl,
+                    scale,
+                    theme,
+                    false,
+                    is_en,
+                    Some(target),
+                    hits,
+                );
+            }
+            bx += bw + btn_gap;
+        }
+    } else {
+        let mut bx = macro_card.right() - pad_x - macro_btns_total_w;
+        let by = macro_card.y + 18.0 * scale;
+        for (lbl, bw, primary, is_en, target) in macro_buttons {
+            let br = ShellRect::new(bx, by, bw, 34.0 * scale);
+            if primary {
+                draw_primary_cta(
+                    canvas,
+                    br,
+                    lbl,
+                    scale,
+                    theme,
+                    is_en,
+                    false,
+                    None,
+                    Some(target),
+                    hits,
+                );
+            } else {
+                draw_secondary_pill(
+                    canvas,
+                    br,
+                    lbl,
+                    scale,
+                    theme,
+                    false,
+                    is_en,
+                    Some(target),
+                    hits,
+                );
+            }
+            bx += bw + btn_gap;
+        }
+    }
+
     let well = ShellRect::new(
         macro_card.x + pad_x,
-        macro_card.y + 72.0 * scale,
-        macro_card.w - pad_x * 2.0,
-        56.0 * scale,
+        macro_card.y + macro_well_y_off,
+        right_inner_w,
+        step_well_h,
     );
     canvas.fill_rounded_rect(well, 10.0 * scale, to_shell_color(theme.colors.input_well));
     canvas.stroke_rounded_rect(
@@ -1247,10 +1379,10 @@ fn render_mouse_buttons(
         (1.0 * scale).max(0.8),
         to_shell_color(theme.colors.border),
     );
-    if dev.panel.macro_steps.is_empty() {
+    if step_labels.is_empty() {
         canvas.draw_text_no_ellipsis(
             well,
-            "No macro steps added yet · Click + Key Step or + 25 ms Delay",
+            "No macro steps added yet · Click + Key Step, + Release Key, or + 25 ms Delay",
             12.5 * scale,
             500,
             false,
@@ -1259,17 +1391,17 @@ fn render_mouse_buttons(
         );
     } else {
         let mut mx = well.x + 12.0 * scale;
-        let my = well.y + 13.0 * scale;
-        for step in &dev.panel.macro_steps {
-            let lbl = human_macro_step(*step);
-            let mw = measure_pill_width(&lbl, 12.0 * scale, 11.0 * scale, true);
-            if mx + mw > well.right() - 12.0 * scale {
-                break;
+        let mut my = well.y + 13.0 * scale;
+        for lbl in &step_labels {
+            let mw = measure_pill_width(lbl, 12.0 * scale, 11.0 * scale, true);
+            if mx + mw > well.right() - 12.0 * scale && mx > well.x + 12.0 * scale {
+                mx = well.x + 12.0 * scale;
+                my += 34.0 * scale;
             }
             draw_badge_pill(
                 canvas,
                 ShellRect::new(mx, my, mw, 28.0 * scale),
-                &lbl,
+                lbl,
                 scale,
                 12.0 * scale,
                 true,
@@ -1442,15 +1574,89 @@ fn render_keyboard_lighting(
     );
 
     let row_h = 62.0 * scale;
-    let rows_count = if dev.panel.supports_per_key_rgb { 4 } else { 2 };
-    let settings_card = ShellRect::new(
-        x,
-        preview_card.bottom() + 14.0 * scale,
-        w,
-        row_h * rows_count as f32,
-    );
-    draw_settings_card(canvas, settings_card, scale, theme);
     let inner_w = w - pad_x * 2.0;
+    let mode_labels = ["Solid", "Breathing", "Color Cycle", "Off"];
+    let mw = measure_segmented_width(&mode_labels, scale, 13.0 * scale, 12.0 * scale);
+    let r1_stack = inner_w < 240.0 * scale + mw + 16.0 * scale;
+    let r1_h = if r1_stack { 104.0 * scale } else { row_h };
+
+    let sw_size = 28.0 * scale;
+    let sw_gap = 8.0 * scale;
+    let sw_total = 7.0 * sw_size + 6.0 * sw_gap;
+    let pct_w = 48.0 * scale;
+    let slider_w = 180.0 * scale;
+    let r2_right_w = sw_total + 20.0 * scale + slider_w + 12.0 * scale + pct_w;
+    let r2_stack = inner_w < 250.0 * scale + r2_right_w + 16.0 * scale;
+    let r2_slider_below_swatches = r2_stack && inner_w < r2_right_w;
+    let r2_h = if r2_slider_below_swatches {
+        142.0 * scale
+    } else if r2_stack {
+        104.0 * scale
+    } else {
+        row_h
+    };
+
+    let zones = [
+        ("FPS (WASD / ZQSD)", PerKeyPreset::FpsWasdZqsd),
+        ("MOBA (QWER)", PerKeyPreset::MobaQwer),
+        ("Arrows & Modifiers", PerKeyPreset::ArrowsModifiers),
+        ("Clear", PerKeyPreset::Off),
+    ];
+    let zone_widths: Vec<f32> = zones
+        .iter()
+        .map(|(lbl, _)| {
+            measure_pill_width(lbl, 12.5 * scale, 14.0 * scale, false).max(52.0 * scale)
+        })
+        .collect();
+    let zones_total_w: f32 =
+        zone_widths.iter().sum::<f32>() + 8.0 * scale * (zones.len() - 1) as f32;
+    let r3_stack = inner_w < 260.0 * scale + zones_total_w + 16.0 * scale;
+    let r3_h = if r3_stack {
+        60.0 * scale
+            + wrap_width_rows_height(
+                &zone_widths,
+                inner_w,
+                32.0 * scale,
+                6.0 * scale,
+                8.0 * scale,
+            )
+            + 14.0 * scale
+    } else {
+        row_h
+    };
+
+    let save_theme_w = measure_pill_width("+ Save Theme", 12.5 * scale, 14.0 * scale, false);
+    let custom_slice: Vec<_> = dev.panel.custom_themes.iter().rev().take(3).collect();
+    let mut theme_widths: Vec<f32> = custom_slice
+        .iter()
+        .map(|c| measure_ui_text(c.name(), 12.5 * scale, false) + 34.0 * scale)
+        .collect();
+    theme_widths.push(save_theme_w);
+    let themes_total_w: f32 =
+        theme_widths.iter().sum::<f32>() + 8.0 * scale * (theme_widths.len() - 1) as f32;
+    let r4_stack = inner_w < 250.0 * scale + themes_total_w + 16.0 * scale;
+    let r4_h = if r4_stack {
+        60.0 * scale
+            + wrap_width_rows_height(
+                &theme_widths,
+                inner_w,
+                32.0 * scale,
+                6.0 * scale,
+                8.0 * scale,
+            )
+            + 14.0 * scale
+    } else {
+        row_h
+    };
+
+    let total_settings_h = if dev.panel.supports_per_key_rgb {
+        r1_h + r2_h + r3_h + r4_h
+    } else {
+        r1_h + r2_h
+    };
+    let settings_card =
+        ShellRect::new(x, preview_card.bottom() + 14.0 * scale, w, total_settings_h);
+    draw_settings_card(canvas, settings_card, scale, theme);
 
     let r1 = settings_card.y;
     let mode_opts = [
@@ -1463,30 +1669,16 @@ fn render_keyboard_lighting(
         ),
         ("Off", mode_idx == 3, HitTarget::SelectLightingMode(3)),
     ];
-    let mw = measure_segmented_width(
-        &["Solid", "Breathing", "Color Cycle", "Off"],
-        scale,
-        13.0 * scale,
-        12.0 * scale,
-    );
-    draw_segmented(
-        canvas,
-        settings_card.right() - pad_x - mw,
-        r1 + (row_h - 36.0 * scale) * 0.5,
-        36.0 * scale,
-        scale,
-        theme,
-        &mode_opts,
-        13.0 * scale,
-        12.0 * scale,
-        enabled,
-        hits,
-    );
+    let r1_text_w = if r1_stack {
+        inner_w
+    } else {
+        (inner_w - mw - 16.0 * scale).max(120.0 * scale)
+    };
     canvas.draw_text_no_ellipsis(
         ShellRect::new(
             settings_card.x + pad_x,
             r1 + 11.0 * scale,
-            inner_w - mw - 16.0 * scale,
+            r1_text_w,
             20.0 * scale,
         ),
         "Lighting Mode",
@@ -1500,7 +1692,7 @@ fn render_keyboard_lighting(
         ShellRect::new(
             settings_card.x + pad_x,
             r1 + 33.0 * scale,
-            inner_w - mw - 16.0 * scale,
+            r1_text_w,
             18.0 * scale,
         ),
         "Choose an ambient effect or turn lights off",
@@ -1510,8 +1702,29 @@ fn render_keyboard_lighting(
         to_shell_color(theme.colors.text_secondary),
         TextAlign::Left,
     );
+    let (seg_x, seg_y) = if r1_stack {
+        (settings_card.x + pad_x, r1 + 58.0 * scale)
+    } else {
+        (
+            settings_card.right() - pad_x - mw,
+            r1 + (r1_h - 36.0 * scale) * 0.5,
+        )
+    };
+    draw_segmented(
+        canvas,
+        seg_x,
+        seg_y,
+        36.0 * scale,
+        scale,
+        theme,
+        &mode_opts,
+        13.0 * scale,
+        12.0 * scale,
+        enabled,
+        hits,
+    );
 
-    let r2 = r1 + row_h;
+    let r2 = r1 + r1_h;
     canvas.draw_hline(
         settings_card.x + pad_x,
         r2,
@@ -1526,11 +1739,16 @@ fn render_keyboard_lighting(
     } else {
         format!("Base color: {}", human_color_name(base_rgb))
     };
+    let r2_text_w = if r2_stack {
+        inner_w
+    } else {
+        (inner_w - r2_right_w - 16.0 * scale).max(160.0 * scale)
+    };
     canvas.draw_text_no_ellipsis(
         ShellRect::new(
             settings_card.x + pad_x,
             r2 + 11.0 * scale,
-            280.0 * scale,
+            r2_text_w,
             20.0 * scale,
         ),
         "Color & Brightness",
@@ -1544,7 +1762,7 @@ fn render_keyboard_lighting(
         ShellRect::new(
             settings_card.x + pad_x,
             r2 + 33.0 * scale,
-            280.0 * scale,
+            r2_text_w,
             18.0 * scale,
         ),
         color_sub,
@@ -1556,17 +1774,34 @@ fn render_keyboard_lighting(
     );
 
     let pct_lbl = format!("{brightness}%");
-    let pct_w = 48.0 * scale;
-    let slider_w = 180.0 * scale;
-    let slider_x = settings_card.right() - pad_x - pct_w - 12.0 * scale - slider_w;
+    let (sw_start_x, sw_y, eff_slider_x, eff_slider_w, slider_row_y) = if r2_slider_below_swatches {
+        let sw_x0 = settings_card.x + pad_x;
+        let sw_y0 = r2 + 60.0 * scale;
+        let sl_y0 = r2 + 100.0 * scale;
+        let sl_w0 = (inner_w - pct_w - 12.0 * scale).max(100.0 * scale);
+        (sw_x0, sw_y0, sw_x0, sl_w0, sl_y0)
+    } else if r2_stack {
+        let sl_x0 = settings_card.right() - pad_x - pct_w - 12.0 * scale - slider_w;
+        (
+            settings_card.x + pad_x,
+            r2 + 62.0 * scale,
+            sl_x0,
+            slider_w,
+            r2 + 64.0 * scale,
+        )
+    } else {
+        let sl_x0 = settings_card.right() - pad_x - pct_w - 12.0 * scale - slider_w;
+        (
+            sl_x0 - 20.0 * scale - sw_total,
+            r2 + (r2_h - sw_size) * 0.5,
+            sl_x0,
+            slider_w,
+            r2 + (r2_h - 24.0 * scale) * 0.5,
+        )
+    };
     draw_slider(
         canvas,
-        ShellRect::new(
-            slider_x,
-            r2 + (row_h - 24.0 * scale) * 0.5,
-            slider_w,
-            24.0 * scale,
-        ),
+        ShellRect::new(eff_slider_x, slider_row_y, eff_slider_w, 24.0 * scale),
         f32::from(brightness) / 100.0,
         scale,
         theme,
@@ -1578,7 +1813,7 @@ fn render_keyboard_lighting(
     canvas.draw_mono_numeric_text(
         ShellRect::new(
             settings_card.right() - pad_x - pct_w,
-            r2 + 19.0 * scale,
+            slider_row_y,
             pct_w,
             24.0 * scale,
         ),
@@ -1589,17 +1824,14 @@ fn render_keyboard_lighting(
         TextAlign::Right,
     );
 
-    let sw_size = 28.0 * scale;
-    let sw_gap = 8.0 * scale;
-    let sw_total = 7.0 * sw_size + 6.0 * sw_gap;
-    let mut swx = slider_x - 20.0 * scale - sw_total;
+    let mut swx = sw_start_x;
     let active_swatch_rgb = if paint_active {
         dev.panel.per_key_paint_color
     } else {
         base_rgb
     };
     for (idx, token) in ColorPalette::LIGHTSYNC_SWATCHES.iter().enumerate() {
-        let sr = ShellRect::new(swx, r2 + (row_h - sw_size) * 0.5, sw_size, sw_size);
+        let sr = ShellRect::new(swx, sw_y, sw_size, sw_size);
         let is_sel = token.r == active_swatch_rgb.r
             && token.g == active_swatch_rgb.g
             && token.b == active_swatch_rgb.b;
@@ -1628,18 +1860,23 @@ fn render_keyboard_lighting(
     }
 
     if dev.panel.supports_per_key_rgb {
-        let r3 = r2 + row_h;
+        let r3 = r2 + r2_h;
         canvas.draw_hline(
             settings_card.x + pad_x,
             r3,
             inner_w,
             to_shell_color(theme.colors.border),
         );
+        let r3_text_w = if r3_stack {
+            inner_w
+        } else {
+            (inner_w - zones_total_w - 16.0 * scale).max(160.0 * scale)
+        };
         canvas.draw_text_no_ellipsis(
             ShellRect::new(
                 settings_card.x + pad_x,
                 r3 + 11.0 * scale,
-                280.0 * scale,
+                r3_text_w,
                 20.0 * scale,
             ),
             "Quick Key Zones",
@@ -1653,7 +1890,7 @@ fn render_keyboard_lighting(
             ShellRect::new(
                 settings_card.x + pad_x,
                 r3 + 33.0 * scale,
-                280.0 * scale,
+                r3_text_w,
                 18.0 * scale,
             ),
             "Highlight gaming clusters in one click",
@@ -1664,42 +1901,63 @@ fn render_keyboard_lighting(
             TextAlign::Left,
         );
 
-        let zones = [
-            ("FPS (WASD / ZQSD)", PerKeyPreset::FpsWasdZqsd),
-            ("MOBA (QWER)", PerKeyPreset::MobaQwer),
-            ("Arrows & Modifiers", PerKeyPreset::ArrowsModifiers),
-            ("Clear", PerKeyPreset::Off),
-        ];
-        let mut zx = settings_card.right() - pad_x;
-        for (lbl, preset) in zones.iter().rev() {
-            let zw = measure_pill_width(lbl, 12.5 * scale, 14.0 * scale, false).max(52.0 * scale);
-            zx -= zw;
-            draw_secondary_pill(
-                canvas,
-                ShellRect::new(zx, r3 + (row_h - 32.0 * scale) * 0.5, zw, 32.0 * scale),
-                lbl,
-                scale,
-                theme,
-                dev.panel.per_key_preset == *preset && *preset != PerKeyPreset::Off,
-                enabled,
-                Some(HitTarget::SelectPerKeyPreset(*preset)),
-                hits,
-            );
-            zx -= 8.0 * scale;
+        if r3_stack {
+            let mut zx = settings_card.x + pad_x;
+            let mut zy = r3 + 60.0 * scale;
+            for ((lbl, preset), zw) in zones.iter().zip(zone_widths.iter()) {
+                if zx + *zw > settings_card.right() - pad_x && zx > settings_card.x + pad_x {
+                    zx = settings_card.x + pad_x;
+                    zy += 38.0 * scale;
+                }
+                draw_secondary_pill(
+                    canvas,
+                    ShellRect::new(zx, zy, *zw, 32.0 * scale),
+                    lbl,
+                    scale,
+                    theme,
+                    dev.panel.per_key_preset == *preset && *preset != PerKeyPreset::Off,
+                    enabled,
+                    Some(HitTarget::SelectPerKeyPreset(*preset)),
+                    hits,
+                );
+                zx += *zw + 8.0 * scale;
+            }
+        } else {
+            let mut zx = settings_card.right() - pad_x;
+            for ((lbl, preset), zw) in zones.iter().zip(zone_widths.iter()).rev() {
+                zx -= *zw;
+                draw_secondary_pill(
+                    canvas,
+                    ShellRect::new(zx, r3 + (r3_h - 32.0 * scale) * 0.5, *zw, 32.0 * scale),
+                    lbl,
+                    scale,
+                    theme,
+                    dev.panel.per_key_preset == *preset && *preset != PerKeyPreset::Off,
+                    enabled,
+                    Some(HitTarget::SelectPerKeyPreset(*preset)),
+                    hits,
+                );
+                zx -= 8.0 * scale;
+            }
         }
 
-        let r4 = r3 + row_h;
+        let r4 = r3 + r3_h;
         canvas.draw_hline(
             settings_card.x + pad_x,
             r4,
             inner_w,
             to_shell_color(theme.colors.border),
         );
+        let r4_text_w = if r4_stack {
+            inner_w
+        } else {
+            (inner_w - themes_total_w - 16.0 * scale).max(160.0 * scale)
+        };
         canvas.draw_text_no_ellipsis(
             ShellRect::new(
                 settings_card.x + pad_x,
                 r4 + 11.0 * scale,
-                260.0 * scale,
+                r4_text_w,
                 20.0 * scale,
             ),
             "Saved Themes",
@@ -1713,7 +1971,7 @@ fn render_keyboard_lighting(
             ShellRect::new(
                 settings_card.x + pad_x,
                 r4 + 33.0 * scale,
-                260.0 * scale,
+                r4_text_w,
                 18.0 * scale,
             ),
             "Switch between your custom color layouts",
@@ -1724,45 +1982,90 @@ fn render_keyboard_lighting(
             TextAlign::Left,
         );
 
-        let save_theme_w = measure_pill_width("+ Save Theme", 12.5 * scale, 14.0 * scale, false);
-        let mut tx = settings_card.right() - pad_x - save_theme_w;
-        draw_secondary_pill(
-            canvas,
-            ShellRect::new(
-                tx,
-                r4 + (row_h - 32.0 * scale) * 0.5,
-                save_theme_w,
-                32.0 * scale,
-            ),
-            "+ Save Theme",
-            scale,
-            theme,
-            true,
-            enabled,
-            Some(HitTarget::SaveCustomPerKeyTheme),
-            hits,
-        );
-        for custom in dev.panel.custom_themes.iter().rev().take(3) {
-            let tw = measure_ui_text(custom.name(), 12.5 * scale, false) + 34.0 * scale;
-            tx -= tw + 8.0 * scale;
-            let tr = ShellRect::new(tx, r4 + (row_h - 32.0 * scale) * 0.5, tw, 32.0 * scale);
-            draw_badge_pill(
+        if r4_stack {
+            let mut tx = settings_card.x + pad_x;
+            let mut ty = r4 + 60.0 * scale;
+            for (i, custom) in custom_slice.iter().enumerate() {
+                let tw = theme_widths[i];
+                if tx + tw > settings_card.right() - pad_x && tx > settings_card.x + pad_x {
+                    tx = settings_card.x + pad_x;
+                    ty += 38.0 * scale;
+                }
+                let tr = ShellRect::new(tx, ty, tw, 32.0 * scale);
+                draw_badge_pill(
+                    canvas,
+                    tr,
+                    custom.name(),
+                    scale,
+                    12.5 * scale,
+                    false,
+                    ShellColor::rgba(255, 255, 255, 12),
+                    to_shell_color(theme.colors.border_strong),
+                    to_shell_color(theme.colors.text_primary),
+                    Some(to_shell_color(theme.colors.accent)),
+                );
+                hits.push(HitRegion::new(
+                    tr,
+                    HitTarget::SelectCustomPerKeyTheme(custom.name().to_string()),
+                    enabled,
+                ));
+                tx += tw + 8.0 * scale;
+            }
+            if tx + save_theme_w > settings_card.right() - pad_x && tx > settings_card.x + pad_x {
+                tx = settings_card.x + pad_x;
+                ty += 38.0 * scale;
+            }
+            draw_secondary_pill(
                 canvas,
-                tr,
-                custom.name(),
+                ShellRect::new(tx, ty, save_theme_w, 32.0 * scale),
+                "+ Save Theme",
                 scale,
-                12.5 * scale,
-                false,
-                ShellColor::rgba(255, 255, 255, 12),
-                to_shell_color(theme.colors.border_strong),
-                to_shell_color(theme.colors.text_primary),
-                Some(to_shell_color(theme.colors.accent)),
-            );
-            hits.push(HitRegion::new(
-                tr,
-                HitTarget::SelectCustomPerKeyTheme(custom.name().to_string()),
+                theme,
+                true,
                 enabled,
-            ));
+                Some(HitTarget::SaveCustomPerKeyTheme),
+                hits,
+            );
+        } else {
+            let mut tx = settings_card.right() - pad_x - save_theme_w;
+            draw_secondary_pill(
+                canvas,
+                ShellRect::new(
+                    tx,
+                    r4 + (r4_h - 32.0 * scale) * 0.5,
+                    save_theme_w,
+                    32.0 * scale,
+                ),
+                "+ Save Theme",
+                scale,
+                theme,
+                true,
+                enabled,
+                Some(HitTarget::SaveCustomPerKeyTheme),
+                hits,
+            );
+            for (i, custom) in custom_slice.iter().enumerate() {
+                let tw = theme_widths[i];
+                tx -= tw + 8.0 * scale;
+                let tr = ShellRect::new(tx, r4 + (r4_h - 32.0 * scale) * 0.5, tw, 32.0 * scale);
+                draw_badge_pill(
+                    canvas,
+                    tr,
+                    custom.name(),
+                    scale,
+                    12.5 * scale,
+                    false,
+                    ShellColor::rgba(255, 255, 255, 12),
+                    to_shell_color(theme.colors.border_strong),
+                    to_shell_color(theme.colors.text_primary),
+                    Some(to_shell_color(theme.colors.accent)),
+                );
+                hits.push(HitRegion::new(
+                    tr,
+                    HitTarget::SelectCustomPerKeyTheme(custom.name().to_string()),
+                    enabled,
+                ));
+            }
         }
     }
 
@@ -1828,17 +2131,56 @@ fn render_keyboard_keys(
         hits,
     );
 
-    let gm_h = if dev.panel.supports_game_mode {
-        72.0 * scale
-    } else {
+    let inner_w = (w - pad_x * 2.0).max(120.0 * scale);
+    let cat_labels: Vec<&str> = ActionCategory::ALL.iter().map(|c| c.label()).collect();
+    let cats_h = wrap_pill_rows_height(
+        &cat_labels,
+        inner_w,
+        12.0 * scale,
+        12.0 * scale,
+        30.0 * scale,
+        6.0 * scale,
+        8.0 * scale,
+    );
+    let key_presets = ButtonActionPreset::key_presets_for(ctrl.selected_action_category);
+    let preset_labels: Vec<&str> = key_presets.iter().map(|p| p.display_label()).collect();
+    let presets_h = wrap_pill_rows_height(
+        &preset_labels,
+        inner_w,
+        12.5 * scale,
+        13.0 * scale,
+        30.0 * scale,
+        6.0 * scale,
+        8.0 * scale,
+    );
+    let cats_y_off = 46.0 * scale;
+    let presets_y_off = cats_y_off + cats_h + 10.0 * scale;
+    let action_row_h = presets_y_off + presets_h + 16.0 * scale;
+
+    let gm_items = [("Win", 0xE3u8), ("Menu", 0x65), ("Alt", 0xE2)];
+    let enable_w = measure_pill_width("Enable All", 12.5 * scale, 14.0 * scale, false);
+    let mut gm_widths: Vec<f32> = gm_items
+        .iter()
+        .map(|(lbl, _)| measure_pill_width(lbl, 12.5 * scale, 14.0 * scale, false))
+        .collect();
+    gm_widths.push(enable_w);
+    let gm_total_w: f32 =
+        gm_widths.iter().sum::<f32>() + 8.0 * scale * (gm_widths.len() - 1) as f32;
+    let gm_stack = inner_w < 250.0 * scale + gm_total_w + 16.0 * scale;
+    let gm_h = if !dev.panel.supports_game_mode {
         0.0
+    } else if gm_stack {
+        62.0 * scale
+            + wrap_width_rows_height(&gm_widths, inner_w, 32.0 * scale, 6.0 * scale, 8.0 * scale)
+            + 14.0 * scale
+    } else {
+        72.0 * scale
     };
     let fn_h = if dev.panel.supports_fn_inversion {
         68.0 * scale
     } else {
         0.0
     };
-    let action_row_h = 132.0 * scale;
     let card = ShellRect::new(
         x,
         preview_card.bottom() + 14.0 * scale,
@@ -1846,7 +2188,6 @@ fn render_keyboard_keys(
         action_row_h + gm_h + fn_h,
     );
     draw_settings_card(canvas, card, scale, theme);
-    let inner_w = w - pad_x * 2.0;
 
     let current_binding = dev
         .panel
@@ -1858,7 +2199,7 @@ fn render_keyboard_keys(
         ShellRect::new(
             card.x + pad_x,
             card.y + 16.0 * scale,
-            inner_w * 0.65,
+            inner_w * 0.52,
             22.0 * scale,
         ),
         format!("{} Key Action", key_spec.label),
@@ -1870,9 +2211,9 @@ fn render_keyboard_keys(
     );
     canvas.draw_text_no_ellipsis(
         ShellRect::new(
-            card.x + pad_x + inner_w * 0.5,
+            card.x + pad_x + inner_w * 0.48,
             card.y + 17.0 * scale,
-            inner_w * 0.5,
+            inner_w * 0.52,
             20.0 * scale,
         ),
         format!("Current: {}", format_button_action(current_binding)),
@@ -1884,9 +2225,13 @@ fn render_keyboard_keys(
     );
 
     let mut cx = card.x + pad_x;
-    let cy = card.y + 46.0 * scale;
+    let mut cy = card.y + cats_y_off;
     for cat in ActionCategory::ALL {
         let cw = measure_pill_width(cat.label(), 12.0 * scale, 12.0 * scale, false);
+        if cx + cw > card.right() - pad_x && cx > card.x + pad_x {
+            cx = card.x + pad_x;
+            cy += 36.0 * scale;
+        }
         draw_filter_pill(
             canvas,
             ShellRect::new(cx, cy, cw, 30.0 * scale),
@@ -1902,12 +2247,13 @@ fn render_keyboard_keys(
         cx += cw + 8.0 * scale;
     }
     let mut px = card.x + pad_x;
-    let py = card.y + 86.0 * scale;
-    for preset in ButtonActionPreset::key_presets_for(ctrl.selected_action_category) {
+    let mut py = card.y + presets_y_off;
+    for preset in key_presets {
         let lbl = preset.display_label();
         let pw = measure_pill_width(lbl, 12.5 * scale, 13.0 * scale, false);
-        if px + pw > card.right() - pad_x {
-            break;
+        if px + pw > card.right() - pad_x && px > card.x + pad_x {
+            px = card.x + pad_x;
+            py += 36.0 * scale;
         }
         let active = current_binding.is_some_and(|a| *a == preset.to_action())
             || (current_binding.is_none() && *preset == ButtonActionPreset::Default);
@@ -1933,13 +2279,13 @@ fn render_keyboard_keys(
             inner_w,
             to_shell_color(theme.colors.border),
         );
+        let gm_text_w = if gm_stack {
+            inner_w
+        } else {
+            (inner_w - gm_total_w - 16.0 * scale).max(160.0 * scale)
+        };
         canvas.draw_text_no_ellipsis(
-            ShellRect::new(
-                card.x + pad_x,
-                ry + 14.0 * scale,
-                220.0 * scale,
-                20.0 * scale,
-            ),
+            ShellRect::new(card.x + pad_x, ry + 14.0 * scale, gm_text_w, 20.0 * scale),
             "Game Mode",
             15.0 * scale,
             700,
@@ -1948,12 +2294,7 @@ fn render_keyboard_keys(
             TextAlign::Left,
         );
         canvas.draw_text_no_ellipsis(
-            ShellRect::new(
-                card.x + pad_x,
-                ry + 36.0 * scale,
-                260.0 * scale,
-                18.0 * scale,
-            ),
+            ShellRect::new(card.x + pad_x, ry + 36.0 * scale, gm_text_w, 18.0 * scale),
             "Disable keys to avoid accidental hits",
             12.5 * scale,
             500,
@@ -1961,37 +2302,72 @@ fn render_keyboard_keys(
             to_shell_color(theme.colors.text_secondary),
             TextAlign::Left,
         );
-        let enable_w = measure_pill_width("Enable All", 12.5 * scale, 14.0 * scale, false);
-        let mut gx = card.right() - pad_x - enable_w;
-        draw_secondary_pill(
-            canvas,
-            ShellRect::new(gx, ry + 20.0 * scale, enable_w, 32.0 * scale),
-            "Enable All",
-            scale,
-            theme,
-            false,
-            enabled,
-            Some(HitTarget::EnableAllGameModeKeys),
-            hits,
-        );
         let disabled = dev.panel.game_mode.disabled_usages();
-        for (lbl, usage) in [("Win", 0xE3u8), ("Menu", 0x65), ("Alt", 0xE2)]
-            .iter()
-            .rev()
-        {
-            let bw = measure_pill_width(lbl, 12.5 * scale, 14.0 * scale, false);
-            gx -= bw + 8.0 * scale;
+        if gm_stack {
+            let mut gx = card.x + pad_x;
+            let mut gy = ry + 62.0 * scale;
+            for (i, (lbl, usage)) in gm_items.iter().enumerate() {
+                let bw = gm_widths[i];
+                if gx + bw > card.right() - pad_x && gx > card.x + pad_x {
+                    gx = card.x + pad_x;
+                    gy += 38.0 * scale;
+                }
+                draw_secondary_pill(
+                    canvas,
+                    ShellRect::new(gx, gy, bw, 32.0 * scale),
+                    lbl,
+                    scale,
+                    theme,
+                    disabled.contains(usage),
+                    enabled,
+                    Some(HitTarget::ToggleGameModeKey(*usage)),
+                    hits,
+                );
+                gx += bw + 8.0 * scale;
+            }
+            if gx + enable_w > card.right() - pad_x && gx > card.x + pad_x {
+                gx = card.x + pad_x;
+                gy += 38.0 * scale;
+            }
             draw_secondary_pill(
                 canvas,
-                ShellRect::new(gx, ry + 20.0 * scale, bw, 32.0 * scale),
-                lbl,
+                ShellRect::new(gx, gy, enable_w, 32.0 * scale),
+                "Enable All",
                 scale,
                 theme,
-                disabled.contains(usage),
+                false,
                 enabled,
-                Some(HitTarget::ToggleGameModeKey(*usage)),
+                Some(HitTarget::EnableAllGameModeKeys),
                 hits,
             );
+        } else {
+            let mut gx = card.right() - pad_x - enable_w;
+            draw_secondary_pill(
+                canvas,
+                ShellRect::new(gx, ry + 20.0 * scale, enable_w, 32.0 * scale),
+                "Enable All",
+                scale,
+                theme,
+                false,
+                enabled,
+                Some(HitTarget::EnableAllGameModeKeys),
+                hits,
+            );
+            for (i, (lbl, usage)) in gm_items.iter().enumerate().rev() {
+                let bw = gm_widths[i];
+                gx -= bw + 8.0 * scale;
+                draw_secondary_pill(
+                    canvas,
+                    ShellRect::new(gx, ry + 20.0 * scale, bw, 32.0 * scale),
+                    lbl,
+                    scale,
+                    theme,
+                    disabled.contains(usage),
+                    enabled,
+                    Some(HitTarget::ToggleGameModeKey(*usage)),
+                    hits,
+                );
+            }
         }
         ry += gm_h;
     }
@@ -2919,6 +3295,46 @@ fn eq_short_label(preset: Option<HeadsetEqPreset>) -> &'static str {
         Some(HeadsetEqPreset::VoiceClarity) => "Voice",
         None => "Custom",
     }
+}
+
+fn wrap_width_rows_height(
+    widths: &[f32],
+    max_w: f32,
+    row_h: f32,
+    row_gap: f32,
+    col_gap: f32,
+) -> f32 {
+    if widths.is_empty() {
+        return 0.0;
+    }
+    let mut rows = 1usize;
+    let mut cur_w = 0.0_f32;
+    for &w in widths {
+        let needed = if cur_w > 0.0 { col_gap + w } else { w };
+        if cur_w > 0.0 && cur_w + needed > max_w {
+            rows += 1;
+            cur_w = w;
+        } else {
+            cur_w += needed;
+        }
+    }
+    rows as f32 * row_h + rows.saturating_sub(1) as f32 * row_gap
+}
+
+fn wrap_pill_rows_height(
+    labels: &[&str],
+    max_w: f32,
+    font_px: f32,
+    pad: f32,
+    row_h: f32,
+    row_gap: f32,
+    col_gap: f32,
+) -> f32 {
+    let widths: Vec<f32> = labels
+        .iter()
+        .map(|l| measure_pill_width(l, font_px, pad, false))
+        .collect();
+    wrap_width_rows_height(&widths, max_w, row_h, row_gap, col_gap)
 }
 
 fn format_eq_freq(hz: u16, compact: bool) -> String {

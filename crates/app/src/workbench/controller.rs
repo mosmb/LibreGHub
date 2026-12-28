@@ -7,10 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use core_designsystem::{ColorPalette, DesignTheme};
 use data::{
     default_auto_switch_path, default_backups_dir, default_ghub_settings_db_path,
-    default_per_key_themes_path, default_preferences_path, default_profiles_export_dir,
-    export_profile_to_file, import_profile_from_file, import_settings_db, import_settings_json,
-    validate_backup_for_restore, AppPreferences, FileAutoSwitchStore, FileBackupStore,
-    FilePerKeyThemeStore, FilePreferencesStore, InMemoryAutoSwitchStore, InMemoryBackupStore,
+    default_libreghub_data_dir, default_per_key_themes_path, default_preferences_path,
+    default_profiles_export_dir, export_profile_to_file, import_profile_from_file,
+    import_settings_db, import_settings_json, validate_backup_for_restore, AppPreferences,
+    FileAutoSwitchStore, FileBackupStore, FilePerKeyThemeStore, FilePreferencesStore,
+    InMemoryAutoSwitchStore, InMemoryBackupStore,
 };
 use domain::{
     normalize_process_name, AppProfileRule, AutoPowerOffTimeout, AutoSwitchConfig, AutoSwitchStore,
@@ -41,6 +42,10 @@ use win32_shell::{
 };
 
 use crate::backup_scope::DeviceIdScopedBackupStore;
+use crate::bug_report::{
+    collect_live_bug_report, collect_mock_bug_report, format_bug_report_markdown,
+    host_redaction_secrets, write_bug_report_atomic,
+};
 use crate::selftest::VirtualReceiverFirmware;
 use crate::update_check::{
     current_package_version, CurlUpdateChecker, MockUpdateChecker, UpdateChecker,
@@ -428,6 +433,12 @@ pub struct WorkbenchController {
     pre_switch_baselines: Vec<AutoSwitchBaseline>,
     /// Default directory used for portable JSON profile exports.
     pub profiles_export_dir: PathBuf,
+    /// Default directory used for anonymized diagnostic bug report exports.
+    pub diagnostics_export_dir: PathBuf,
+    /// Global error banner shown when no writable device owns the failure.
+    pub shell_error_banner: Option<SafetyBanner>,
+    /// Row scroll offset inside the G HUB import modal preview list.
+    pub import_scroll_offset: usize,
     /// Backup storage enforcing pre-write snapshots.
     backup_store: Box<dyn OnboardBackupStore>,
     /// Optional file-backed custom per-key RGB theme store.
@@ -497,6 +508,9 @@ impl WorkbenchController {
             active_matched_rules: Vec::new(),
             pre_switch_baselines: Vec::new(),
             profiles_export_dir: default_profiles_export_dir(),
+            diagnostics_export_dir: default_libreghub_data_dir().join("diagnostics"),
+            shell_error_banner: None,
+            import_scroll_offset: 0,
             backup_store: Box::new(InMemoryBackupStore::new()),
             per_key_theme_store: None,
             custom_per_key_themes: Vec::new(),
@@ -564,6 +578,9 @@ impl WorkbenchController {
             active_matched_rules: Vec::new(),
             pre_switch_baselines: Vec::new(),
             profiles_export_dir: default_profiles_export_dir(),
+            diagnostics_export_dir: default_libreghub_data_dir().join("diagnostics"),
+            shell_error_banner: None,
+            import_scroll_offset: 0,
             backup_store: Box::new(FileBackupStore::new(backup_dir)),
             per_key_theme_store: Some(theme_store),
             custom_per_key_themes,
@@ -1605,13 +1622,23 @@ impl WorkbenchController {
         self.scroll_bounds.set(bounds);
     }
 
+    fn clear_per_key_paint_mode(&mut self) {
+        for dev in &mut self.devices {
+            dev.panel.per_key_paint_mode = false;
+        }
+    }
+
     /// Selects a device by ID and resets controls pane scrolling.
     pub fn select_device(&mut self, device_id: &str) {
         if let Some(pos) = self.devices.iter().position(|d| d.summary.id == device_id) {
+            let changed = self.selected_device_id.as_deref() != Some(device_id);
             let kind = self.devices[pos].summary.kind;
             self.selected_device_id = Some(device_id.to_string());
             self.hero_device_index = pos;
             self.controls_scroll_y = 0.0;
+            if changed {
+                self.clear_per_key_paint_mode();
+            }
             if self.route.is_device_studio() {
                 self.route = Route::device_studio_for(device_id.to_string(), kind);
             }
@@ -1620,6 +1647,22 @@ impl WorkbenchController {
 
     /// Navigates to a top-level shell route and resets scroll position.
     pub fn navigate(&mut self, route: Route) {
+        let keep_paint = matches!(
+            (&self.route, &route),
+            (
+                Route::DeviceStudio {
+                    device_id: cur_id,
+                    tab: StudioTab::KeyboardLighting,
+                },
+                Route::DeviceStudio {
+                    device_id: next_id,
+                    tab: StudioTab::KeyboardLighting,
+                },
+            ) if cur_id == next_id
+        );
+        if !keep_paint {
+            self.clear_per_key_paint_mode();
+        }
         if let Route::DeviceStudio { device_id, .. } = &route {
             if let Some(pos) = self.devices.iter().position(|d| d.summary.id == *device_id) {
                 self.selected_device_id = Some(device_id.clone());
@@ -1699,15 +1742,19 @@ impl WorkbenchController {
                             .position(|s| s.index == dpi.active_stage)
                             .unwrap_or(0);
                         let next_idx = dpi.stages[(cur_pos + 1) % count].index;
-                        let _ = dev.panel.set_active_dpi_stage(next_idx);
+                        if dev.panel.set_active_dpi_stage(next_idx).is_ok() {
+                            sync_dpi_stage_live(dev, next_idx, &theme);
+                        }
                     }
                 }
             }
             DeviceKind::Keyboard => {
-                let _ = dev.panel.toggle_rgb(RgbColor::new(127, 212, 255), 75);
-                let configs = dev.panel.lighting.clone();
-                for cfg in &configs {
-                    let _ = dev.backend.set_lighting(cfg);
+                if dev
+                    .panel
+                    .toggle_rgb(RgbColor::new(127, 212, 255), 75)
+                    .is_ok()
+                {
+                    sync_lighting_live(dev, &theme);
                 }
             }
             DeviceKind::Headset if dev.panel.supports_headset_eq => {
@@ -1724,18 +1771,28 @@ impl WorkbenchController {
                     }
                     None => HeadsetEqPreset::FpsFootsteps,
                 };
-                if dev.panel.apply_headset_eq_preset(next).is_ok()
-                    && dev.backend.has_feature(FeatureId::EQUALIZER)
-                {
-                    if let Some(eq) = dev.panel.headset_eq.clone() {
-                        if let Err(err) = dev.backend.set_equalizer(&eq) {
-                            dev.panel.safety_banner = Some(SafetyBanner {
-                                severity: BannerSeverity::Error,
-                                title: "Headset EQ update failed".to_string(),
-                                detail: err.to_string(),
-                                accent_color: theme.colors.danger,
-                            });
+                if dev.panel.apply_headset_eq_preset(next).is_ok() {
+                    if dev.backend.has_feature(FeatureId::EQUALIZER) {
+                        if let Some(eq) = dev.panel.headset_eq.clone() {
+                            match dev.backend.set_equalizer(&eq) {
+                                Ok(()) => {
+                                    if !dev.panel.is_read_only {
+                                        dev.panel.safety_banner = None;
+                                    }
+                                    dev.panel.sync_committed_snapshot();
+                                }
+                                Err(err) => {
+                                    dev.panel.safety_banner = Some(SafetyBanner {
+                                        severity: BannerSeverity::Error,
+                                        title: "Headset EQ update failed".to_string(),
+                                        detail: err.to_string(),
+                                        accent_color: theme.colors.danger,
+                                    });
+                                }
+                            }
                         }
+                    } else {
+                        dev.panel.sync_committed_snapshot();
                     }
                 }
             }
@@ -1743,8 +1800,72 @@ impl WorkbenchController {
         }
     }
 
+    /// Collects a strictly read-only anonymized bug report and writes it atomically to `path`.
+    pub fn export_bug_report_to(&self, path: &Path) -> Result<PathBuf, DomainError> {
+        let secrets = host_redaction_secrets();
+        let extra_secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let report = if self.is_mock {
+            collect_mock_bug_report(&extra_secrets)
+        } else {
+            collect_live_bug_report(&extra_secrets)
+        };
+        let markdown = format_bug_report_markdown(&report);
+        write_bug_report_atomic(path, &markdown)?;
+        Ok(path.to_path_buf())
+    }
+
+    /// Exports an anonymized diagnostics report into `diagnostics_export_dir` and updates toast or error banner.
+    pub fn export_bug_report(&mut self) -> Result<PathBuf, DomainError> {
+        let filename = format!("libreghub-bug-report-{}.md", now_epoch_secs());
+        let path = self.diagnostics_export_dir.join(&filename);
+        let result = (|| -> Result<PathBuf, DomainError> {
+            if self
+                .diagnostics_export_dir
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(DomainError::Validation(
+                    "bug report output path must not contain '..' traversal".into(),
+                ));
+            }
+            std::fs::create_dir_all(&self.diagnostics_export_dir).map_err(|err| {
+                DomainError::Storage(format!("create diagnostics directory failed: {err}"))
+            })?;
+            self.export_bug_report_to(&path)
+        })();
+        match result {
+            Ok(written) => {
+                self.shell_error_banner = None;
+                self.saved_toast = Some(format!("Diagnostics report saved: {filename}"));
+                self.toast_ticks_remaining = 45;
+                Ok(written)
+            }
+            Err(err) => {
+                let banner = SafetyBanner {
+                    severity: BannerSeverity::Error,
+                    title: "Diagnostics export failed".to_string(),
+                    detail: err.to_string(),
+                    accent_color: self.theme.colors.danger,
+                };
+                self.saved_toast = None;
+                self.toast_ticks_remaining = 0;
+                if let Some(dev) = self.active_device_mut() {
+                    if !dev.panel.is_read_only {
+                        dev.panel.safety_banner = Some(banner);
+                    } else {
+                        self.shell_error_banner = Some(banner);
+                    }
+                } else {
+                    self.shell_error_banner = Some(banner);
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Opens the G HUB `settings.db` import modal, loading the default path if present.
     pub fn open_import_modal(&mut self) {
+        self.import_scroll_offset = 0;
         let ro = self.has_any_read_only();
         let ro_reason = self
             .devices
@@ -2371,6 +2492,7 @@ impl WorkbenchController {
     /// Handles a resolved [`HitTarget`] from pointer input.
     fn apply_hit_target(&mut self, target: HitTarget) -> ShellAction {
         match target {
+            HitTarget::NoOp => ShellAction::None,
             HitTarget::OpenImportModal => {
                 self.open_import_modal();
                 ShellAction::Redraw
@@ -2394,6 +2516,9 @@ impl WorkbenchController {
                 ShellAction::Redraw
             }
             HitTarget::SelectStudioTab(tab) => {
+                if !matches!(tab, StudioTab::KeyboardLighting) {
+                    self.clear_per_key_paint_mode();
+                }
                 if let Route::DeviceStudio { device_id, .. } = self.route.clone() {
                     self.route = Route::DeviceStudio { device_id, tab };
                     self.controls_scroll_y = 0.0;
@@ -2427,8 +2552,7 @@ impl WorkbenchController {
                 ShellAction::Redraw
             }
             HitTarget::ExportBugReport => {
-                self.saved_toast = Some("Diagnostics report exported locally".to_string());
-                self.toast_ticks_remaining = 45;
+                let _ = self.export_bug_report();
                 ShellAction::Redraw
             }
             HitTarget::MinimizeToTray => ShellAction::HideMain,
@@ -2448,6 +2572,24 @@ impl WorkbenchController {
             HitTarget::SelectDpiStage(stage_idx) => {
                 if let Some(dev) = self.active_device_mut() {
                     let _ = dev.panel.set_active_dpi_stage(stage_idx);
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::SetActiveDpiPreset(preset_dpi) => {
+                if let Some(dev) = self.active_device_mut() {
+                    if !dev.panel.is_read_only {
+                        let independent = dev.panel.independent_xy_enabled;
+                        if let Some(mut dpi) = dev.panel.dpi.clone() {
+                            let active = dpi.active_stage;
+                            if let Some(stage) = dpi.stages.iter_mut().find(|s| s.index == active) {
+                                stage.x = preset_dpi;
+                                if !independent {
+                                    stage.y = preset_dpi;
+                                }
+                            }
+                            let _ = dev.panel.set_dpi(dpi);
+                        }
+                    }
                 }
                 ShellAction::Redraw
             }
@@ -2563,42 +2705,6 @@ impl WorkbenchController {
                 }
                 ShellAction::Redraw
             }
-            HitTarget::AdjustHeadsetEqBand {
-                band_index,
-                delta_db,
-            } => {
-                let theme = self.theme;
-                if let Some(dev) = self.active_device_mut() {
-                    let target_gain = dev.panel.headset_eq.as_ref().and_then(|eq| {
-                        let current = *eq.gains_db.get(band_index)?;
-                        Some(eq.info.clamp_gain(current.saturating_add(delta_db)))
-                    });
-                    if let Some(gain_db) = target_gain {
-                        if dev.panel.set_headset_eq_band(band_index, gain_db).is_ok()
-                            && dev.backend.has_feature(FeatureId::EQUALIZER)
-                        {
-                            if let Some(eq) = dev.panel.headset_eq.clone() {
-                                match dev.backend.set_equalizer(&eq) {
-                                    Ok(()) => {
-                                        if !dev.panel.is_read_only {
-                                            dev.panel.safety_banner = None;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        dev.panel.safety_banner = Some(SafetyBanner {
-                                            severity: BannerSeverity::Error,
-                                            title: "Headset EQ update failed".to_string(),
-                                            detail: err.to_string(),
-                                            accent_color: theme.colors.danger,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                ShellAction::Redraw
-            }
             HitTarget::HeadsetEqBandSlider { band_index, track } => {
                 self.active_drag = Some(ActiveDrag::HeadsetEqBand {
                     band_index,
@@ -2636,18 +2742,6 @@ impl WorkbenchController {
                 self.selected_mouse_zone = zone;
                 ShellAction::Redraw
             }
-            HitTarget::CycleMouseButtonAction => {
-                let control_id = self.selected_mouse_zone.control_id();
-                if let Some(dev) = self.active_device_mut() {
-                    let next_action = next_mouse_action(&dev.panel.button_mappings, control_id);
-                    let _ = dev.panel.set_button_mapping(ButtonMapping {
-                        control_id,
-                        action: next_action,
-                        diverted: false,
-                    });
-                }
-                ShellAction::Redraw
-            }
             HitTarget::SelectMouseActionPreset(preset) => {
                 let control_id = self.selected_mouse_zone.control_id();
                 if let Some(dev) = self.active_device_mut() {
@@ -2678,25 +2772,36 @@ impl WorkbenchController {
             HitTarget::SelectTklKey(idx) => {
                 if idx < TKL_KEYS.len() {
                     self.selected_key_index = idx;
+                    let on_lighting_tab = matches!(
+                        &self.route,
+                        Route::DeviceStudio {
+                            tab: StudioTab::KeyboardLighting,
+                            ..
+                        }
+                    );
                     let theme = self.theme;
                     let control_id = TKL_KEYS[idx].control_id;
-                    if let Some(dev) = self.active_device_mut() {
-                        if dev.panel.per_key_paint_mode
-                            && !dev.panel.is_read_only
-                            && dev.panel.supports_per_key_rgb
-                        {
-                            if let Some(usage) = tkl_control_to_hid_usage(control_id) {
-                                if let Ok(frame) = dev.panel.paint_key(usage) {
-                                    if dev.backend.has_feature(FeatureId::PER_KEY_LIGHTING) {
-                                        if let Err(err) = dev.backend.set_per_key_lighting(&frame) {
-                                            dev.panel.safety_banner = Some(SafetyBanner {
-                                                severity: BannerSeverity::Error,
-                                                title: "Per-key RGB paint failed".to_string(),
-                                                detail: err.to_string(),
-                                                accent_color: theme.colors.danger,
-                                            });
-                                        } else if !dev.panel.is_read_only {
-                                            dev.panel.safety_banner = None;
+                    if on_lighting_tab {
+                        if let Some(dev) = self.active_device_mut() {
+                            if dev.panel.per_key_paint_mode
+                                && !dev.panel.is_read_only
+                                && dev.panel.supports_per_key_rgb
+                            {
+                                if let Some(usage) = tkl_control_to_hid_usage(control_id) {
+                                    if let Ok(frame) = dev.panel.paint_key(usage) {
+                                        if dev.backend.has_feature(FeatureId::PER_KEY_LIGHTING) {
+                                            if let Err(err) =
+                                                dev.backend.set_per_key_lighting(&frame)
+                                            {
+                                                dev.panel.safety_banner = Some(SafetyBanner {
+                                                    severity: BannerSeverity::Error,
+                                                    title: "Per-key RGB paint failed".to_string(),
+                                                    detail: err.to_string(),
+                                                    accent_color: theme.colors.danger,
+                                                });
+                                            } else if !dev.panel.is_read_only {
+                                                dev.panel.safety_banner = None;
+                                            }
                                         }
                                     }
                                 }
@@ -2942,20 +3047,6 @@ impl WorkbenchController {
                 });
                 ShellAction::Redraw
             }
-            HitTarget::CycleKeyAction => {
-                let Some(key_spec) = TKL_KEYS.get(self.selected_key_index) else {
-                    return ShellAction::None;
-                };
-                if let Some(dev) = self.active_device_mut() {
-                    let next = next_key_action(&dev.panel.button_mappings, key_spec.control_id);
-                    let _ = dev.panel.set_button_mapping(ButtonMapping {
-                        control_id: key_spec.control_id,
-                        action: next,
-                        diverted: false,
-                    });
-                }
-                ShellAction::Redraw
-            }
             HitTarget::SelectKeyActionPreset(preset) => {
                 let Some(key_spec) = TKL_KEYS.get(self.selected_key_index) else {
                     return ShellAction::None;
@@ -2996,6 +3087,7 @@ impl WorkbenchController {
             }
             HitTarget::CloseImportModal => {
                 self.import_modal = None;
+                self.import_scroll_offset = 0;
                 ShellAction::Redraw
             }
             HitTarget::BrowseImportFile => ShellAction::OpenFilePicker,
@@ -3024,38 +3116,7 @@ impl WorkbenchController {
                     if dev.panel.set_active_dpi_stage(stage_index).is_ok()
                         && !dev.panel.is_read_only
                     {
-                        let res = if dev.backend.has_feature(FeatureId::ONBOARD_PROFILES)
-                            && matches!(dev.backend.get_onboard_mode(), Ok(OnboardMode::Onboard))
-                        {
-                            dev.backend.set_current_dpi_index(stage_index)
-                        } else if dev.backend.has_feature(FeatureId::EXTENDED_ADJUSTABLE_DPI)
-                            || dev.backend.has_feature(FeatureId::ADJUSTABLE_DPI)
-                        {
-                            if let Some(stage) = dev.panel.dpi.as_ref().and_then(DpiConfig::current)
-                            {
-                                dev.backend.set_dpi(stage)
-                            } else {
-                                Ok(())
-                            }
-                        } else {
-                            Ok(())
-                        };
-                        match res {
-                            Ok(()) | Err(DomainError::UnsupportedFeature(_)) => {
-                                if !dev.panel.is_read_only {
-                                    dev.panel.safety_banner = None;
-                                }
-                                dev.panel.sync_committed_snapshot();
-                            }
-                            Err(err) => {
-                                dev.panel.safety_banner = Some(SafetyBanner {
-                                    severity: BannerSeverity::Error,
-                                    title: "DPI update failed".to_string(),
-                                    detail: err.to_string(),
-                                    accent_color: theme.colors.danger,
-                                });
-                            }
-                        }
+                        sync_dpi_stage_live(dev, stage_index, &theme);
                     }
                 }
                 ShellAction::Redraw
@@ -3075,33 +3136,10 @@ impl WorkbenchController {
                 if let Some(dev) = self.devices.iter_mut().find(|d| d.summary.id == device_id) {
                     if dev
                         .panel
-                        .toggle_rgb(RgbColor::new(56, 189, 248), 65)
+                        .toggle_rgb(RgbColor::new(127, 212, 255), 65)
                         .is_ok()
                     {
-                        let configs: Vec<LightingConfig> = dev.panel.lighting.clone();
-                        let mut failed = None;
-                        for cfg in &configs {
-                            if let Err(err) = dev.backend.set_lighting(cfg) {
-                                failed = Some(err);
-                                break;
-                            }
-                        }
-                        match failed {
-                            None => {
-                                if !dev.panel.is_read_only {
-                                    dev.panel.safety_banner = None;
-                                }
-                                dev.panel.sync_committed_snapshot();
-                            }
-                            Some(err) => {
-                                dev.panel.safety_banner = Some(SafetyBanner {
-                                    severity: BannerSeverity::Error,
-                                    title: "Lighting update failed".to_string(),
-                                    detail: err.to_string(),
-                                    accent_color: theme.colors.danger,
-                                });
-                            }
-                        }
+                        sync_lighting_live(dev, &theme);
                     }
                 }
                 ShellAction::Redraw
@@ -3261,7 +3299,7 @@ impl WorkbenchController {
                         .map(|z| z.effect)
                         .filter(|e| !matches!(e, LightingEffect::Off))
                         .unwrap_or(LightingEffect::Static {
-                            color: RgbColor::new(56, 189, 248),
+                            color: RgbColor::new(127, 212, 255),
                         });
                     if let Ok(cfg) = LightingConfig::new(zone_id, effect, pct) {
                         let _ = dev.panel.set_lighting(vec![cfg]);
@@ -3361,6 +3399,19 @@ impl ShellCallbacks for WorkbenchController {
                 y,
                 delta_y,
             } => {
+                if self.quick_find.is_some() {
+                    return ShellAction::None;
+                }
+                if let Some(modal) = &self.import_modal {
+                    let total_rows = modal.preview.as_ref().map_or(0, |p| p.rows.len());
+                    let max_offset = total_rows.saturating_sub(4);
+                    if delta_y < 0.0 {
+                        self.import_scroll_offset = (self.import_scroll_offset + 1).min(max_offset);
+                    } else if delta_y > 0.0 {
+                        self.import_scroll_offset = self.import_scroll_offset.saturating_sub(1);
+                    }
+                    return ShellAction::Redraw;
+                }
                 let bounds = self.scroll_bounds.get();
                 if bounds.rail_rect.contains(x, y) {
                     self.rail_scroll_y =
@@ -3607,50 +3658,71 @@ impl ShellCallbacks for WorkbenchController {
     }
 }
 
+fn sync_dpi_stage_live(dev: &mut ManagedDevice, stage_index: u8, theme: &DesignTheme) {
+    let res = if dev.backend.has_feature(FeatureId::ONBOARD_PROFILES)
+        && matches!(dev.backend.get_onboard_mode(), Ok(OnboardMode::Onboard))
+    {
+        dev.backend.set_current_dpi_index(stage_index)
+    } else if dev.backend.has_feature(FeatureId::EXTENDED_ADJUSTABLE_DPI)
+        || dev.backend.has_feature(FeatureId::ADJUSTABLE_DPI)
+    {
+        if let Some(stage) = dev.panel.dpi.as_ref().and_then(DpiConfig::current) {
+            dev.backend.set_dpi(stage)
+        } else {
+            Ok(())
+        }
+    } else {
+        Ok(())
+    };
+    match res {
+        Ok(()) | Err(DomainError::UnsupportedFeature(_)) => {
+            if !dev.panel.is_read_only {
+                dev.panel.safety_banner = None;
+            }
+            dev.panel.sync_committed_snapshot();
+        }
+        Err(err) => {
+            dev.panel.safety_banner = Some(SafetyBanner {
+                severity: BannerSeverity::Error,
+                title: "DPI update failed".to_string(),
+                detail: err.to_string(),
+                accent_color: theme.colors.danger,
+            });
+        }
+    }
+}
+
+fn sync_lighting_live(dev: &mut ManagedDevice, theme: &DesignTheme) {
+    let configs: Vec<LightingConfig> = dev.panel.lighting.clone();
+    let mut failed = None;
+    for cfg in &configs {
+        if let Err(err) = dev.backend.set_lighting(cfg) {
+            failed = Some(err);
+            break;
+        }
+    }
+    match failed {
+        None => {
+            if !dev.panel.is_read_only {
+                dev.panel.safety_banner = None;
+            }
+            dev.panel.sync_committed_snapshot();
+        }
+        Some(err) => {
+            dev.panel.safety_banner = Some(SafetyBanner {
+                severity: BannerSeverity::Error,
+                title: "Lighting update failed".to_string(),
+                detail: err.to_string(),
+                accent_color: theme.colors.danger,
+            });
+        }
+    }
+}
+
 fn current_lighting_color(lighting: &[LightingConfig]) -> RgbColor {
     match lighting.first().map(|z| z.effect) {
         Some(LightingEffect::Static { color } | LightingEffect::Breathing { color, .. }) => color,
-        _ => RgbColor::new(56, 189, 248),
-    }
-}
-
-fn next_mouse_action(mappings: &[ButtonMapping], control_id: u16) -> ButtonAction {
-    let cur = mappings
-        .iter()
-        .find(|m| m.control_id == control_id)
-        .map(|m| &m.action);
-    match cur {
-        None | Some(ButtonAction::Default) => ButtonAction::DpiCycle,
-        Some(ButtonAction::DpiCycle) => ButtonAction::MouseButton(4),
-        Some(ButtonAction::MouseButton(_)) => ButtonAction::KeyCombo {
-            modifiers: 0x01,
-            usage: 0x06,
-        },
-        Some(ButtonAction::KeyCombo { .. }) => ButtonAction::Disabled,
-        Some(ButtonAction::Disabled) => ButtonAction::MacroRef("Quick Tap".to_string()),
-        Some(ButtonAction::MacroRef(_))
-        | Some(ButtonAction::ConsumerControl(_))
-        | Some(ButtonAction::DpiShift)
-        | Some(ButtonAction::DpiUp)
-        | Some(ButtonAction::DpiDown)
-        | Some(ButtonAction::ProfileCycle) => ButtonAction::Default,
-    }
-}
-
-fn next_key_action(mappings: &[ButtonMapping], control_id: u16) -> ButtonAction {
-    let cur = mappings
-        .iter()
-        .find(|m| m.control_id == control_id)
-        .map(|m| &m.action);
-    match cur {
-        None | Some(ButtonAction::Default) => ButtonAction::KeyCombo {
-            modifiers: 0x01,
-            usage: 0x16,
-        },
-        Some(ButtonAction::KeyCombo { .. }) => ButtonAction::MacroRef("Macro Slot 1".to_string()),
-        Some(ButtonAction::MacroRef(_)) => ButtonAction::Disabled,
-        Some(ButtonAction::Disabled) => ButtonAction::Default,
-        _ => ButtonAction::Default,
+        _ => RgbColor::new(127, 212, 255),
     }
 }
 
@@ -3947,7 +4019,7 @@ fn build_managed_device_from_session<T: HidTransport>(
                 LightingConfig::new(
                     default_zone_id,
                     LightingEffect::Static {
-                        color: RgbColor::new(56, 189, 248),
+                        color: RgbColor::new(127, 212, 255),
                     },
                     65,
                 )
