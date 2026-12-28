@@ -1,7 +1,7 @@
 //! Compact presentation view model for the Windows System Tray popover.
 
 use core_designsystem::{ColorToken, DesignTheme};
-use domain::{ConnectionMode, DeviceKind, LightingEffect};
+use domain::{ConnectionMode, DeviceKind, HeadsetEqPreset, LightingEffect};
 
 use crate::{AppViewState, ControlPanelState, DeviceSummaryView};
 
@@ -40,10 +40,14 @@ pub struct TrayDeviceRow {
     pub rgb_enabled: Option<bool>,
     /// Primary keyboard RGB brightness (`0..=100`) when lighting zones exist.
     pub rgb_brightness: Option<u8>,
+    /// Human lighting state label (`"Lights On · 75%"` or `"Lights Off"`) for keyboards.
+    pub lights_label: Option<String>,
     /// One-click tray RGB toggle button label (`RGB Off` / `RGB On`).
     pub rgb_toggle_label: Option<&'static str>,
     /// Headset sidetone percentage if reported.
     pub sidetone_percent: Option<u8>,
+    /// Short active hardware EQ pill label (for example `"FPS EQ"`) for headsets with EQ.
+    pub headset_eq_preset: Option<String>,
     /// Whether this device is in read-only safety lock.
     pub is_read_only: bool,
     /// Whether quick-switch controls on this row are enabled (`!is_read_only`).
@@ -89,7 +93,7 @@ impl TrayDeviceRow {
             _ => (Vec::new(), None),
         };
 
-        let (rgb_enabled, rgb_brightness, rgb_toggle_label) = match panel {
+        let (rgb_enabled, rgb_brightness, lights_label, rgb_toggle_label) = match panel {
             Some(p) if !p.lighting.is_empty() => {
                 let enabled = p
                     .lighting
@@ -102,16 +106,34 @@ impl TrayDeviceRow {
                     .map(|zone| zone.brightness)
                     .max()
                     .or_else(|| p.lighting.first().map(|zone| zone.brightness));
+                let lights = if enabled {
+                    format!("Lights On · {}%", brightness.unwrap_or(0))
+                } else {
+                    "Lights Off".to_string()
+                };
                 let label = if enabled { "RGB Off" } else { "RGB On" };
-                (Some(enabled), brightness, Some(label))
+                (Some(enabled), brightness, Some(lights), Some(label))
             }
-            _ => (None, None, None),
+            _ => (None, None, None, None),
         };
 
         let is_read_only = summary.is_read_only || panel.is_some_and(|p| p.is_read_only);
         let sidetone_percent = panel
             .and_then(|p| p.sidetone)
             .map(|level| level.as_percent());
+        let headset_eq_preset = match panel {
+            Some(p) if summary.kind == DeviceKind::Headset && p.supports_headset_eq => {
+                match p.headset_eq_preset {
+                    Some(HeadsetEqPreset::Flat) => Some("Flat EQ".to_string()),
+                    Some(HeadsetEqPreset::BassBoost) => Some("Bass EQ".to_string()),
+                    Some(HeadsetEqPreset::FpsFootsteps) => Some("FPS EQ".to_string()),
+                    Some(HeadsetEqPreset::VoiceClarity) => Some("Voice EQ".to_string()),
+                    None if p.headset_eq.is_some() => Some("Custom EQ".to_string()),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
 
         let (status_label, status_color) = if is_read_only {
             ("Read-only".to_string(), theme.colors.read_only)
@@ -143,8 +165,10 @@ impl TrayDeviceRow {
             active_slot,
             rgb_enabled,
             rgb_brightness,
+            lights_label,
             rgb_toggle_label,
             sidetone_percent,
+            headset_eq_preset,
             is_read_only,
             controls_enabled: !is_read_only,
         }
@@ -156,7 +180,7 @@ impl TrayDeviceRow {
 pub struct TrayPopoverView {
     /// Header title (`LibreGHub`).
     pub title: &'static str,
-    /// Header status pill label (`Read-only`, `Memory: X.X MB`, or `HID++ OK`).
+    /// Header status pill label (`"<N> Ready"` or `"Read-Only"`).
     pub status_label: String,
     /// Header status pill color token.
     pub status_color: ColorToken,
@@ -193,7 +217,7 @@ impl TrayPopoverView {
     pub fn from_app_state_with_panels(
         state: &AppViewState,
         panels: &[(&str, &ControlPanelState)],
-        process_memory_mb: Option<f32>,
+        _process_memory_mb: Option<f32>,
     ) -> Self {
         let theme = &state.theme;
         let rows: Vec<TrayDeviceRow> = state
@@ -210,11 +234,9 @@ impl TrayPopoverView {
 
         let has_read_only_device = rows.iter().any(|row| row.is_read_only);
         let (status_label, status_color) = if has_read_only_device {
-            ("Read-only".to_string(), theme.colors.read_only)
-        } else if let Some(ram_mb) = process_memory_mb.filter(|v| v.is_finite() && *v >= 0.0) {
-            (format!("Memory: {ram_mb:.1} MB"), theme.colors.success)
+            ("Read-Only".to_string(), theme.colors.read_only)
         } else {
-            ("HID++ OK".to_string(), theme.colors.success)
+            (format!("{} Ready", rows.len()), theme.colors.success)
         };
 
         Self {

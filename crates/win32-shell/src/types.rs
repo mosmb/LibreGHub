@@ -258,6 +258,13 @@ pub enum ShellEvent {
     KeyDown {
         /// Win32 virtual-key code.
         vk: u32,
+        /// Whether Control (or Command on macOS) was held.
+        ctrl: bool,
+    },
+    /// Printable character entered via keyboard text input.
+    TextInput {
+        /// Decoded Unicode scalar value.
+        ch: char,
     },
     /// Main window client area resized (physical pixels).
     Resize {

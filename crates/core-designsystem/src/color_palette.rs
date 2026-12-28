@@ -1,119 +1,133 @@
-//! Semantic color palette tokens matching the Workbench dark Fluent 2 theme.
+//! Semantic color palette tokens matching the Nocturne dark theme.
 
 use crate::ColorToken;
 
 /// Semantic color roles used across LibreGHub views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorPalette {
-    /// Outer backdrop and schematic inset ground (`#0B0D12`).
+    /// Main Nocturne shell backdrop behind ambient radial washes (`#0B0F1A`).
     pub canvas: ColorToken,
-    /// Left device rail and bottom commit bar background (`#0F1218`).
+    /// Left icon rail and modal footer background (`#0D111C`).
     pub rail: ColorToken,
-    /// Main desktop window ground (`#12151C`).
+    /// Top-level window ground (`#0B0F1A`).
     pub background: ColorToken,
-    /// Section cards, active rail item, and popover base (`#171B24`).
+    /// Section cards, quick action tiles, gear cards, and tray popover base (`#151B27`).
     pub surface: ColorToken,
-    /// Control wells, segmented buttons, slot tiles, and key-value rows (`#1D222E`).
+    /// Active nav pill, hover cards, floating pending bar, and tray rows (`#182030`).
     pub surface_muted: ColorToken,
-    /// Slider tracks and hover fills (`#242A38`).
+    /// Unfilled slider tracks, inactive toggle tracks, and active filter fill (`rgba(255,255,255,0.14)`).
     pub surface_raised: ColorToken,
-    /// Numeric readouts and native select input wells (`#0E1117`).
+    /// DPI stage pills, EQ well, macro steps box, and keyboard chassis (`#101521`).
     pub input_well: ColorToken,
-    /// Hairline 1 px border across titlebar, rail, cards, and rows.
+    /// Soft 1 px row dividers and shell seams (`rgba(255,255,255,0.07)`).
     pub border: ColorToken,
-    /// Stronger border for interactive controls, readouts, and hover states.
+    /// Card borders, secondary buttons, segmented track border, and search box (`rgba(255,255,255,0.13)`).
     pub border_strong: ColorToken,
-    /// Primary headings, device names, and active values (`#F1F4F9`).
+    /// Primary headings, hero titles, row titles, and active readouts (`#FFFFFF`).
     pub text_primary: ColorToken,
-    /// Subtitles, inactive segmented labels, and metadata (`#A5B0C4`).
+    /// Subtitles, row descriptions, and inactive labels (`rgba(255,255,255,0.66)`).
     pub text_secondary: ColorToken,
-    /// Rail section headings, slot numbers, and helper captions (`#8E9BB2`).
+    /// Section kickers, stage numbers, and quiet counts (`rgba(255,255,255,0.48)`).
     pub text_tertiary: ColorToken,
-    /// Primary cyan focus, button fill, slider thumb, and selected border (`#38BDF8`).
+    /// Nocturne Sky focus ring, active segmented fill, slider fill, and toggle ON (`#7FD4FF`).
     pub accent: ColorToken,
-    /// Primary button label ink on top of `accent` (`#07131A`).
+    /// Dark ink on top of `primary_cta` and `accent` fills (`#0A0D14`).
     pub accent_ink: ColorToken,
-    /// Subtle cyan fill for selected segmented controls, slots, and DPI chips.
+    /// Selected DPI stage, preset highlight, active device pill, and Quick Find row fill.
     pub accent_bg: ColorToken,
-    /// Cyan border for selected rail items and accent badges.
+    /// Focused gear card ring, selected DPI stage border, and floating bar border.
     pub accent_border: ColorToken,
-    /// Verified HID++, healthy battery (`> 30%`), saved backup, and active mic (`#34D399`).
+    /// High-contrast solid white primary pill CTA (`#FFFFFF`).
+    pub primary_cta: ColorToken,
+    /// Mint online dot, healthy battery (`> 30%`), and local-only badge (`#56E6A5`).
     pub success: ColorToken,
-    /// Subtle emerald background for verified/backup pills.
+    /// Mint status pill background.
     pub success_bg: ColorToken,
-    /// Emerald border for verified/backup pills.
+    /// Mint confirmation toast and badge border.
     pub success_border: ColorToken,
-    /// Caution battery (`16..=30%`), WAL sidecar warning, and partial import skip (`#FBBF24`).
+    /// Caution battery (`16..=30%`), read-only lock, and blocked Game Mode keys (`#FFD166`).
     pub warning: ColorToken,
-    /// Subtle amber background for warning pills and read-only banner.
+    /// Opaque dark-amber read-only banner fill (`#231D14`).
     pub warning_bg: ColorToken,
-    /// Amber border for warning pills and read-only banner.
+    /// Read-only banner border.
     pub warning_border: ColorToken,
-    /// Readable amber body copy on top of `warning_bg` (`#FDE68A`).
+    /// Read-only banner copy (`#FFE4A3`).
     pub warning_ink: ColorToken,
-    /// Read-only hardware safety lock accent (matches `warning`, `#FBBF24`).
+    /// Read-only hardware safety lock accent (matches `warning`, `#FFD166`).
     pub read_only: ColorToken,
-    /// Critical battery (`<= 15%`), muted mic, and failed writes (`#F87171`).
+    /// Critical battery (`<= 15%`) and transport/write errors (`#FF8A80`).
     pub danger: ColorToken,
-    /// Subtle coral background for error and muted pills.
+    /// Critical pill and error banner fill.
     pub danger_bg: ColorToken,
-    /// Coral border for error and muted pills.
+    /// Critical pill and error banner border.
     pub danger_border: ColorToken,
-    /// Native Windows 11 close button hover fill (`#C42B1C`).
+    /// Native Windows close button hover fill (`#C42B1C`).
     pub close_hover: ColorToken,
 }
 
 impl ColorPalette {
-    /// Alpha channel (94%) for the floating System Tray flyout surface.
-    pub const TRAY_SURFACE_ALPHA: u8 = 240;
+    /// Alpha channel (96%) for the floating System Tray popover surface.
+    pub const TRAY_SURFACE_ALPHA: u8 = 245;
 
-    /// Seven preset LIGHTSYNC RGB swatches from the Workbench palette.
+    /// Hover fill for `primary_cta` pills (`#E9EFF8`).
+    pub const PRIMARY_CTA_HOVER: ColorToken = ColorToken::rgb(233, 239, 248);
+
+    /// Pressed fill for `primary_cta` pills (`#D7E0EE`).
+    pub const PRIMARY_CTA_PRESSED: ColorToken = ColorToken::rgb(215, 224, 238);
+
+    /// Seven preset LIGHTSYNC RGB swatches for the Nocturne palette.
     pub const LIGHTSYNC_SWATCHES: [ColorToken; 7] = [
-        ColorToken::rgb(56, 189, 248),  // #38BDF8 Cyan
-        ColorToken::rgb(52, 211, 153),  // #34D399 Emerald
-        ColorToken::rgb(251, 191, 36),  // #FBBF24 Amber
-        ColorToken::rgb(244, 114, 182), // #F472B6 Pink
-        ColorToken::rgb(167, 139, 250), // #A78BFA Violet
-        ColorToken::rgb(248, 113, 113), // #F87171 Coral
-        ColorToken::rgb(248, 250, 252), // #F8FAFC White
+        ColorToken::rgb(127, 212, 255),
+        ColorToken::rgb(86, 230, 165),
+        ColorToken::rgb(255, 209, 102),
+        ColorToken::rgb(255, 111, 159),
+        ColorToken::rgb(167, 139, 250),
+        ColorToken::rgb(255, 138, 128),
+        ColorToken::rgb(255, 255, 255),
     ];
 
-    /// Returns the Workbench dark theme color palette.
+    /// Human display names aligned index-for-index with [`Self::LIGHTSYNC_SWATCHES`].
+    pub const LIGHTSYNC_SWATCH_NAMES: [&'static str; 7] = [
+        "Sky Blue", "Mint", "Amber", "Rose", "Violet", "Coral", "White",
+    ];
+
+    /// Returns the Nocturne dark theme color palette.
     #[must_use]
     pub const fn dark() -> Self {
         Self {
-            canvas: ColorToken::rgb(11, 13, 18),
-            rail: ColorToken::rgb(15, 18, 24),
-            background: ColorToken::rgb(18, 21, 28),
-            surface: ColorToken::rgb(23, 27, 36),
-            surface_muted: ColorToken::rgb(29, 34, 46),
-            surface_raised: ColorToken::rgb(36, 42, 56),
-            input_well: ColorToken::rgb(14, 17, 23),
-            border: ColorToken::rgba(255, 255, 255, 20),
-            border_strong: ColorToken::rgba(255, 255, 255, 41),
-            text_primary: ColorToken::rgb(241, 244, 249),
-            text_secondary: ColorToken::rgb(165, 176, 196),
-            text_tertiary: ColorToken::rgb(142, 155, 178),
-            accent: ColorToken::rgb(56, 189, 248),
-            accent_ink: ColorToken::rgb(7, 19, 26),
-            accent_bg: ColorToken::rgba(56, 189, 248, 33),
-            accent_border: ColorToken::rgba(56, 189, 248, 115),
-            success: ColorToken::rgb(52, 211, 153),
-            success_bg: ColorToken::rgba(52, 211, 153, 31),
-            success_border: ColorToken::rgba(52, 211, 153, 87),
-            warning: ColorToken::rgb(251, 191, 36),
-            warning_bg: ColorToken::rgba(251, 191, 36, 31),
-            warning_border: ColorToken::rgba(251, 191, 36, 97),
-            warning_ink: ColorToken::rgb(253, 230, 138),
-            read_only: ColorToken::rgb(251, 191, 36),
-            danger: ColorToken::rgb(248, 113, 113),
-            danger_bg: ColorToken::rgba(248, 113, 113, 31),
-            danger_border: ColorToken::rgba(248, 113, 113, 97),
+            canvas: ColorToken::rgb(11, 15, 26),
+            rail: ColorToken::rgb(13, 17, 28),
+            background: ColorToken::rgb(11, 15, 26),
+            surface: ColorToken::rgb(21, 27, 39),
+            surface_muted: ColorToken::rgb(24, 32, 48),
+            surface_raised: ColorToken::rgba(255, 255, 255, 36),
+            input_well: ColorToken::rgb(16, 21, 33),
+            border: ColorToken::rgba(255, 255, 255, 18),
+            border_strong: ColorToken::rgba(255, 255, 255, 33),
+            text_primary: ColorToken::rgb(255, 255, 255),
+            text_secondary: ColorToken::rgba(255, 255, 255, 168),
+            text_tertiary: ColorToken::rgba(255, 255, 255, 122),
+            accent: ColorToken::rgb(127, 212, 255),
+            accent_ink: ColorToken::rgb(10, 13, 20),
+            accent_bg: ColorToken::rgba(127, 212, 255, 38),
+            accent_border: ColorToken::rgba(127, 212, 255, 128),
+            primary_cta: ColorToken::rgb(255, 255, 255),
+            success: ColorToken::rgb(86, 230, 165),
+            success_bg: ColorToken::rgba(86, 230, 165, 38),
+            success_border: ColorToken::rgba(86, 230, 165, 107),
+            warning: ColorToken::rgb(255, 209, 102),
+            warning_bg: ColorToken::rgb(35, 29, 20),
+            warning_border: ColorToken::rgba(255, 209, 102, 112),
+            warning_ink: ColorToken::rgb(255, 228, 163),
+            read_only: ColorToken::rgb(255, 209, 102),
+            danger: ColorToken::rgb(255, 138, 128),
+            danger_bg: ColorToken::rgba(255, 138, 128, 36),
+            danger_border: ColorToken::rgba(255, 138, 128, 102),
             close_hover: ColorToken::rgb(196, 43, 28),
         }
     }
 
-    /// Returns the translucent System Tray flyout surface color (`94%` alpha).
+    /// Returns the translucent System Tray popover surface color (`96%` alpha).
     #[must_use]
     pub const fn tray_surface(self) -> ColorToken {
         ColorToken::rgba(

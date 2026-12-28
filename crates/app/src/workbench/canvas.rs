@@ -273,7 +273,7 @@ impl Canvas {
         }
     }
 
-    /// Strokes a dashed rounded rectangle (used for the V2 scope notice card).
+    /// Strokes a dashed rounded rectangle.
     pub fn stroke_dashed_rounded_rect(
         &mut self,
         rect: ShellRect,

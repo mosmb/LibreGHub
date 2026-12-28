@@ -10,7 +10,7 @@ use domain::{
     GAME_MODE_SCROLL_LOCK, GAME_MODE_WINDOWS,
 };
 
-use crate::{BackupHistoryViewState, BannerSeverity, CommitBarState, SafetyBanner, V2ScopeNotice};
+use crate::{BackupHistoryViewState, BannerSeverity, CommitBarState, SafetyBanner};
 
 /// Editable presentation state backing the Workbench device controls pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,8 +103,6 @@ pub struct ControlPanelState {
     pub last_lighting_sync_summary: Option<String>,
     /// Persistent bottom commit bar state.
     pub commit_bar: CommitBarState,
-    /// Optional factual notice for capabilities deferred to V2 (for example headsets).
-    pub v2_notice: Option<V2ScopeNotice>,
     /// Optional safety notice displayed above editable controls.
     pub safety_banner: Option<SafetyBanner>,
     committed_slots: Vec<OnboardProfile>,
@@ -169,8 +167,6 @@ impl ControlPanelState {
             None if supports_onboard_profiles => CommitBarState::Synced,
             None => CommitBarState::DirectWrite,
         };
-        let v2_notice = (info.kind == DeviceKind::Headset).then(V2ScopeNotice::headset_audio);
-
         Self {
             device_id: Some(info.id.clone()),
             device_kind: Some(info.kind),
@@ -203,7 +199,7 @@ impl ControlPanelState {
             supports_per_key_rgb,
             per_key_preset: PerKeyPreset::Off,
             per_key_paint_mode: false,
-            per_key_paint_color: RgbColor::new(56, 189, 248),
+            per_key_paint_color: RgbColor::new(127, 212, 255),
             per_key_painted: Vec::new(),
             custom_themes: Vec::new(),
             selected_custom_theme: None,
@@ -230,7 +226,6 @@ impl ControlPanelState {
             last_backup_label: None,
             last_lighting_sync_summary: None,
             commit_bar,
-            v2_notice,
             safety_banner,
         }
     }
@@ -1109,7 +1104,7 @@ impl Default for ControlPanelState {
             supports_per_key_rgb: false,
             per_key_preset: PerKeyPreset::Off,
             per_key_paint_mode: false,
-            per_key_paint_color: RgbColor::new(56, 189, 248),
+            per_key_paint_color: RgbColor::new(127, 212, 255),
             per_key_painted: Vec::new(),
             custom_themes: Vec::new(),
             selected_custom_theme: None,
@@ -1132,7 +1127,6 @@ impl Default for ControlPanelState {
             last_backup_label: None,
             last_lighting_sync_summary: None,
             commit_bar: CommitBarState::default(),
-            v2_notice: None,
             safety_banner: None,
             committed_slots: Vec::new(),
             committed_active_slot: 0,

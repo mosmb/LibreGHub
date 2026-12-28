@@ -3072,7 +3072,7 @@ impl ShellCallbacks for WorkbenchController {
                 }
                 ShellAction::Redraw
             }
-            ShellEvent::KeyDown { vk: 0x1B } => {
+            ShellEvent::KeyDown { vk: 0x1B, .. } => {
                 if self.import_modal.is_some() {
                     self.import_modal = None;
                     ShellAction::Redraw
@@ -3130,7 +3130,8 @@ impl ShellCallbacks for WorkbenchController {
                 window: WindowKind::TrayPopover,
                 ..
             }
-            | ShellEvent::KeyDown { .. } => ShellAction::None,
+            | ShellEvent::KeyDown { .. }
+            | ShellEvent::TextInput { .. } => ShellAction::None,
         }
     }
 
@@ -3374,17 +3375,13 @@ fn build_mock_import_report(source_path: &str) -> ImportReport {
         source_label: source_path.to_string(),
         profiles: Vec::new(),
         warnings: Vec::new(),
-        skipped_count: 1,
+        skipped_count: 0,
         wal_detected: true,
         source_bytes: 148_992,
     };
     report
         .warnings
         .push(ImportWarning::wal_sidecar(source_path.to_string()));
-    report.warnings.push(ImportWarning::unsupported_card(
-        "Headset EQ & Blue VO!CE · planned for V2",
-        None,
-    ));
     report.profiles.push(domain::ImportedProfile {
         device_id: "g-pro-x-lightspeed".to_string(),
         device_name: "G PRO X LIGHTSPEED".to_string(),

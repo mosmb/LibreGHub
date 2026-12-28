@@ -460,8 +460,43 @@ fn linux_x11_wire_codec_round_trip_and_put_image_chunking() {
     let mut kp = [0u8; 32];
     kp[0] = 2;
     kp[1] = 9;
-    assert_eq!(decode_event(&kp), X11Event::KeyPress { keycode: 9 });
-    assert_eq!(x11_keycode_to_vk(9), 0x1B);
+    kp[28..30].copy_from_slice(&0x0004u16.to_le_bytes());
+    assert_eq!(
+        decode_event(&kp),
+        X11Event::KeyPress {
+            keycode: 9,
+            state: 0x0004,
+        }
+    );
+    assert_eq!(x11_keycode_to_vk(9), Some(0x1B));
+    assert_eq!(x11_keycode_to_vk(22), Some(0x08));
+    assert_eq!(x11_keycode_to_vk(36), Some(0x0D));
+    assert_eq!(x11_keycode_to_vk(104), Some(0x0D));
+    assert_eq!(x11_keycode_to_vk(45), Some(0x4B));
+    assert_eq!(x11_keycode_to_vk(56), Some(0x42));
+    assert_eq!(x11_keycode_to_vk(59), Some(0xBC));
+    assert_eq!(x11_keycode_to_vk(61), Some(0xBF));
+    assert_eq!(x11_keycode_to_vk(111), Some(0x26));
+    assert_eq!(x11_keycode_to_vk(113), Some(0x25));
+    assert_eq!(x11_keycode_to_vk(114), Some(0x27));
+    assert_eq!(x11_keycode_to_vk(116), Some(0x28));
+    assert_eq!(x11_keycode_to_vk(13), None);
+    assert_eq!(x11_keycode_to_vk(27), None);
+    assert_eq!(x11_keycode_to_vk(37), None);
+    assert_eq!(x11_keycode_to_vk(38), None);
+    assert_eq!(x11_keycode_to_vk(39), None);
+    assert_eq!(x11_keycode_to_vk(40), None);
+    assert_eq!(x11_keycode_to_vk(66), None);
+    assert_eq!(x11_keycode_to_vk(75), None);
+    assert_eq!(win32_shell::linux_x11::x11_key_to_text(61, 0), Some('/'));
+    assert_eq!(win32_shell::linux_x11::x11_key_to_text(45, 0), Some('k'));
+    assert_eq!(
+        win32_shell::linux_x11::x11_key_to_text(45, 0x0001),
+        Some('K')
+    );
+    assert_eq!(win32_shell::linux_x11::x11_key_to_text(45, 0x0004), None);
+    assert_eq!(win32_shell::linux_x11::x11_key_to_text(45, 0x0008), None);
+    assert_eq!(win32_shell::linux_x11::x11_key_to_text(45, 0x0040), None);
 
     let mut bp = [0u8; 32];
     bp[0] = 4;
@@ -530,7 +565,13 @@ fn linux_x11_framing_sequence_filtering_and_crop_stride() {
     let (hdr, extra) = matched.expect("stale error seq=5 must be ignored");
     assert_eq!(u16::from_le_bytes([hdr[2], hdr[3]]), 7);
     assert_eq!(extra, 0xDEAD_BEEFu32.to_le_bytes());
-    assert_eq!(pending.pop_front(), Some(X11Event::KeyPress { keycode: 9 }));
+    assert_eq!(
+        pending.pop_front(),
+        Some(X11Event::KeyPress {
+            keycode: 9,
+            state: 0,
+        })
+    );
     assert!(stream.is_empty());
 
     // Partial GeGenericEvent stays buffered until its trailing payload arrives.

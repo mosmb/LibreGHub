@@ -85,8 +85,29 @@ const MACH_TASK_BASIC_INFO: u32 = 20;
 const MACH_TASK_BASIC_INFO_COUNT: u32 = 12;
 const KERN_SUCCESS: KernReturn = 0;
 
+const MAC_KEY_RETURN: u16 = 36;
+const MAC_KEY_BACKSPACE: u16 = 51;
 const MAC_KEY_ESCAPE: u16 = 53;
+const MAC_KEY_KEYPAD_ENTER: u16 = 76;
+const MAC_KEY_LEFT: u16 = 123;
+const MAC_KEY_RIGHT: u16 = 124;
+const MAC_KEY_DOWN: u16 = 125;
+const MAC_KEY_UP: u16 = 126;
+
+const VK_BACK: u32 = 0x08;
+const VK_RETURN: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
+const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
+const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
+const VK_B: u32 = 0x42;
+const VK_K: u32 = 0x4B;
+const VK_OEM_COMMA: u32 = 0xBC;
+const VK_OEM_2: u32 = 0xBF;
+
+const NS_EVENT_MODIFIER_FLAG_CONTROL: u64 = 1 << 18;
+const NS_EVENT_MODIFIER_FLAG_COMMAND: u64 = 1 << 20;
 
 const ANIMATION_INTERVAL: Duration = Duration::from_millis(50);
 const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -1321,14 +1342,62 @@ extern "C" fn view_scroll_wheel(this: Id, _cmd: Sel, event: Id) {
     });
 }
 
+fn map_macos_key_to_vk(key_code: u16, chars_ignoring_modifiers: Option<&str>) -> Option<u32> {
+    match key_code {
+        MAC_KEY_ESCAPE => return Some(VK_ESCAPE),
+        MAC_KEY_RETURN | MAC_KEY_KEYPAD_ENTER => return Some(VK_RETURN),
+        MAC_KEY_BACKSPACE => return Some(VK_BACK),
+        MAC_KEY_LEFT => return Some(VK_LEFT),
+        MAC_KEY_UP => return Some(VK_UP),
+        MAC_KEY_RIGHT => return Some(VK_RIGHT),
+        MAC_KEY_DOWN => return Some(VK_DOWN),
+        _ => {}
+    }
+    let ch = chars_ignoring_modifiers?.chars().next()?;
+    match ch.to_ascii_lowercase() {
+        'b' => Some(VK_B),
+        'k' => Some(VK_K),
+        ',' => Some(VK_OEM_COMMA),
+        '/' => Some(VK_OEM_2),
+        _ => None,
+    }
+}
+
 extern "C" fn view_key_down(_this: Id, _cmd: Sel, event: Id) {
-    let code = unsafe { msg_0_u16(event, sel("keyCode")) };
-    let vk = if code == MAC_KEY_ESCAPE {
-        VK_ESCAPE
-    } else {
-        u32::from(code)
+    let (code, flags, chars_no_mods) = unsafe {
+        (
+            msg_0_u16(event, sel("keyCode")),
+            msg_0_u64(event, sel("modifierFlags")),
+            ns_string_to_rust(msg_0_id(event, sel("charactersIgnoringModifiers"))),
+        )
     };
-    dispatch_event(ShellEvent::KeyDown { vk });
+    let ctrl = (flags & (NS_EVENT_MODIFIER_FLAG_CONTROL | NS_EVENT_MODIFIER_FLAG_COMMAND)) != 0;
+    if let Some(vk) = map_macos_key_to_vk(code, chars_no_mods.as_deref()) {
+        dispatch_event(ShellEvent::KeyDown { vk, ctrl });
+    }
+    if !ctrl {
+        let ch = unsafe {
+            let chars_ns = msg_0_id(event, sel("characters"));
+            if chars_ns.is_null() {
+                None
+            } else {
+                let utf8 = msg_0_cstr(chars_ns, sel("UTF8String"));
+                if utf8.is_null() {
+                    None
+                } else {
+                    CStr::from_ptr(utf8).to_str().ok().and_then(|s| {
+                        let c = s.chars().next()?;
+                        let codepoint = c as u32;
+                        (c >= ' ' && !c.is_control() && !(0xF700..=0xF8FF).contains(&codepoint))
+                            .then_some(c)
+                    })
+                }
+            }
+        };
+        if let Some(ch) = ch {
+            dispatch_event(ShellEvent::TextInput { ch });
+        }
+    }
 }
 
 extern "C" fn window_should_close(_this: Id, _cmd: Sel, _sender: Id) -> Bool {
@@ -1871,4 +1940,47 @@ pub(crate) fn run_macos_shell(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        map_macos_key_to_vk, MAC_KEY_BACKSPACE, MAC_KEY_DOWN, MAC_KEY_ESCAPE, MAC_KEY_KEYPAD_ENTER,
+        MAC_KEY_LEFT, MAC_KEY_RETURN, MAC_KEY_RIGHT, MAC_KEY_UP, VK_B, VK_BACK, VK_DOWN, VK_ESCAPE,
+        VK_K, VK_LEFT, VK_OEM_2, VK_OEM_COMMA, VK_RETURN, VK_RIGHT, VK_UP,
+    };
+
+    #[test]
+    fn macos_key_mapping_avoids_raw_keycode_vk_collisions() {
+        assert_eq!(map_macos_key_to_vk(8, Some("c")), None);
+        assert_eq!(map_macos_key_to_vk(13, Some("w")), None);
+        assert_eq!(map_macos_key_to_vk(27, Some("-")), None);
+        assert_eq!(map_macos_key_to_vk(37, Some("l")), None);
+        assert_eq!(map_macos_key_to_vk(0, None), None);
+    }
+
+    #[test]
+    fn macos_key_mapping_maps_special_keys_and_keypad_enter() {
+        assert_eq!(map_macos_key_to_vk(MAC_KEY_ESCAPE, None), Some(VK_ESCAPE));
+        assert_eq!(map_macos_key_to_vk(MAC_KEY_RETURN, None), Some(VK_RETURN));
+        assert_eq!(
+            map_macos_key_to_vk(MAC_KEY_KEYPAD_ENTER, None),
+            Some(VK_RETURN)
+        );
+        assert_eq!(map_macos_key_to_vk(MAC_KEY_BACKSPACE, None), Some(VK_BACK));
+        assert_eq!(map_macos_key_to_vk(MAC_KEY_LEFT, None), Some(VK_LEFT));
+        assert_eq!(map_macos_key_to_vk(MAC_KEY_UP, None), Some(VK_UP));
+        assert_eq!(map_macos_key_to_vk(MAC_KEY_RIGHT, None), Some(VK_RIGHT));
+        assert_eq!(map_macos_key_to_vk(MAC_KEY_DOWN, None), Some(VK_DOWN));
+    }
+
+    #[test]
+    fn macos_key_mapping_uses_characters_ignoring_modifiers_for_azerty_shortcuts() {
+        assert_eq!(map_macos_key_to_vk(46, Some(",")), Some(VK_OEM_COMMA));
+        assert_eq!(map_macos_key_to_vk(47, Some("/")), Some(VK_OEM_2));
+        assert_eq!(map_macos_key_to_vk(11, Some("B")), Some(VK_B));
+        assert_eq!(map_macos_key_to_vk(40, Some("k")), Some(VK_K));
+        assert_eq!(map_macos_key_to_vk(43, Some(";")), None);
+        assert_eq!(map_macos_key_to_vk(44, Some("=")), None);
+    }
 }
