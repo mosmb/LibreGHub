@@ -3,6 +3,8 @@
 use core_designsystem::{ColorToken, DesignTheme};
 use domain::{AppProfileRule, AutoSwitchConfig, LightingConfig, LightingEffect};
 
+use crate::human_color_name;
+
 /// View model for a single auto-switch rule row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoSwitchRuleView {
@@ -144,8 +146,10 @@ fn format_rule_summary(rule: &AppProfileRule) -> String {
 fn format_lighting_summary(lighting: LightingConfig) -> String {
     match lighting.effect {
         LightingEffect::Off => "RGB Off".to_string(),
-        LightingEffect::Static { color } => format!("RGB {color}"),
-        LightingEffect::Breathing { color, .. } => format!("RGB Breathing {color}"),
+        LightingEffect::Static { color } => format!("RGB {}", human_color_name(color)),
+        LightingEffect::Breathing { color, .. } => {
+            format!("RGB Breathing {}", human_color_name(color))
+        }
         LightingEffect::ColorCycle { .. } => "RGB Cycle".to_string(),
     }
 }

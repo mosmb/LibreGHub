@@ -80,6 +80,8 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_CHAR: u32 = 0x0102;
+const VK_CONTROL: i32 = 0x11;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
 const WM_MOUSEMOVE: u32 = 0x0200;
@@ -438,6 +440,7 @@ extern "system" {
     fn GetWindowLongPtrW(hwnd: Hwnd, n_index: i32) -> isize;
     fn LoadCursorW(h_instance: Hinstance, lp_cursor_name: *const u16) -> Hcursor;
     fn GetCursorPos(lp_point: *mut Point) -> Bool;
+    fn GetKeyState(n_virt_key: i32) -> i16;
     fn CreatePopupMenu() -> Hmenu;
     fn DestroyMenu(h_menu: Hmenu) -> Bool;
     fn AppendMenuW(
@@ -1973,8 +1976,25 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_KEYDOWN => {
-            let action = dispatch_event(state, ShellEvent::KeyDown { vk: w_param as u32 });
+            // SAFETY: queries current Control key state on the UI message thread.
+            let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+            let action = dispatch_event(
+                state,
+                ShellEvent::KeyDown {
+                    vk: w_param as u32,
+                    ctrl,
+                },
+            );
             execute_action(state, action);
+            0
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(w_param as u32) {
+                if ch >= ' ' && !ch.is_control() {
+                    let action = dispatch_event(state, ShellEvent::TextInput { ch });
+                    execute_action(state, action);
+                }
+            }
             0
         }
         WM_TIMER => {
@@ -2108,7 +2128,15 @@ unsafe extern "system" fn popover_wnd_proc(
             0
         }
         WM_KEYDOWN => {
-            let action = dispatch_event(state, ShellEvent::KeyDown { vk: w_param as u32 });
+            // SAFETY: queries current Control key state on the UI message thread.
+            let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+            let action = dispatch_event(
+                state,
+                ShellEvent::KeyDown {
+                    vk: w_param as u32,
+                    ctrl,
+                },
+            );
             execute_action(state, action);
             0
         }

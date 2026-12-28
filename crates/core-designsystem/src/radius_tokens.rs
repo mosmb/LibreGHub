@@ -1,35 +1,35 @@
 //! Corner radius tokens in logical pixels.
 
-/// Border radius tokens for Workbench Fluent 2 cards, controls, and pills.
+/// Border radius tokens for Nocturne cards, controls, and pills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RadiusTokens {
-    /// Titlebar window buttons, app mark, and TKL keycaps (`5 px`).
+    /// Keycap shortcut badges and compact keycaps (`6 px`).
     pub xs: u16,
-    /// Pills and titlebar action buttons (`6 px`).
+    /// Small action pills, tray quick chips, and macro step chips (`8 px`).
     pub sm: u16,
-    /// Segmented buttons, DPI numeric readouts, native selects, and swatches (`7 px`).
+    /// Filter/tab pills, search box, standard buttons, and color swatches (`10 px`).
     pub control: u16,
-    /// Slot tiles, DPI stage chips, key-value rows, buttons, and tray rows (`8 px`).
+    /// Quick action icon tiles, tray device cards, and toast notifications (`12 px`).
     pub md: u16,
-    /// Section cards, schematic frame, and selected rail tile (`10 px`).
+    /// Settings section cards, gear cards, Quick Find modal, and tray popover (`16 px`).
     pub card: u16,
-    /// Top-level window frame, System Tray popover, and import modal (`12 px`).
+    /// Hero Showcase card and G HUB import modal (`18 px`).
     pub lg: u16,
-    /// Full pill radius for slider tracks and status dots (`999 px`).
+    /// Full pill radius for primary CTA pills, segmented tracks, toggles, and sliders (`999 px`).
     pub pill: u16,
 }
 
 impl RadiusTokens {
-    /// Returns the Workbench default radius tokens.
+    /// Returns the Nocturne default radius tokens.
     #[must_use]
     pub const fn default_scale() -> Self {
         Self {
-            xs: 5,
-            sm: 6,
-            control: 7,
-            md: 8,
-            card: 10,
-            lg: 12,
+            xs: 6,
+            sm: 8,
+            control: 10,
+            md: 12,
+            card: 16,
+            lg: 18,
             pill: 999,
         }
     }

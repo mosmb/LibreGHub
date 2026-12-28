@@ -133,7 +133,10 @@ fn device_switching_and_tray_popover_render_cleanly() {
 
     controller.open_import_modal();
     assert!(controller.import_modal.is_some());
-    let _ = controller.handle_event(ShellEvent::KeyDown { vk: 0x1B });
+    let _ = controller.handle_event(ShellEvent::KeyDown {
+        vk: 0x1B,
+        ctrl: false,
+    });
     assert!(controller.import_modal.is_none());
 
     let action = controller.handle_event(ShellEvent::WindowClose);
@@ -2549,14 +2552,14 @@ fn tray_popover_status_label_uses_sans_font() {
         dpi_scale: 1.0,
     };
     let (frame, _) = app::workbench::renderer::render_tray_popover(&controller, 352, 310, metrics);
-    let mem = frame
+    let status = frame
         .texts
         .iter()
-        .find(|t| t.text == "Memory: 11.4 MB")
-        .expect("tray memory status pill");
+        .find(|t| t.text == "3 Ready")
+        .expect("tray ready status pill");
     assert!(
-        !mem.monospace,
-        "tray memory status pill must use sans font matching its width measurement"
+        !status.monospace,
+        "tray ready status pill must use sans font matching its width measurement"
     );
 }
 
@@ -2998,8 +3001,10 @@ fn headset_eq_renders_readable_labels_and_zero_db_thumb() {
     let r = frame.framebuffer.pixels[idx];
     let g = frame.framebuffer.pixels[idx + 1];
     let b = frame.framebuffer.pixels[idx + 2];
-    assert!(
-        b > 180 && g > 140 && r < 100,
-        "expected bright cyan EQ thumb at 0 dB center ({center_x},{center_y}), got rgb({r},{g},{b})"
+    let accent = core_designsystem::DesignTheme::dark_default().colors.accent;
+    assert_eq!(
+        (r, g, b),
+        (accent.r, accent.g, accent.b),
+        "expected Nocturne accent EQ thumb at 0 dB center ({center_x},{center_y}), got rgb({r},{g},{b})"
     );
 }

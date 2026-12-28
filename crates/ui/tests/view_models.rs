@@ -267,7 +267,6 @@ fn control_panel_handles_slots_dirty_revert_commit_and_failure() {
     assert_eq!(panel.commit_bar, CommitBarState::Synced);
     assert!(!panel.is_dirty);
     assert_eq!(panel.available_polling_rates().len(), 7);
-    assert!(panel.v2_notice.is_none());
 
     panel.select_slot(1).unwrap();
     assert_eq!(panel.active_slot, 1);
@@ -359,11 +358,6 @@ fn control_panel_rejects_high_speed_polling_without_capability_and_tracks_headse
         headset.commit_bar.status_message(None),
         "Direct USB HID write · no onboard flash memory"
     );
-    let notice = headset.v2_notice.as_ref().unwrap();
-    assert_eq!(notice.badge, "V2");
-    assert_eq!(notice.title, "Blue VO!CE & APO Mic FX · Planned for V2");
-    assert!(notice.body.contains("0x8310"));
-    assert!(notice.body.contains("0x1F20"));
 
     headset
         .set_sidetone(SidetoneLevel::new(50).unwrap())
@@ -481,9 +475,9 @@ fn tray_popover_maps_all_priority_devices_and_read_only_state() {
     ];
     let tray = TrayPopoverView::from_app_state_with_panels(&state, &panels, Some(14.2));
     assert_eq!(tray.title, "LibreGHub");
-    assert_eq!(tray.status_label, "Memory: 14.2 MB");
+    assert_eq!(tray.status_label, "3 Ready");
     assert_eq!(tray.status_color, theme.colors.success);
-    assert_eq!(tray.background_color, ColorToken::rgba(23, 27, 36, 240));
+    assert_eq!(tray.background_color, ColorToken::rgba(21, 27, 39, 245));
     assert_eq!(tray.rows.len(), 3);
 
     let mouse_row = &tray.rows[0];
@@ -500,6 +494,7 @@ fn tray_popover_maps_all_priority_devices_and_read_only_state() {
     let kb_row = &tray.rows[1];
     assert_eq!(kb_row.rgb_enabled, Some(true));
     assert_eq!(kb_row.rgb_brightness, Some(65));
+    assert_eq!(kb_row.lights_label.as_deref(), Some("Lights On · 65%"));
     assert_eq!(kb_row.rgb_toggle_label, Some("RGB Off"));
     assert_eq!(kb_row.status_color, theme.colors.danger);
 
@@ -512,14 +507,15 @@ fn tray_popover_maps_all_priority_devices_and_read_only_state() {
         .unwrap();
     let panels_off = [("g915-x-lightspeed-tkl", &kb_panel)];
     let tray_off = TrayPopoverView::from_app_state_with_panels(&state, &panels_off, None);
-    assert_eq!(tray_off.status_label, "HID++ OK");
+    assert_eq!(tray_off.status_label, "3 Ready");
     assert_eq!(tray_off.rows[1].rgb_enabled, Some(false));
+    assert_eq!(tray_off.rows[1].lights_label.as_deref(), Some("Lights Off"));
     assert_eq!(tray_off.rows[1].rgb_toggle_label, Some("RGB On"));
 
     state.devices[0].is_read_only = true;
     let locked_tray = TrayPopoverView::from_app_state(&state, Some(14.2));
     assert!(locked_tray.has_read_only_device);
-    assert_eq!(locked_tray.status_label, "Read-only");
+    assert_eq!(locked_tray.status_label, "Read-Only");
     assert_eq!(locked_tray.status_color, theme.colors.read_only);
     assert!(!locked_tray.rows[0].controls_enabled);
     assert_eq!(locked_tray.rows[0].battery_label.as_deref(), Some("84%"));
@@ -1086,7 +1082,7 @@ fn device_summary_and_tray_popover_fail_closed_and_guard_inputs() {
         Some(12.5),
     );
     assert!(tray.has_read_only_device);
-    assert_eq!(tray.status_label, "Read-only");
+    assert_eq!(tray.status_label, "Read-Only");
     assert_eq!(tray.status_color, theme.colors.read_only);
     assert!(tray.rows[0].is_read_only);
     assert!(!tray.rows[0].controls_enabled);
@@ -1130,9 +1126,10 @@ fn device_summary_and_tray_popover_fail_closed_and_guard_inputs() {
             &[("g915-x-lightspeed-tkl", &kb_panel)],
             Some(bad_ram),
         );
-        assert_eq!(t.status_label, "HID++ OK");
+        assert_eq!(t.status_label, "1 Ready");
         assert_eq!(t.rows[0].rgb_enabled, Some(true));
         assert_eq!(t.rows[0].rgb_brightness, Some(85));
+        assert_eq!(t.rows[0].lights_label.as_deref(), Some("Lights On · 85%"));
     }
 
     // All zones Off falls back to first zone brightness
@@ -1147,9 +1144,10 @@ fn device_summary_and_tray_popover_fail_closed_and_guard_inputs() {
         &[("g915-x-lightspeed-tkl", &kb_panel)],
         Some(0.0),
     );
-    assert_eq!(all_off.status_label, "Memory: 0.0 MB");
+    assert_eq!(all_off.status_label, "1 Ready");
     assert_eq!(all_off.rows[0].rgb_enabled, Some(false));
     assert_eq!(all_off.rows[0].rgb_brightness, Some(10));
+    assert_eq!(all_off.rows[0].lights_label.as_deref(), Some("Lights Off"));
 }
 
 #[test]
@@ -1188,7 +1186,7 @@ fn auto_switch_view_state_formats_status_colors_and_rule_summaries() {
                 LightingConfig::new(
                     0,
                     LightingEffect::Static {
-                        color: RgbColor::new(56, 189, 248),
+                        color: RgbColor::new(127, 212, 255),
                     },
                     80,
                 )
@@ -1212,7 +1210,7 @@ fn auto_switch_view_state_formats_status_colors_and_rule_summaries() {
                 LightingConfig::new(
                     1,
                     LightingEffect::Breathing {
-                        color: RgbColor::new(52, 211, 153),
+                        color: RgbColor::new(86, 230, 165),
                         period_ms: 2000,
                     },
                     65,
@@ -1270,10 +1268,15 @@ fn auto_switch_view_state_formats_status_colors_and_rule_summaries() {
     assert_eq!(active.rules[0].summary_label, "Slot 2 · 800 DPI · 2000 Hz");
     assert!(active.rules[0].is_active);
     assert_eq!(active.rules[0].badge_color, theme.colors.success);
-    assert_eq!(active.rules[1].summary_label, "1600×1200 DPI · RGB #38BDF8");
+    assert_eq!(
+        active.rules[1].summary_label,
+        "1600×1200 DPI · RGB Sky Blue"
+    );
+    assert!(!active.rules[1].summary_label.contains('#'));
     assert!(!active.rules[1].is_active);
     assert_eq!(active.rules[1].badge_color, theme.colors.accent);
-    assert_eq!(active.rules[2].summary_label, "RGB Breathing #34D399");
+    assert_eq!(active.rules[2].summary_label, "RGB Breathing Mint");
+    assert!(!active.rules[2].summary_label.contains('#'));
     assert_eq!(active.rules[3].summary_label, "RGB Cycle");
     assert_eq!(active.rules[4].summary_label, "RGB Off");
     assert!(!active.rules[4].is_active);

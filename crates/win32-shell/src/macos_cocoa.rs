@@ -85,8 +85,32 @@ const MACH_TASK_BASIC_INFO: u32 = 20;
 const MACH_TASK_BASIC_INFO_COUNT: u32 = 12;
 const KERN_SUCCESS: KernReturn = 0;
 
+const MAC_KEY_B: u16 = 11;
+const MAC_KEY_RETURN: u16 = 36;
+const MAC_KEY_K: u16 = 40;
+const MAC_KEY_COMMA: u16 = 43;
+const MAC_KEY_SLASH: u16 = 44;
+const MAC_KEY_BACKSPACE: u16 = 51;
 const MAC_KEY_ESCAPE: u16 = 53;
+const MAC_KEY_LEFT: u16 = 123;
+const MAC_KEY_RIGHT: u16 = 124;
+const MAC_KEY_DOWN: u16 = 125;
+const MAC_KEY_UP: u16 = 126;
+
+const VK_BACK: u32 = 0x08;
+const VK_RETURN: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
+const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
+const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
+const VK_B: u32 = 0x42;
+const VK_K: u32 = 0x4B;
+const VK_OEM_COMMA: u32 = 0xBC;
+const VK_OEM_2: u32 = 0xBF;
+
+const NS_EVENT_MODIFIER_FLAG_CONTROL: u64 = 1 << 18;
+const NS_EVENT_MODIFIER_FLAG_COMMAND: u64 = 1 << 20;
 
 const ANIMATION_INTERVAL: Duration = Duration::from_millis(50);
 const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -1322,13 +1346,51 @@ extern "C" fn view_scroll_wheel(this: Id, _cmd: Sel, event: Id) {
 }
 
 extern "C" fn view_key_down(_this: Id, _cmd: Sel, event: Id) {
-    let code = unsafe { msg_0_u16(event, sel("keyCode")) };
-    let vk = if code == MAC_KEY_ESCAPE {
-        VK_ESCAPE
-    } else {
-        u32::from(code)
+    let (code, flags) = unsafe {
+        (
+            msg_0_u16(event, sel("keyCode")),
+            msg_0_u64(event, sel("modifierFlags")),
+        )
     };
-    dispatch_event(ShellEvent::KeyDown { vk });
+    let ctrl = (flags & (NS_EVENT_MODIFIER_FLAG_CONTROL | NS_EVENT_MODIFIER_FLAG_COMMAND)) != 0;
+    let vk = match code {
+        MAC_KEY_ESCAPE => VK_ESCAPE,
+        MAC_KEY_RETURN => VK_RETURN,
+        MAC_KEY_BACKSPACE => VK_BACK,
+        MAC_KEY_LEFT => VK_LEFT,
+        MAC_KEY_UP => VK_UP,
+        MAC_KEY_RIGHT => VK_RIGHT,
+        MAC_KEY_DOWN => VK_DOWN,
+        MAC_KEY_B => VK_B,
+        MAC_KEY_K => VK_K,
+        MAC_KEY_COMMA => VK_OEM_COMMA,
+        MAC_KEY_SLASH => VK_OEM_2,
+        other => u32::from(other),
+    };
+    dispatch_event(ShellEvent::KeyDown { vk, ctrl });
+    if !ctrl {
+        let ch = unsafe {
+            let chars_ns = msg_0_id(event, sel("characters"));
+            if chars_ns.is_null() {
+                None
+            } else {
+                let utf8 = msg_0_cstr(chars_ns, sel("UTF8String"));
+                if utf8.is_null() {
+                    None
+                } else {
+                    CStr::from_ptr(utf8).to_str().ok().and_then(|s| {
+                        let c = s.chars().next()?;
+                        let codepoint = c as u32;
+                        (c >= ' ' && !c.is_control() && !(0xF700..=0xF8FF).contains(&codepoint))
+                            .then_some(c)
+                    })
+                }
+            }
+        };
+        if let Some(ch) = ch {
+            dispatch_event(ShellEvent::TextInput { ch });
+        }
+    }
 }
 
 extern "C" fn window_should_close(_this: Id, _cmd: Sel, _sender: Id) -> Bool {

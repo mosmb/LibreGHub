@@ -119,10 +119,12 @@ impl XidAllocator {
 /// Decoded subset of X11 core events handled by the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum X11Event {
-    /// Key pressed (`keycode` detail byte).
+    /// Key pressed (`keycode` detail byte and modifier mask).
     KeyPress {
         /// Hardware/X11 keycode (Escape is commonly `9` on Xorg/evdev).
         keycode: u8,
+        /// X11 modifier state bitmask (`0x01` = Shift, `0x04` = Control).
+        state: u16,
     },
     /// Pointer button pressed (`1` = left, `4` = wheel up, `5` = wheel down).
     ButtonPress {
@@ -744,7 +746,10 @@ pub fn encode_put_image_chunks(
 pub fn decode_event(packet: &[u8; 32]) -> X11Event {
     let code = packet[0] & 0x7F;
     match code {
-        2 => X11Event::KeyPress { keycode: packet[1] },
+        2 => X11Event::KeyPress {
+            keycode: packet[1],
+            state: u16::from_le_bytes([packet[28], packet[29]]),
+        },
         4 => X11Event::ButtonPress {
             button: packet[1],
             x: i16::from_le_bytes([packet[24], packet[25]]),
@@ -775,13 +780,112 @@ pub fn decode_event(packet: &[u8; 32]) -> X11Event {
     }
 }
 
+const X11_KEY_ESCAPE: u8 = 9;
+const X11_KEY_BACKSPACE: u8 = 22;
+const X11_KEY_RETURN: u8 = 36;
+const X11_KEY_K: u8 = 45;
+const X11_KEY_B: u8 = 56;
+const X11_KEY_COMMA: u8 = 59;
+const X11_KEY_SLASH: u8 = 61;
+const X11_KEY_UP: u8 = 111;
+const X11_KEY_LEFT: u8 = 113;
+const X11_KEY_RIGHT: u8 = 114;
+const X11_KEY_DOWN: u8 = 116;
+
+const VK_BACK: u32 = 0x08;
+const VK_RETURN: u32 = 0x0D;
+const VK_ESCAPE: u32 = 0x1B;
+const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
+const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
+const VK_B: u32 = 0x42;
+const VK_K: u32 = 0x4B;
+const VK_OEM_COMMA: u32 = 0xBC;
+const VK_OEM_2: u32 = 0xBF;
+
+const X11_STATE_SHIFT_MASK: u16 = 0x0001;
+const X11_STATE_CONTROL_MASK: u16 = 0x0004;
+
 /// Maps common X11 evdev keycodes to Win32 virtual-key codes used by `ShellEvent::KeyDown`.
 #[must_use]
 pub fn x11_keycode_to_vk(keycode: u8) -> u32 {
     match keycode {
-        9 => 0x1B, // Escape -> VK_ESCAPE
+        X11_KEY_ESCAPE => VK_ESCAPE,
+        X11_KEY_BACKSPACE => VK_BACK,
+        X11_KEY_RETURN => VK_RETURN,
+        X11_KEY_K => VK_K,
+        X11_KEY_B => VK_B,
+        X11_KEY_COMMA => VK_OEM_COMMA,
+        X11_KEY_SLASH => VK_OEM_2,
+        X11_KEY_UP => VK_UP,
+        X11_KEY_LEFT => VK_LEFT,
+        X11_KEY_RIGHT => VK_RIGHT,
+        X11_KEY_DOWN => VK_DOWN,
         _ => u32::from(keycode),
     }
+}
+
+/// Maps printable US-layout X11 evdev keycodes to characters when Control is not held.
+#[must_use]
+pub fn x11_key_to_text(keycode: u8, state: u16) -> Option<char> {
+    if (state & X11_STATE_CONTROL_MASK) != 0 {
+        return None;
+    }
+    let shift = (state & X11_STATE_SHIFT_MASK) != 0;
+    let pick = |lo: char, hi: char| if shift { hi } else { lo };
+    let ch = match keycode {
+        10 => pick('1', '!'),
+        11 => pick('2', '@'),
+        12 => pick('3', '#'),
+        13 => pick('4', '$'),
+        14 => pick('5', '%'),
+        15 => pick('6', '^'),
+        16 => pick('7', '&'),
+        17 => pick('8', '*'),
+        18 => pick('9', '('),
+        19 => pick('0', ')'),
+        20 => pick('-', '_'),
+        21 => pick('=', '+'),
+        24 => pick('q', 'Q'),
+        25 => pick('w', 'W'),
+        26 => pick('e', 'E'),
+        27 => pick('r', 'R'),
+        28 => pick('t', 'T'),
+        29 => pick('y', 'Y'),
+        30 => pick('u', 'U'),
+        31 => pick('i', 'I'),
+        32 => pick('o', 'O'),
+        33 => pick('p', 'P'),
+        34 => pick('[', '{'),
+        35 => pick(']', '}'),
+        38 => pick('a', 'A'),
+        39 => pick('s', 'S'),
+        40 => pick('d', 'D'),
+        41 => pick('f', 'F'),
+        42 => pick('g', 'G'),
+        43 => pick('h', 'H'),
+        44 => pick('j', 'J'),
+        45 => pick('k', 'K'),
+        46 => pick('l', 'L'),
+        47 => pick(';', ':'),
+        48 => pick('\'', '"'),
+        49 => pick('`', '~'),
+        51 => pick('\\', '|'),
+        52 => pick('z', 'Z'),
+        53 => pick('x', 'X'),
+        54 => pick('c', 'C'),
+        55 => pick('v', 'V'),
+        56 => pick('b', 'B'),
+        57 => pick('n', 'N'),
+        58 => pick('m', 'M'),
+        59 => pick(',', '<'),
+        60 => pick('.', '>'),
+        61 => pick('/', '?'),
+        65 => ' ',
+        _ => return None,
+    };
+    Some(ch)
 }
 
 /// Decoded X11 server-to-client framed message extracted from a persistent receive buffer.
@@ -1375,9 +1479,10 @@ mod runtime {
         pack_bgra_cropped, parse_display, parse_hyprland_active_window_json,
         parse_proc_statm_rss_mb, parse_proc_status_vmrss_mb, parse_setup_reply_body,
         parse_sway_tree_focused_app, parse_xauthority, pop_matching_reply, read_sway_ipc_reply,
-        select_mit_magic_cookie, try_take_packet, x11_keycode_to_vk, DisplayTarget, X11Event,
-        X11Packet, X11Reply, X11SetupInfo, XidAllocator, ATOM_ATOM, ATOM_CARDINAL, ATOM_STRING,
-        ATOM_WINDOW, ATOM_WM_NAME, MAX_SWAY_TREE_BYTES,
+        select_mit_magic_cookie, try_take_packet, x11_key_to_text, x11_keycode_to_vk,
+        DisplayTarget, X11Event, X11Packet, X11Reply, X11SetupInfo, XidAllocator, ATOM_ATOM,
+        ATOM_CARDINAL, ATOM_STRING, ATOM_WINDOW, ATOM_WM_NAME, MAX_SWAY_TREE_BYTES,
+        X11_STATE_CONTROL_MASK,
     };
     use crate::text_raster::rasterize_text_commands;
     use crate::tray_badge::normalize_process_basename;
@@ -2010,9 +2115,39 @@ mod runtime {
                         x: f32::from(x.max(0)),
                         y: f32::from(y.max(0)),
                     }),
-                    X11Event::KeyPress { keycode } => Some(ShellEvent::KeyDown {
-                        vk: x11_keycode_to_vk(keycode),
-                    }),
+                    X11Event::KeyPress { keycode, state } => {
+                        let ctrl = (state & X11_STATE_CONTROL_MASK) != 0;
+                        let key_action = callbacks.handle_event(ShellEvent::KeyDown {
+                            vk: x11_keycode_to_vk(keycode),
+                            ctrl,
+                        });
+                        if apply_action(
+                            key_action,
+                            &mut conn,
+                            wid,
+                            &mut window_mapped,
+                            &mut needs_redraw,
+                            &config.app_title,
+                            callbacks,
+                        )? {
+                            break 'main;
+                        }
+                        if let Some(ch) = x11_key_to_text(keycode, state) {
+                            let text_action = callbacks.handle_event(ShellEvent::TextInput { ch });
+                            if apply_action(
+                                text_action,
+                                &mut conn,
+                                wid,
+                                &mut window_mapped,
+                                &mut needs_redraw,
+                                &config.app_title,
+                                callbacks,
+                            )? {
+                                break 'main;
+                            }
+                        }
+                        None
+                    }
                     X11Event::ClientMessage {
                         msg_type,
                         format: 32,

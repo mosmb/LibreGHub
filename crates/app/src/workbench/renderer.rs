@@ -1037,19 +1037,6 @@ fn draw_device_workspace(
                 );
                 cy += 10.0 * scale;
             }
-            if let Some(notice) = &device.panel.v2_notice {
-                cy = draw_v2_notice_card(
-                    canvas,
-                    cx,
-                    cy,
-                    cw,
-                    scale,
-                    theme,
-                    &notice.badge,
-                    &notice.title,
-                    &notice.body,
-                );
-            }
         }
     }
     cy += 12.0 * scale;
@@ -1141,10 +1128,6 @@ fn auto_power_off_card_h(scale: f32) -> f32 {
     74.0 * scale
 }
 
-fn v2_notice_card_h(scale: f32) -> f32 {
-    84.0 * scale
-}
-
 fn automation_card_h(controller: &WorkbenchController, scale: f32) -> f32 {
     let visible_rules = controller.auto_switch_view_state().rules.len().min(4);
     let row_h = 30.0 * scale;
@@ -1187,9 +1170,6 @@ fn controls_content_height(
             }
             if device.panel.supports_auto_power_off {
                 h += auto_power_off_card_h(scale) + 10.0 * scale;
-            }
-            if device.panel.v2_notice.is_some() {
-                h += v2_notice_card_h(scale);
             }
         }
     }
@@ -3443,89 +3423,6 @@ fn draw_toggle_pill(
         TextAlign::Center,
         false,
     );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_v2_notice_card(
-    canvas: &mut Canvas,
-    x: f32,
-    y: f32,
-    w: f32,
-    scale: f32,
-    theme: &DesignTheme,
-    badge: &str,
-    title: &str,
-    body: &str,
-) -> f32 {
-    let card_h = v2_notice_card_h(scale);
-    let card = ShellRect::new(x, y, w, card_h);
-    canvas.fill_rounded_rect(card, 9.0 * scale, ShellColor::rgba(255, 255, 255, 7));
-    canvas.stroke_dashed_rounded_rect(
-        card,
-        9.0 * scale,
-        1.0,
-        5.0 * scale,
-        4.0 * scale,
-        ShellColor::rgba(255, 255, 255, 46),
-    );
-    let badge_rect = ShellRect::new(
-        x + 12.0 * scale,
-        y + 11.0 * scale,
-        30.0 * scale,
-        20.0 * scale,
-    );
-    canvas.fill_rounded_rect(
-        badge_rect,
-        4.0 * scale,
-        to_shell_color(theme.colors.accent_bg),
-    );
-    canvas.stroke_rounded_rect(
-        badge_rect,
-        4.0 * scale,
-        1.0,
-        to_shell_color(theme.colors.accent_border),
-    );
-    canvas.draw_text(
-        badge_rect,
-        badge,
-        12.0 * scale,
-        600,
-        false,
-        to_shell_color(theme.colors.accent),
-        TextAlign::Center,
-        false,
-    );
-    canvas.draw_text(
-        ShellRect::new(
-            badge_rect.right() + 8.0 * scale,
-            y + 10.0 * scale,
-            w - 62.0 * scale,
-            22.0 * scale,
-        ),
-        title,
-        13.5 * scale,
-        600,
-        false,
-        to_shell_color(theme.colors.text_primary),
-        TextAlign::Left,
-        false,
-    );
-    canvas.draw_text(
-        ShellRect::new(
-            x + 12.0 * scale,
-            y + 36.0 * scale,
-            w - 24.0 * scale,
-            44.0 * scale,
-        ),
-        body,
-        12.0 * scale,
-        400,
-        false,
-        to_shell_color(theme.colors.text_secondary),
-        TextAlign::Left,
-        true,
-    );
-    card.bottom()
 }
 
 fn draw_commit_bar(

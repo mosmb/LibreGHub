@@ -7,7 +7,7 @@ pub struct TextStyle {
     pub size_px: u16,
     /// Line height in pixels.
     pub line_height_px: u16,
-    /// Numeric font weight (`400`, `500`, `600`, `700`).
+    /// Numeric font weight (`500`, `600`, `700`, `800`).
     pub weight: u16,
     /// Whether the style prefers a monospace typeface.
     pub monospace: bool,
@@ -15,22 +15,24 @@ pub struct TextStyle {
     pub tabular_nums: bool,
 }
 
-/// Complete Workbench typography scale for LibreGHub.
+/// Complete Nocturne typography scale for LibreGHub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypographyTokens {
-    /// Modal headline or empty-state title (`20 / 28 / 600`).
-    pub display: TextStyle,
-    /// Selected device header title (`16 / 22 / 600`).
+    /// Home Hero active device title (`30 / 34 / 800`).
+    pub hero_title: TextStyle,
+    /// Top bar screen title (`25 / 30 / 800`).
+    pub page_title: TextStyle,
+    /// Home shelf headings and section headers (`17 / 22 / 800`).
     pub heading: TextStyle,
-    /// Section card title (`14 / 20 / 600`).
+    /// Settings row titles, gear card names, and profile slot names (`15 / 20 / 700`).
     pub title: TextStyle,
-    /// Primary body copy and labels (`13 / 19 / 400`).
+    /// Row descriptions, secondary metadata, and body copy (`13 / 18 / 500`).
     pub body: TextStyle,
-    /// Pills, rail heading, slot index, and helper captions (`11 / 15 / 600`).
+    /// Uppercase section kickers, pill badges, and captions (`12 / 16 / 700`).
     pub label: TextStyle,
-    /// Hex feature IDs, intervals, backup filenames, and paths (`12 / 17 / 500`).
+    /// Top bar subtitle, spec pills, bottom status bar, paths, and keycaps (`12 / 16 / 600`).
     pub mono: TextStyle,
-    /// Live slider numeric readout boxes (`14 / 20 / 700`).
+    /// Right-aligned live slider numeric readouts (`15 / 20 / 800`).
     pub numeric_readout: TextStyle,
 }
 
@@ -41,56 +43,63 @@ impl TypographyTokens {
     /// Monospace font family stack for numeric readouts and identifiers.
     pub const MONO_FONT_FAMILY: &'static str = "Cascadia Code, Consolas, monospace";
 
-    /// Returns the Workbench default typography tokens.
+    /// Returns the Nocturne default typography tokens.
     #[must_use]
     pub const fn default_scale() -> Self {
         Self {
-            display: TextStyle {
-                size_px: 20,
-                line_height_px: 28,
-                weight: 600,
+            hero_title: TextStyle {
+                size_px: 30,
+                line_height_px: 34,
+                weight: 800,
+                monospace: false,
+                tabular_nums: false,
+            },
+            page_title: TextStyle {
+                size_px: 25,
+                line_height_px: 30,
+                weight: 800,
                 monospace: false,
                 tabular_nums: false,
             },
             heading: TextStyle {
-                size_px: 16,
+                size_px: 17,
                 line_height_px: 22,
-                weight: 600,
+                weight: 800,
                 monospace: false,
                 tabular_nums: false,
             },
             title: TextStyle {
-                size_px: 14,
+                size_px: 15,
                 line_height_px: 20,
-                weight: 600,
+                weight: 700,
                 monospace: false,
                 tabular_nums: false,
             },
             body: TextStyle {
                 size_px: 13,
-                line_height_px: 19,
-                weight: 400,
+                line_height_px: 18,
+                weight: 500,
                 monospace: false,
                 tabular_nums: false,
             },
             label: TextStyle {
-                size_px: 11,
-                line_height_px: 15,
-                weight: 600,
+                size_px: 12,
+                line_height_px: 16,
+                weight: 700,
                 monospace: false,
                 tabular_nums: false,
             },
             mono: TextStyle {
                 size_px: 12,
-                line_height_px: 17,
-                weight: 500,
+                line_height_px: 16,
+                weight: 600,
                 monospace: true,
                 tabular_nums: true,
             },
             numeric_readout: TextStyle {
-                size_px: 14,
+                size_px: 15,
                 line_height_px: 20,
-                weight: 700,
+                weight: 800,
                 monospace: true,
                 tabular_nums: true,
             },
