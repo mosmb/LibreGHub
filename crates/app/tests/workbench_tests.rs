@@ -2318,6 +2318,7 @@ fn titlebar_header_and_buttons_fit_windows_font_widths_across_dpi_scales() {
 
         let mut kb = WorkbenchController::new_mock();
         kb.select_device("g915-x-lightspeed-tkl");
+        kb.controls_scroll_y = 320.0;
         let (kb_frame, _) = app::workbench::renderer::render_main_window(&kb, w, h, metrics);
         for label in [
             "SYNC ALL RGB",
@@ -2342,6 +2343,70 @@ fn titlebar_header_and_buttons_fit_windows_font_widths_across_dpi_scales() {
                 needed
             );
         }
+        for preset in app::workbench::layout::ButtonActionPreset::KEY_PRESETS {
+            let label = preset.short_label();
+            let cmd = kb_frame
+                .texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("scale={scale} missing keyboard preset {label:?}"));
+            let needed =
+                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace)
+                    + 4.0 * scale;
+            assert!(
+                cmd.rect.w >= needed,
+                "scale={scale} kb preset={label:?} rect.w={:.1} < needed={:.1}",
+                cmd.rect.w,
+                needed
+            );
+        }
+
+        let mut mouse_macro = WorkbenchController::new_mock();
+        for _ in 0..12 {
+            let _ = mouse_macro.devices[0]
+                .panel
+                .add_macro_step(domain::MacroStep::DelayMs(50));
+        }
+        let (macro_frame, macro_hits) =
+            app::workbench::renderer::render_main_window(&mouse_macro, w, h, metrics);
+        let macro_lbl = "MACRO (12 steps)";
+        let macro_cmd = macro_frame
+            .texts
+            .iter()
+            .find(|t| t.text == macro_lbl)
+            .unwrap_or_else(|| panic!("scale={scale} missing {macro_lbl:?}"));
+        assert!(
+            !macro_cmd.monospace,
+            "scale={scale} {macro_lbl:?} must use proportional UI font"
+        );
+        let macro_needed = independent_windows_text_width_bound(
+            &macro_cmd.text,
+            macro_cmd.size_px,
+            macro_cmd.monospace,
+        ) + 6.0 * scale;
+        assert!(
+            macro_cmd.rect.w >= macro_needed,
+            "scale={scale} {macro_lbl:?} rect.w={:.1} < needed={:.1}",
+            macro_cmd.rect.w,
+            macro_needed
+        );
+        let first_macro_btn = macro_hits
+            .iter()
+            .find(|hit| {
+                matches!(
+                    hit.target,
+                    app::workbench::layout::HitTarget::AddMacroStep(domain::MacroStep::KeyDown(
+                        0x04
+                    ))
+                )
+            })
+            .unwrap_or_else(|| panic!("scale={scale} missing +A macro button hit region"));
+        assert!(
+            macro_cmd.rect.right() <= first_macro_btn.rect.x,
+            "scale={scale} {macro_lbl:?} overlaps +A button ({:.1} > {:.1})",
+            macro_cmd.rect.right(),
+            first_macro_btn.rect.x
+        );
 
         let mut hs = WorkbenchController::new_mock();
         hs.select_device("g-pro-x-headset");
@@ -2418,6 +2483,27 @@ fn mouse_preset_pills_fit_at_default_and_wide_resolutions() {
             assert!(
                 cmd.rect.w >= needed,
                 "{w}x{h} preset={label:?} rect.w={:.1} < needed={:.1}",
+                cmd.rect.w,
+                needed
+            );
+        }
+
+        let mut kb = WorkbenchController::new_mock();
+        kb.select_device("g915-x-lightspeed-tkl");
+        kb.controls_scroll_y = 360.0;
+        let (kb_frame, _) = app::workbench::renderer::render_main_window(&kb, w, h, metrics);
+        for preset in app::workbench::layout::ButtonActionPreset::KEY_PRESETS {
+            let label = preset.short_label();
+            let cmd = kb_frame
+                .texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("{w}x{h} missing keyboard preset {label:?}"));
+            let needed =
+                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace) + 6.0;
+            assert!(
+                cmd.rect.w >= needed,
+                "{w}x{h} kb preset={label:?} rect.w={:.1} < needed={:.1}",
                 cmd.rect.w,
                 needed
             );

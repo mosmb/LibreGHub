@@ -1126,7 +1126,7 @@ fn keyboard_controls_card_h(device: &ManagedDevice, scale: f32) -> f32 {
 }
 
 fn key_remap_card_h(scale: f32) -> f32 {
-    116.0 * scale
+    146.0 * scale
 }
 
 fn sidetone_card_h(scale: f32) -> f32 {
@@ -1991,13 +1991,14 @@ fn draw_button_mapping_card(
 
     let my = y + 144.0 * scale;
     let mh = 26.0 * scale;
-    let mlabel_w = 108.0 * scale;
+    let macro_label = format!("MACRO ({} steps)", device.panel.macro_steps.len());
+    let mlabel_w = measure_native_text_width(&macro_label, 12.0 * scale, false) + 8.0 * scale;
     canvas.draw_text(
         ShellRect::new(x + 14.0 * scale, my, mlabel_w, mh),
-        format!("MACRO ({} steps)", device.panel.macro_steps.len()),
+        macro_label,
         12.0 * scale,
         600,
-        true,
+        false,
         to_shell_color(theme.colors.text_tertiary),
         TextAlign::Left,
         false,
@@ -2649,28 +2650,36 @@ fn draw_key_remap_card(
     hits.push(HitRegion::new(combo, HitTarget::CycleKeyAction, enabled));
 
     let presets = &ButtonActionPreset::KEY_PRESETS;
-    let pgap = 4.0 * scale;
-    let py = y + 80.0 * scale;
+    let pgap = 5.0 * scale;
     let ph = 24.0 * scale;
-    let pw =
-        ((w - 28.0 * scale - pgap * (presets.len() as f32 - 1.0)) / presets.len() as f32).max(30.0);
-    for (i, &preset) in presets.iter().enumerate() {
-        let pr = ShellRect::new(x + 14.0 * scale + i as f32 * (pw + pgap), py, pw, ph);
-        let active = action == Some(&preset.to_action());
-        draw_mini_pill(
-            canvas,
-            pr,
-            preset.short_label(),
-            active,
-            enabled,
-            scale,
-            theme,
-        );
-        hits.push(HitRegion::new(
-            pr,
-            HitTarget::SelectKeyActionPreset(preset),
-            enabled,
-        ));
+    let inner_w = w - 28.0 * scale;
+    let row_split = 5usize;
+    for (row_idx, row_slice) in [&presets[..row_split], &presets[row_split..]]
+        .into_iter()
+        .enumerate()
+    {
+        let py = y + (80.0 + row_idx as f32 * 30.0) * scale;
+        let pw = ((inner_w - pgap * (row_slice.len().saturating_sub(1) as f32))
+            / row_slice.len() as f32)
+            .max(36.0 * scale);
+        for (i, &preset) in row_slice.iter().enumerate() {
+            let pr = ShellRect::new(x + 14.0 * scale + i as f32 * (pw + pgap), py, pw, ph);
+            let active = action == Some(&preset.to_action());
+            draw_mini_pill(
+                canvas,
+                pr,
+                preset.short_label(),
+                active,
+                enabled,
+                scale,
+                theme,
+            );
+            hits.push(HitRegion::new(
+                pr,
+                HitTarget::SelectKeyActionPreset(preset),
+                enabled,
+            ));
+        }
     }
     card.bottom()
 }
