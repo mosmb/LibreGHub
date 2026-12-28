@@ -1,14 +1,14 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
-# Prior v0.6.0 SHA-256 retained until the v0.6.1 release SHA256SUMS.txt is tagged.
+# SHA-256 verified against the v0.7.0 release SHA256SUMS.txt.
 PackageIdentifier: mosmb.LibreGHub
-PackageVersion: 0.6.1
+PackageVersion: 0.7.0
 InstallerType: portable
 Scope: user
 Commands:
   - libreghub
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/mosmb/LibreGHub/releases/download/v0.6.1/libreghub.exe
-    InstallerSha256: "9BBD7CBE8C7A04C3BC9D22EC608E02F3D5D1CA4BA31E999AC701E01A2CD5EA7A"
+    InstallerUrl: https://github.com/mosmb/LibreGHub/releases/download/v0.7.0/libreghub.exe
+    InstallerSha256: "01765E762711663DCCDBF6C4A8906B23F336B25889EEF193B8696F5576466234"
 ManifestType: installer
 ManifestVersion: 1.6.0

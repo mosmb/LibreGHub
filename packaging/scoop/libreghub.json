@@ -1,19 +1,19 @@
 {
-    "version": "0.6.1",
+    "version": "0.7.0",
     "description": "Native Rust open-source replacement for Logitech G HUB over USB HID++ 2.0 (local-first, zero telemetry, no firmware flashing).",
     "homepage": "https://github.com/mosmb/LibreGHub",
     "license": "MIT",
     "architecture": {
         "64bit": {
             "url": [
-                "https://github.com/mosmb/LibreGHub/releases/download/v0.6.1/libreghub.exe",
-                "https://github.com/mosmb/LibreGHub/releases/download/v0.6.1/libreghub-cli.exe",
-                "https://github.com/mosmb/LibreGHub/releases/download/v0.6.1/libreghub-probe.exe"
+                "https://github.com/mosmb/LibreGHub/releases/download/v0.7.0/libreghub.exe",
+                "https://github.com/mosmb/LibreGHub/releases/download/v0.7.0/libreghub-cli.exe",
+                "https://github.com/mosmb/LibreGHub/releases/download/v0.7.0/libreghub-probe.exe"
             ],
             "hash": [
-                "9bbd7cbe8c7a04c3bc9d22ec608e02f3d5d1ca4ba31e999ac701e01a2cd5ea7a",
-                "bae4062b86af58526ee53ae00d1e755e9c196468622fd0938ba8dd5bc6b905b9",
-                "103d194863b2d073fff9cfaed22888c6a01af69f21813545dc792d8591302d6e"
+                "01765e762711663dccdbf6c4a8906b23f336b25889eef193b8696f5576466234",
+                "c2da30c13a840ffd29aa2a1837ae775081b928fa737a091b85d1b91d0370ba0c",
+                "7835143d51d1171b470a44fbc14face0a740732feb155fb8e64febf7ec28093a"
             ]
         }
     },

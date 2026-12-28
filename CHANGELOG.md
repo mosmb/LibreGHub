@@ -4,7 +4,33 @@ All notable changes to LibreGHub will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Pre-V1 releases are published on GitHub Releases (`v0.1.0` through `v0.6.1`).
+Pre-V1 releases are published on GitHub Releases (`v0.1.0` through `v0.7.0`).
+
+## [0.7.0] - 2026-12-28
+
+### Added
+
+- **Nocturne UI v2 redesign (PR #35, PR #36):**
+  - OpenNOW-inspired Nocturne dark design system in `crates/core-designsystem` with updated `ColorPalette::dark()`, `RadiusTokens`, `TypographyTokens` (`>= 12 px` primary scale), `LIGHTSYNC_SWATCH_NAMES`, `TRAY_SURFACE_ALPHA = 245`, and WCAG contrast assertions.
+  - Collapsible left icon rail (`72 px` / `224 px`), `64 px` top bar with search pill, `40 px` bottom status bar, `1320 px` content cap, and `960 px` TKL aspect lock.
+  - Hero Home showcase with 3-column connected gear shelf, Quick Actions, and empty state.
+  - Tabbed Mouse, Keyboard, and Headset Studios with dynamic 5-band and 10-band vertical Hardware EQ sliders, Paint Keys, Game Mode strikethrough, Fn inversion, collapsible Advanced Sensor controls, and Profiles management.
+  - OpenNOW-inspired Automation and Settings views with a collapsed `Hardware Diagnostics` drawer wired to real anonymized bug report export.
+  - Global Quick Find overlay (`/` and `Ctrl+K`) with multi-token filtering and keyboard navigation, plus `Ctrl+B` sidebar toggle and `Ctrl+,` Settings shortcut.
+  - Floating pending-changes bar with commit/revert actions and saved toast confirmation on writable onboard commits.
+  - Updated read-only G HUB `settings.db` Import modal with `Browse...` file picker and background text scrim.
+  - Nocturne System Tray popover with explicit keyboard lights toggle switch (`Lights On` / `Lights Off`) and device readiness badges.
+  - Expanded `--render-preview` to generate 15 Nocturne PNG previews across `1280x800`, `1920x1080`, 10-band EQ, Quick Find, Import modal, Tray, Read-Only, and Empty states.
+- **Cross-platform keyboard & text input (PR #35):**
+  - Extended `ShellEvent::KeyDown` with `ctrl: bool` and added `ShellEvent::TextInput { ch }` across Windows (`win32_gui.rs`), macOS (`macos_cocoa.rs`), and Linux (`linux_x11.rs`) with AZERTY/AltGr-safe handling and zero raw keycode VK collisions.
+
+### Removed
+
+- Removed all V2/placeholder scope notices (`V2ScopeNotice`, `ControlPanelState::v2_notice`, and V2 mock import warnings) and replaced primary-UI hex jargon with human-readable LIGHTSYNC color names.
+
+### Changed
+
+- Workspace version bumped from `0.6.1` to `0.7.0` across `Cargo.toml`, `Cargo.lock`, `scripts/pr-check.sh`, packaging manifests/installers, and top-level status docs.
 
 ## [0.6.1] - 2026-12-28
 
