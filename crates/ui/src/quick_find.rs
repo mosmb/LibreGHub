@@ -218,7 +218,11 @@ impl QuickFindState {
     /// Returns the currently highlighted item inside [`Self::filtered_items`].
     #[must_use]
     pub fn selected_item(&self) -> Option<&QuickFindItem> {
-        self.filtered_items().get(self.selected_index).copied()
+        let items = self.filtered_items();
+        if items.is_empty() {
+            return None;
+        }
+        items.get(self.selected_index.min(items.len() - 1)).copied()
     }
 
     /// Moves [`Self::selected_index`] by `delta`, clamped to the filtered result bounds.
@@ -325,13 +329,25 @@ fn build_tab_item(
             };
             (title, kw)
         }
-        StudioTab::HeadsetPower => (
-            "Headset Auto Sleep & Power",
-            vec!["power", "sleep", "auto off", "auto sleep", "battery"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-        ),
+        StudioTab::HeadsetPower => {
+            if panel.is_some_and(|p| p.supports_auto_power_off) {
+                (
+                    "Headset Auto Sleep & Power",
+                    vec!["power", "sleep", "auto off", "auto sleep", "battery"]
+                        .into_iter()
+                        .map(String::from)
+                        .collect(),
+                )
+            } else {
+                (
+                    "Headset Power & Battery",
+                    vec!["power", "battery"]
+                        .into_iter()
+                        .map(String::from)
+                        .collect(),
+                )
+            }
+        }
         StudioTab::Profiles => (
             "Restore Backup & Export JSON",
             vec![

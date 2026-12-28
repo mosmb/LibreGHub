@@ -468,17 +468,26 @@ fn linux_x11_wire_codec_round_trip_and_put_image_chunking() {
             state: 0x0004,
         }
     );
-    assert_eq!(x11_keycode_to_vk(9), 0x1B);
-    assert_eq!(x11_keycode_to_vk(22), 0x08);
-    assert_eq!(x11_keycode_to_vk(36), 0x0D);
-    assert_eq!(x11_keycode_to_vk(45), 0x4B);
-    assert_eq!(x11_keycode_to_vk(56), 0x42);
-    assert_eq!(x11_keycode_to_vk(59), 0xBC);
-    assert_eq!(x11_keycode_to_vk(61), 0xBF);
-    assert_eq!(x11_keycode_to_vk(111), 0x26);
-    assert_eq!(x11_keycode_to_vk(113), 0x25);
-    assert_eq!(x11_keycode_to_vk(114), 0x27);
-    assert_eq!(x11_keycode_to_vk(116), 0x28);
+    assert_eq!(x11_keycode_to_vk(9), Some(0x1B));
+    assert_eq!(x11_keycode_to_vk(22), Some(0x08));
+    assert_eq!(x11_keycode_to_vk(36), Some(0x0D));
+    assert_eq!(x11_keycode_to_vk(104), Some(0x0D));
+    assert_eq!(x11_keycode_to_vk(45), Some(0x4B));
+    assert_eq!(x11_keycode_to_vk(56), Some(0x42));
+    assert_eq!(x11_keycode_to_vk(59), Some(0xBC));
+    assert_eq!(x11_keycode_to_vk(61), Some(0xBF));
+    assert_eq!(x11_keycode_to_vk(111), Some(0x26));
+    assert_eq!(x11_keycode_to_vk(113), Some(0x25));
+    assert_eq!(x11_keycode_to_vk(114), Some(0x27));
+    assert_eq!(x11_keycode_to_vk(116), Some(0x28));
+    assert_eq!(x11_keycode_to_vk(13), None);
+    assert_eq!(x11_keycode_to_vk(27), None);
+    assert_eq!(x11_keycode_to_vk(37), None);
+    assert_eq!(x11_keycode_to_vk(38), None);
+    assert_eq!(x11_keycode_to_vk(39), None);
+    assert_eq!(x11_keycode_to_vk(40), None);
+    assert_eq!(x11_keycode_to_vk(66), None);
+    assert_eq!(x11_keycode_to_vk(75), None);
     assert_eq!(win32_shell::linux_x11::x11_key_to_text(61, 0), Some('/'));
     assert_eq!(win32_shell::linux_x11::x11_key_to_text(45, 0), Some('k'));
     assert_eq!(
@@ -486,6 +495,8 @@ fn linux_x11_wire_codec_round_trip_and_put_image_chunking() {
         Some('K')
     );
     assert_eq!(win32_shell::linux_x11::x11_key_to_text(45, 0x0004), None);
+    assert_eq!(win32_shell::linux_x11::x11_key_to_text(45, 0x0008), None);
+    assert_eq!(win32_shell::linux_x11::x11_key_to_text(45, 0x0040), None);
 
     let mut bp = [0u8; 32];
     bp[0] = 4;

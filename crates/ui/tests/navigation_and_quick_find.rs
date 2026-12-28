@@ -2,8 +2,8 @@
 
 use core_designsystem::{ColorPalette, DesignTheme};
 use domain::{
-    ConnectionMode, DeviceCapability, DeviceInfo, DeviceKind, LightingConfig, LightingEffect,
-    OnboardProfile, RgbColor, UsbId,
+    BatteryStatus, ChargingState, ConnectionMode, DeviceCapability, DeviceInfo, DeviceKind,
+    LightingConfig, LightingEffect, OnboardProfile, RgbColor, UsbId,
 };
 use ui::{
     human_color_name, ActionCategory, ControlPanelState, DeviceSummaryView, QuickFindState,
@@ -141,6 +141,26 @@ fn human_color_name_maps_all_nocturne_swatches_and_falls_back_to_custom() {
         );
     }
     assert_eq!(human_color_name(RgbColor::new(12, 34, 56)), "Custom");
+    let default_panel = ControlPanelState::default();
+    assert_eq!(
+        default_panel.per_key_paint_color,
+        RgbColor::new(127, 212, 255)
+    );
+    assert_eq!(
+        human_color_name(default_panel.per_key_paint_color),
+        "Sky Blue"
+    );
+    let theme = DesignTheme::dark_default();
+    let kb_panel = ControlPanelState::from_device(
+        &keyboard_info("kb-default", true, false),
+        Vec::new(),
+        0,
+        None,
+        None,
+        &theme,
+    );
+    assert_eq!(kb_panel.per_key_paint_color, RgbColor::new(127, 212, 255));
+    assert_eq!(human_color_name(kb_panel.per_key_paint_color), "Sky Blue");
 }
 
 #[test]
@@ -225,8 +245,54 @@ fn quick_find_indexes_only_supported_capabilities_and_filters_by_tokens() {
     qf.push_char('?');
     assert!(qf.filtered_items().is_empty());
     assert!(qf.selected_item().is_none());
+    qf.selected_index = 999;
+    assert!(qf.selected_item().is_none());
     qf.move_selection(1);
     assert_eq!(qf.selected_index, 0);
+
+    qf.clear();
+    qf.selected_index = 999;
+    let last_title = qf.filtered_items().last().unwrap().title.clone();
+    assert_eq!(qf.selected_item().unwrap().title, last_title);
+}
+
+#[test]
+fn quick_find_gates_headset_auto_sleep_copy_on_capability() {
+    let theme = DesignTheme::dark_default();
+    let battery = Some(BatteryStatus::new(70, None, ChargingState::Discharging).unwrap());
+
+    let hs_no_sleep = headset_info("hs-bat", false, false);
+    let hs_no_sleep_summary = DeviceSummaryView::from_device(&hs_no_sleep, battery, false, &theme);
+    let hs_no_sleep_panel =
+        ControlPanelState::from_device(&hs_no_sleep, Vec::new(), 0, None, None, &theme);
+
+    let mut qf_no_sleep =
+        QuickFindState::build_index(&[(&hs_no_sleep_summary, Some(&hs_no_sleep_panel))]);
+    let power_item = qf_no_sleep
+        .items
+        .iter()
+        .find(|item| {
+            item.target
+                == QuickFindTarget::OpenRoute(Route::DeviceStudio {
+                    device_id: "hs-bat".into(),
+                    tab: StudioTab::HeadsetPower,
+                })
+        })
+        .expect("battery headset should expose Power tab");
+    assert_eq!(power_item.title, "Headset Power & Battery");
+    qf_no_sleep.set_query_for_test("sleep");
+    assert!(qf_no_sleep.filtered_items().is_empty());
+
+    let hs_sleep = headset_info("hs-sleep", false, true);
+    let hs_sleep_summary = DeviceSummaryView::from_device(&hs_sleep, battery, false, &theme);
+    let hs_sleep_panel =
+        ControlPanelState::from_device(&hs_sleep, Vec::new(), 0, None, None, &theme);
+
+    let mut qf_sleep = QuickFindState::build_index(&[(&hs_sleep_summary, Some(&hs_sleep_panel))]);
+    qf_sleep.set_query_for_test("auto sleep");
+    let hits = qf_sleep.filtered_items();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].title, "Headset Auto Sleep & Power");
 }
 
 trait QuickFindTestExt {

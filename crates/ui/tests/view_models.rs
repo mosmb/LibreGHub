@@ -500,7 +500,33 @@ fn tray_popover_maps_all_priority_devices_and_read_only_state() {
 
     let hs_row = &tray.rows[2];
     assert_eq!(hs_row.sidetone_percent, Some(35));
+    assert_eq!(hs_row.headset_eq_preset, None);
     assert_eq!(hs_row.status_label, "Sidetone 35%");
+    assert_eq!(mouse_row.headset_eq_preset, None);
+    assert_eq!(kb_row.headset_eq_preset, None);
+
+    let mut hs_eq_info = sample_headset();
+    hs_eq_info
+        .capabilities
+        .push(DeviceCapability::HeadsetEqualizer);
+    let mut hs_eq_panel =
+        ControlPanelState::from_device(&hs_eq_info, Vec::new(), 0, None, None, &theme);
+    let eq_info = HeadsetEqInfo::new(5, -12, 12, vec![64, 250, 1000, 4000, 16000]).unwrap();
+    hs_eq_panel.hydrate_headset_eq(HeadsetEqConfig::flat(eq_info));
+    hs_eq_panel
+        .apply_headset_eq_preset(HeadsetEqPreset::FpsFootsteps)
+        .unwrap();
+    let eq_panels = [("g-pro-x-headset", &hs_eq_panel)];
+    let eq_tray = TrayPopoverView::from_app_state_with_panels(&state, &eq_panels, None);
+    assert_eq!(eq_tray.rows[2].headset_eq_preset.as_deref(), Some("FPS EQ"));
+    hs_eq_panel.set_headset_eq_band(0, 6).unwrap();
+    let custom_eq_panels = [("g-pro-x-headset", &hs_eq_panel)];
+    let custom_eq_tray =
+        TrayPopoverView::from_app_state_with_panels(&state, &custom_eq_panels, None);
+    assert_eq!(
+        custom_eq_tray.rows[2].headset_eq_preset.as_deref(),
+        Some("Custom EQ")
+    );
 
     kb_panel
         .toggle_rgb(RgbColor::new(56, 189, 248), 65)

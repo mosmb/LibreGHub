@@ -1,7 +1,7 @@
 //! Compact presentation view model for the Windows System Tray popover.
 
 use core_designsystem::{ColorToken, DesignTheme};
-use domain::{ConnectionMode, DeviceKind, LightingEffect};
+use domain::{ConnectionMode, DeviceKind, HeadsetEqPreset, LightingEffect};
 
 use crate::{AppViewState, ControlPanelState, DeviceSummaryView};
 
@@ -46,6 +46,8 @@ pub struct TrayDeviceRow {
     pub rgb_toggle_label: Option<&'static str>,
     /// Headset sidetone percentage if reported.
     pub sidetone_percent: Option<u8>,
+    /// Short active hardware EQ pill label (for example `"FPS EQ"`) for headsets with EQ.
+    pub headset_eq_preset: Option<String>,
     /// Whether this device is in read-only safety lock.
     pub is_read_only: bool,
     /// Whether quick-switch controls on this row are enabled (`!is_read_only`).
@@ -119,6 +121,19 @@ impl TrayDeviceRow {
         let sidetone_percent = panel
             .and_then(|p| p.sidetone)
             .map(|level| level.as_percent());
+        let headset_eq_preset = match panel {
+            Some(p) if summary.kind == DeviceKind::Headset && p.supports_headset_eq => {
+                match p.headset_eq_preset {
+                    Some(HeadsetEqPreset::Flat) => Some("Flat EQ".to_string()),
+                    Some(HeadsetEqPreset::BassBoost) => Some("Bass EQ".to_string()),
+                    Some(HeadsetEqPreset::FpsFootsteps) => Some("FPS EQ".to_string()),
+                    Some(HeadsetEqPreset::VoiceClarity) => Some("Voice EQ".to_string()),
+                    None if p.headset_eq.is_some() => Some("Custom EQ".to_string()),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
 
         let (status_label, status_color) = if is_read_only {
             ("Read-only".to_string(), theme.colors.read_only)
@@ -153,6 +168,7 @@ impl TrayDeviceRow {
             lights_label,
             rgb_toggle_label,
             sidetone_percent,
+            headset_eq_preset,
             is_read_only,
             controls_enabled: !is_read_only,
         }

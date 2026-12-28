@@ -787,6 +787,7 @@ const X11_KEY_K: u8 = 45;
 const X11_KEY_B: u8 = 56;
 const X11_KEY_COMMA: u8 = 59;
 const X11_KEY_SLASH: u8 = 61;
+const X11_KEY_KP_ENTER: u8 = 104;
 const X11_KEY_UP: u8 = 111;
 const X11_KEY_LEFT: u8 = 113;
 const X11_KEY_RIGHT: u8 = 114;
@@ -806,30 +807,32 @@ const VK_OEM_2: u32 = 0xBF;
 
 const X11_STATE_SHIFT_MASK: u16 = 0x0001;
 const X11_STATE_CONTROL_MASK: u16 = 0x0004;
+const X11_STATE_ALT_MASK: u16 = 0x0008;
+const X11_STATE_SUPER_MASK: u16 = 0x0040;
 
 /// Maps common X11 evdev keycodes to Win32 virtual-key codes used by `ShellEvent::KeyDown`.
 #[must_use]
-pub fn x11_keycode_to_vk(keycode: u8) -> u32 {
+pub fn x11_keycode_to_vk(keycode: u8) -> Option<u32> {
     match keycode {
-        X11_KEY_ESCAPE => VK_ESCAPE,
-        X11_KEY_BACKSPACE => VK_BACK,
-        X11_KEY_RETURN => VK_RETURN,
-        X11_KEY_K => VK_K,
-        X11_KEY_B => VK_B,
-        X11_KEY_COMMA => VK_OEM_COMMA,
-        X11_KEY_SLASH => VK_OEM_2,
-        X11_KEY_UP => VK_UP,
-        X11_KEY_LEFT => VK_LEFT,
-        X11_KEY_RIGHT => VK_RIGHT,
-        X11_KEY_DOWN => VK_DOWN,
-        _ => u32::from(keycode),
+        X11_KEY_ESCAPE => Some(VK_ESCAPE),
+        X11_KEY_BACKSPACE => Some(VK_BACK),
+        X11_KEY_RETURN | X11_KEY_KP_ENTER => Some(VK_RETURN),
+        X11_KEY_K => Some(VK_K),
+        X11_KEY_B => Some(VK_B),
+        X11_KEY_COMMA => Some(VK_OEM_COMMA),
+        X11_KEY_SLASH => Some(VK_OEM_2),
+        X11_KEY_UP => Some(VK_UP),
+        X11_KEY_LEFT => Some(VK_LEFT),
+        X11_KEY_RIGHT => Some(VK_RIGHT),
+        X11_KEY_DOWN => Some(VK_DOWN),
+        _ => None,
     }
 }
 
-/// Maps printable US-layout X11 evdev keycodes to characters when Control is not held.
+/// Maps printable US-layout X11 evdev keycodes to characters when no shortcut modifier is held.
 #[must_use]
 pub fn x11_key_to_text(keycode: u8, state: u16) -> Option<char> {
-    if (state & X11_STATE_CONTROL_MASK) != 0 {
+    if (state & (X11_STATE_CONTROL_MASK | X11_STATE_ALT_MASK | X11_STATE_SUPER_MASK)) != 0 {
         return None;
     }
     let shift = (state & X11_STATE_SHIFT_MASK) != 0;
@@ -2117,20 +2120,20 @@ mod runtime {
                     }),
                     X11Event::KeyPress { keycode, state } => {
                         let ctrl = (state & X11_STATE_CONTROL_MASK) != 0;
-                        let key_action = callbacks.handle_event(ShellEvent::KeyDown {
-                            vk: x11_keycode_to_vk(keycode),
-                            ctrl,
-                        });
-                        if apply_action(
-                            key_action,
-                            &mut conn,
-                            wid,
-                            &mut window_mapped,
-                            &mut needs_redraw,
-                            &config.app_title,
-                            callbacks,
-                        )? {
-                            break 'main;
+                        if let Some(vk) = x11_keycode_to_vk(keycode) {
+                            let key_action =
+                                callbacks.handle_event(ShellEvent::KeyDown { vk, ctrl });
+                            if apply_action(
+                                key_action,
+                                &mut conn,
+                                wid,
+                                &mut window_mapped,
+                                &mut needs_redraw,
+                                &config.app_title,
+                                callbacks,
+                            )? {
+                                break 'main;
+                            }
                         }
                         if let Some(ch) = x11_key_to_text(keycode, state) {
                             let text_action = callbacks.handle_event(ShellEvent::TextInput { ch });

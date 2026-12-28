@@ -82,6 +82,7 @@ const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
 const VK_CONTROL: i32 = 0x11;
+const VK_MENU: i32 = 0x12;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
 const WM_MOUSEMOVE: u32 = 0x0200;
@@ -1976,8 +1977,7 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_KEYDOWN => {
-            // SAFETY: queries current Control key state on the UI message thread.
-            let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+            let ctrl = query_pure_ctrl();
             let action = dispatch_event(
                 state,
                 ShellEvent::KeyDown {
@@ -1989,10 +1989,12 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(w_param as u32) {
-                if ch >= ' ' && !ch.is_control() {
-                    let action = dispatch_event(state, ShellEvent::TextInput { ch });
-                    execute_action(state, action);
+            if !query_pure_ctrl() {
+                if let Some(ch) = char::from_u32(w_param as u32) {
+                    if ch >= ' ' && !ch.is_control() {
+                        let action = dispatch_event(state, ShellEvent::TextInput { ch });
+                        execute_action(state, action);
+                    }
                 }
             }
             0
@@ -2128,8 +2130,7 @@ unsafe extern "system" fn popover_wnd_proc(
             0
         }
         WM_KEYDOWN => {
-            // SAFETY: queries current Control key state on the UI message thread.
-            let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+            let ctrl = query_pure_ctrl();
             let action = dispatch_event(
                 state,
                 ShellEvent::KeyDown {
@@ -2641,5 +2642,28 @@ pub(crate) fn send_win32_notification(title: &str, body: &str) -> Result<(), Str
         Err("Shell_NotifyIconW(NIM_MODIFY, NIF_INFO) failed.".to_string())
     } else {
         Ok(())
+    }
+}
+
+fn is_pure_ctrl(ctrl_down: bool, menu_down: bool) -> bool {
+    ctrl_down && !menu_down
+}
+
+fn query_pure_ctrl() -> bool {
+    // SAFETY: queries current Control and Menu/Alt key states on the UI message thread.
+    let (ctrl_down, menu_down) = unsafe { (GetKeyState(VK_CONTROL) < 0, GetKeyState(VK_MENU) < 0) };
+    is_pure_ctrl(ctrl_down, menu_down)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_pure_ctrl;
+
+    #[test]
+    fn pure_ctrl_excludes_alt_gr_chord() {
+        assert!(!is_pure_ctrl(false, false));
+        assert!(is_pure_ctrl(true, false));
+        assert!(!is_pure_ctrl(false, true));
+        assert!(!is_pure_ctrl(true, true));
     }
 }
