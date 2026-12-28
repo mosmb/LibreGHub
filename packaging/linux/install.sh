@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="v0.6.0"
+VERSION="v0.6.1"
 LOCAL_DIR=""
 PREFIX=""
 WITH_SYSTEMD=0
@@ -15,7 +15,7 @@ Usage: install.sh [OPTIONS]
 Install or uninstall LibreGHub on Linux.
 
 Options:
-  --version <tag>    Release tag to download (default: v0.6.0)
+  --version <tag>    Release tag to download (default: v0.6.1)
   --local-dir <dir>  Install offline from a local directory containing binaries
   --prefix <dir>     Install prefix (default: ~/.local for user, /usr/local for root)
   --with-systemd     Install the systemd user daemon unit after installing
