@@ -285,11 +285,15 @@ try {
         $outDir = Join-Path $tempRoot "preview-$i"
         New-Item -ItemType Directory -Path $outDir | Out-Null
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $res = Invoke-NativeCommand -FilePath $binApp -Arguments @("--render-preview", $outDir)
+        $res = Start-Process -FilePath $binApp -ArgumentList @("--render-preview", "`"$outDir`"") -Wait -PassThru -WindowStyle Hidden
         $sw.Stop()
+        $exitCode = if ($null -ne $res -and $null -ne $res.ExitCode) { $res.ExitCode } else { -1 }
+        if ($null -ne $res) {
+            $res.Dispose()
+        }
         $pngs = @(Get-ChildItem -LiteralPath $outDir -Filter "*.png" -File -ErrorAction SilentlyContinue)
         $emptyCount = @($pngs | Where-Object { $_.Length -eq 0 }).Count
-        if ($res.ExitCode -ne 0 -or $pngs.Count -eq 0 -or $emptyCount -gt 0) {
+        if ($exitCode -ne 0 -or $pngs.Count -eq 0 -or $emptyCount -gt 0) {
             $renderErrors++
         } else {
             $renderViews = $pngs.Count

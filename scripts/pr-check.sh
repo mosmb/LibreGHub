@@ -457,6 +457,27 @@ if re.search(r"\b(?:Invoke-Expression|iex)\b", bench_ps1_text, re.IGNORECASE):
 for req_param in ("-BinDir", "-Markdown", "-Json"):
     if not re.search(rf"\${re.escape(req_param.lstrip('-'))}\b", bench_ps1_text):
         sys.exit(f"FAIL: {bench_ps1_path}: missing parameter {req_param}")
+bench_ps1_code_lines = [
+    line for line in bench_ps1_text.splitlines()
+    if not line.lstrip().startswith("#")
+]
+if any(re.search(r"Invoke-NativeCommand[^\n]*\$binApp\b", line, re.IGNORECASE) for line in bench_ps1_code_lines):
+    sys.exit(f"FAIL: {bench_ps1_path}: GUI binary $binApp must not use Invoke-NativeCommand (use Start-Process -Wait)")
+if any(re.search(r"&\s*\$binApp\b", line, re.IGNORECASE) for line in bench_ps1_code_lines):
+    sys.exit(f"FAIL: {bench_ps1_path}: GUI binary $binApp must not use '&' call operator (use Start-Process -Wait)")
+render_preview_lines = [
+    line for line in bench_ps1_code_lines
+    if "--render-preview" in line and "Start-Process" in line
+]
+if not any(
+    re.search(r"-Wait\b", line, re.IGNORECASE)
+    and re.search(r"-PassThru\b", line, re.IGNORECASE)
+    and re.search(r'"`"\$outDir`""', line)
+    for line in render_preview_lines
+):
+    sys.exit(
+        f"FAIL: {bench_ps1_path}: --render-preview must launch libreghub.exe via Start-Process -Wait -PassThru with quoted $outDir"
+    )
 
 
 def check_ps1_balanced(path: pathlib.Path, text: str):
