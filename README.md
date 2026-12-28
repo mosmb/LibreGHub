@@ -16,7 +16,7 @@ Many Logitech G users want direct control over hardware settings without running
 | Attribute | LibreGHub | Logitech G HUB |
 | --- | --- | --- |
 | Implementation | Native Rust (zero external crates) | Web-based desktop suite |
-| Idle memory usage | `1.44 MiB` Linux `VmRSS` / `1.94 MiB` macOS `phys_footprint` (`--daemon`); GUI target `< 30 MB` (Windows GUI & G HUB side-by-side pending host run) | Varies by version and active modules |
+| Idle memory usage | Windows 11 (`--mock`, 2 s): `8.34 MiB` WS / `1.54 MiB` Private (`--daemon`), `15.09 MiB` WS / `2.14 MiB` Private (GUI); Linux `1.44 MiB` `VmRSS` / macOS `1.94 MiB` `phys_footprint` (`--daemon`) | `280.84 MiB` WS / `267.39 MiB` Private (`2026.8`, `4` procs) |
 | Account requirement | None | Optional for some features, prompted for others |
 | Cloud sync | None by design | Supported |
 | Telemetry | Zero by design | Included with opt-out settings |
@@ -26,11 +26,11 @@ Many Logitech G users want direct control over hardware settings without running
 | G HUB profile import | Read-only `settings.db` import | Native |
 | License | MIT open-source | Proprietary |
 
-macOS and Linux `--daemon` figures, CLI/self-test/render latencies, and release binary sizes below are measured on `v0.6.0` in `--mock` mode. Windows GUI/daemon RAM and side-by-side Logitech G HUB numbers remain pending a live Windows host run via `.\scripts\bench-windows.ps1 -Markdown`.
+All `v0.6.0` figures below (Windows 11 side-by-side vs G HUB `2026.8`, macOS and Linux `--daemon`, CLI/self-test/render latencies, and release binary sizes) were measured in `--mock` mode; `--live` physical USB hardware latencies remain pending.
 
 ## Measured performance (`v0.6.0`)
 
-All runtime figures below were captured with [`scripts/bench.sh`](scripts/bench.sh) (`--runs 5 --idle-secs 1`, `--mock` mode, `0` errors) on `v0.6.0` release binaries.
+macOS and Linux figures below were captured with [`scripts/bench.sh`](scripts/bench.sh) (`--runs 5 --idle-secs 1`, `--mock` mode, `0` errors) on `v0.6.0` release binaries; Windows figures used [`scripts/bench-windows.ps1`](scripts/bench-windows.ps1).
 
 ### Runtime measurements (macOS ARM64 & Linux `aarch64`)
 
@@ -56,7 +56,22 @@ Run context: macOS host load average `[2.51, 3.47, 4.07]` (10 cores); Linux cont
 
 ### Windows side-by-side comparison (Logitech G HUB vs LibreGHub)
 
-Live Windows GUI/daemon RAM and Logitech G HUB process/disk measurements are **not yet published** because they must be captured on a Windows 10/11 host with both apps available. No G HUB or Windows runtime numbers are estimated here.
+Captured with [`scripts/bench-windows.ps1`](scripts/bench-windows.ps1) (`-BinDir . -Markdown`, default `--mock` mode, `IdleSeconds=2`, `Runs=5`).
+
+Host: `Microsoft Windows 11 Professionnel` (10.0.26300.0), `AMD Ryzen 7 9800X3D 8-Core Processor` (16 logical cores).
+
+| Metric | LibreGHub | Logitech G HUB |
+| --- | --- | --- |
+| Version | `libreghub-cli 0.6.0` | `2026.8` |
+| Install size (binaries / Program Files) | 13.4 MiB (app 4.29, cli 4.67, probe 4.44) | 648.14 MiB |
+| User data directory (`%LOCALAPPDATA%\LGHUB`) | n/a | 12.21 MiB |
+| Idle daemon memory (2 s) | 8.34 MiB WS / 1.54 MiB Private (4 threads) | 280.84 MiB WS / 267.39 MiB Private (4 procs) |
+| Idle GUI memory (2 s) | 15.09 MiB WS / 2.14 MiB Private (4 threads) | 280.84 MiB WS / 267.39 MiB Private (4 procs) |
+| CLI `list --json` latency | 8.277 ms median (min 8.036, max 11.266, n=5, errors=0) | n/a |
+| `probe --self-test` latency | 18.403 ms median (min 15.742, max 31.072, n=5, errors=0, 21/21 scenarios) | n/a |
+| `--render-preview` latency | 1007.619 ms median (min 1006.049, max 1011.465, n=5, errors=0, 7 PNGs) | n/a |
+
+Logitech G HUB memory sums all running `lghub*` and `logi_lamparray*` processes (`4` processes), so the same total appears against both LibreGHub idle rows. All LibreGHub timings above ran in `--mock` mode (`0` errors); `--live` physical USB hardware latencies remain pending a physical USB run.
 
 ### Reproduce benchmarks
 
