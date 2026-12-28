@@ -27,7 +27,7 @@ pub struct ColorPalette {
     pub text_primary: ColorToken,
     /// Subtitles, inactive segmented labels, and metadata (`#A5B0C4`).
     pub text_secondary: ColorToken,
-    /// Rail section headings, slot numbers, and helper captions (`#6E7A90`).
+    /// Rail section headings, slot numbers, and helper captions (`#8E9BB2`).
     pub text_tertiary: ColorToken,
     /// Primary cyan focus, button fill, slider thumb, and selected border (`#38BDF8`).
     pub accent: ColorToken,
@@ -93,7 +93,7 @@ impl ColorPalette {
             border_strong: ColorToken::rgba(255, 255, 255, 41),
             text_primary: ColorToken::rgb(241, 244, 249),
             text_secondary: ColorToken::rgb(165, 176, 196),
-            text_tertiary: ColorToken::rgb(110, 122, 144),
+            text_tertiary: ColorToken::rgb(142, 155, 178),
             accent: ColorToken::rgb(56, 189, 248),
             accent_ink: ColorToken::rgb(7, 19, 26),
             accent_bg: ColorToken::rgba(56, 189, 248, 33),

@@ -11,13 +11,13 @@ use win32_shell::{HostMetrics, RenderedFrame, ShellColor, ShellRect, TextAlign};
 use crate::workbench::canvas::{rgb_to_shell, to_shell_color, Canvas};
 use crate::workbench::controller::{format_button_action, ManagedDevice, WorkbenchController};
 use crate::workbench::layout::{
-    ButtonActionPreset, HitRegion, HitTarget, DPI_SLIDER_MAX, IMPORT_MODAL_MAX_WIDTH, RAIL_WIDTH,
+    measure_native_text_width, ButtonActionPreset, HitRegion, HitTarget, ScrollBounds,
+    DPI_SLIDER_MAX, IMPORT_MODAL_MAX_WIDTH, MAX_CONTROLS_CONTENT_WIDTH, RAIL_WIDTH,
     STACK_BREAKPOINT_WIDTH, STACK_DPI_SCALE, TITLEBAR_HEIGHT, TKL_KEYS,
 };
 use crate::workbench::schematics::{
     draw_headset_schematic, draw_keyboard_schematic, draw_mouse_schematic, stage_color,
 };
-use crate::workbench::vector_font::measure_text_width;
 
 /// Renders the primary Workbench desktop window (plus optional Import modal overlay).
 #[must_use]
@@ -69,10 +69,11 @@ pub fn render_main_window(
 
     let body_h = (height as f32 - body_top).max(1.0);
 
+    let mut scroll_bounds = ScrollBounds::default();
     let main_rect = if stacked {
         let rail_h = draw_stacked_rail(
             &mut canvas,
-            ShellRect::new(0.0, body_top, width as f32, 74.0 * scale),
+            ShellRect::new(0.0, body_top, width as f32, 78.0 * scale),
             scale,
             theme,
             controller,
@@ -86,20 +87,23 @@ pub fn render_main_window(
         )
     } else {
         let rail_w = (RAIL_WIDTH * scale).min(width as f32 * 0.30);
-        draw_left_rail(
+        let rail_rect = ShellRect::new(0.0, body_top, rail_w, body_h);
+        let rail_max_scroll = draw_left_rail(
             &mut canvas,
-            ShellRect::new(0.0, body_top, rail_w, body_h),
+            rail_rect,
             scale,
             theme,
             controller,
             metrics.memory_mb,
             &mut hits,
         );
+        scroll_bounds.rail_rect = rail_rect;
+        scroll_bounds.rail_max_scroll = rail_max_scroll;
         ShellRect::new(rail_w, body_top, (width as f32 - rail_w).max(1.0), body_h)
     };
 
     if let Some(device) = controller.active_device() {
-        draw_device_workspace(
+        let (controls_rect, controls_max_scroll) = draw_device_workspace(
             &mut canvas,
             main_rect,
             scale,
@@ -110,9 +114,12 @@ pub fn render_main_window(
             metrics.reduced_motion,
             &mut hits,
         );
+        scroll_bounds.controls_rect = controls_rect;
+        scroll_bounds.controls_max_scroll = controls_max_scroll;
     } else {
         draw_empty_workspace(&mut canvas, main_rect, scale, theme, &mut hits);
     }
+    controller.set_scroll_bounds(scroll_bounds);
 
     if let Some(modal) = &controller.import_modal {
         hits.clear();
@@ -177,11 +184,12 @@ fn draw_titlebar(
     canvas.draw_app_mark(mark_rect, scale);
 
     let title_x = mark_rect.right() + 8.0 * scale;
-    let title_w = 72.0 * scale;
+    let title_font = 14.0 * scale;
+    let title_w = measure_native_text_width("LibreGHub", title_font, false) + 4.0 * scale;
     canvas.draw_text(
         ShellRect::new(title_x, rect.y, title_w, rect.h),
         "LibreGHub",
-        12.5 * scale,
+        title_font,
         600,
         false,
         to_shell_color(theme.colors.text_primary),
@@ -213,10 +221,12 @@ fn draw_titlebar(
             to_shell_color(theme.colors.success),
         )
     };
-    let pill_w = measure_text_width(pill_text, 11.0 * scale, false) + 26.0 * scale;
-    let pill_h = 22.0 * scale;
+    let pill_font = 12.0 * scale;
+    let pill_text_w = measure_native_text_width(pill_text, pill_font, false) + 8.0 * scale;
+    let pill_w = pill_text_w + 26.0 * scale;
+    let pill_h = 26.0 * scale;
     let pill_rect = ShellRect::new(
-        title_x + title_w + 6.0 * scale,
+        title_x + title_w + 8.0 * scale,
         rect.y + (rect.h - pill_h) * 0.5,
         pill_w,
         pill_h,
@@ -224,20 +234,15 @@ fn draw_titlebar(
     canvas.fill_rounded_rect(pill_rect, 6.0 * scale, pill_bg);
     canvas.stroke_rounded_rect(pill_rect, 6.0 * scale, 1.0, pill_border);
     canvas.fill_circle(
-        pill_rect.x + 10.0 * scale,
+        pill_rect.x + 11.0 * scale,
         pill_rect.y + pill_h * 0.5,
-        3.0 * scale,
+        3.2 * scale,
         pill_fg,
     );
     canvas.draw_text(
-        ShellRect::new(
-            pill_rect.x + 17.0 * scale,
-            pill_rect.y,
-            pill_w - 22.0 * scale,
-            pill_h,
-        ),
+        ShellRect::new(pill_rect.x + 19.0 * scale, pill_rect.y, pill_text_w, pill_h),
         pill_text,
-        11.0 * scale,
+        pill_font,
         600,
         false,
         pill_fg,
@@ -255,7 +260,7 @@ fn draw_titlebar(
             canvas.draw_text(
                 cap_rect,
                 glyph,
-                11.0 * scale,
+                12.0 * scale,
                 400,
                 false,
                 to_shell_color(theme.colors.text_secondary),
@@ -267,23 +272,25 @@ fn draw_titlebar(
         right_edge -= 6.0 * scale;
     }
 
-    let btn_h = 26.0 * scale;
+    let btn_h = 28.0 * scale;
     let btn_y = rect.y + (rect.h - btn_h) * 0.5;
+    let btn_font = 13.0 * scale;
 
-    let tray_w = if stacked { 46.0 * scale } else { 52.0 * scale };
+    let tray_w =
+        (measure_native_text_width("Tray", btn_font, false) + 24.0 * scale).max(58.0 * scale);
     let tray_rect = ShellRect::new(right_edge - tray_w, btn_y, tray_w, btn_h);
-    draw_ghost_button(canvas, tray_rect, "Tray", 11.5 * scale, scale, theme, true);
+    draw_ghost_button(canvas, tray_rect, "Tray", btn_font, scale, theme, true);
     hits.push(HitRegion::new(tray_rect, HitTarget::MinimizeToTray, true));
-    right_edge = tray_rect.x - 6.0 * scale;
+    right_edge = tray_rect.x - 8.0 * scale;
 
     let import_label = if stacked { "Import" } else { "Import G HUB" };
-    let import_w = measure_text_width(import_label, 11.5 * scale, false) + 20.0 * scale;
+    let import_w = measure_native_text_width(import_label, btn_font, false) + 24.0 * scale;
     let import_rect = ShellRect::new(right_edge - import_w, btn_y, import_w, btn_h);
     draw_ghost_button(
         canvas,
         import_rect,
         import_label,
-        11.5 * scale,
+        btn_font,
         scale,
         theme,
         true,
@@ -334,7 +341,7 @@ fn draw_safety_banner(
     canvas.draw_text(
         ShellRect::new(x + 30.0 * scale, y, w - 44.0 * scale, h),
         msg,
-        11.5 * scale,
+        12.0 * scale,
         600,
         false,
         ink,
@@ -352,7 +359,7 @@ fn draw_left_rail(
     controller: &WorkbenchController,
     memory_mb: Option<f32>,
     hits: &mut Vec<HitRegion>,
-) {
+) -> f32 {
     canvas.fill_rect(rect, to_shell_color(theme.colors.rail));
     canvas.draw_vline(
         rect.right() - 1.0,
@@ -365,9 +372,9 @@ fn draw_left_rail(
     let inner_w = (rect.w - pad * 2.0).max(40.0);
 
     canvas.draw_text(
-        ShellRect::new(rect.x + pad, rect.y + pad, inner_w, 18.0 * scale),
+        ShellRect::new(rect.x + pad, rect.y + pad, inner_w, 20.0 * scale),
         format!("Connected ({})", controller.devices.len()),
-        11.0 * scale,
+        12.0 * scale,
         600,
         false,
         to_shell_color(theme.colors.text_tertiary),
@@ -375,12 +382,42 @@ fn draw_left_rail(
         false,
     );
 
-    let mut cy = rect.y + pad + 24.0 * scale;
+    let line_count = if memory_mb.is_some() { 3.0 } else { 2.0 };
+    let footer_h = (line_count * 18.0 + 20.0) * scale;
+    let footer_y = (rect.bottom() - footer_h).max(rect.y + pad + 44.0 * scale);
+    let list_top = rect.y + pad + 26.0 * scale;
+    let list_bottom = (footer_y - 8.0 * scale).max(list_top);
+    let list_rect = ShellRect::new(rect.x, list_top, rect.w - 1.0, list_bottom - list_top);
+
+    let mut total_content_h = 0.0f32;
+    for (idx, dev) in controller.devices.iter().enumerate() {
+        let tile_h = if dev.summary.battery_percentage.is_some() {
+            72.0 * scale
+        } else {
+            60.0 * scale
+        };
+        total_content_h += tile_h;
+        if idx + 1 < controller.devices.len() {
+            total_content_h += 8.0 * scale;
+        }
+    }
+    let max_scroll = ((total_content_h - list_rect.h).max(0.0)) / scale;
+    let scroll_px = controller.rail_scroll_y.clamp(0.0, max_scroll) * scale;
+    let needs_scrollbar = total_content_h > list_rect.h + 1.0;
+    let tile_w = if needs_scrollbar {
+        (inner_w - 8.0 * scale).max(40.0)
+    } else {
+        inner_w
+    };
+
+    canvas.push_clip(list_rect);
+    let rail_hit_start = hits.len();
+    let mut cy = list_rect.y - scroll_px;
     if controller.devices.is_empty() {
         canvas.draw_text(
-            ShellRect::new(rect.x + pad, cy, inner_w, 42.0 * scale),
+            ShellRect::new(rect.x + pad, cy, inner_w, 48.0 * scale),
             "No Logitech G HID++ devices detected",
-            11.5 * scale,
+            12.0 * scale,
             400,
             false,
             to_shell_color(theme.colors.text_tertiary),
@@ -393,11 +430,11 @@ fn draw_left_rail(
                 controller.selected_device_id.as_deref() == Some(dev.summary.id.as_str());
             let has_battery = dev.summary.battery_percentage.is_some();
             let tile_h = if has_battery {
-                68.0 * scale
+                72.0 * scale
             } else {
-                58.0 * scale
+                60.0 * scale
             };
-            let tile = ShellRect::new(rect.x + pad, cy, inner_w, tile_h);
+            let tile = ShellRect::new(rect.x + pad, cy, tile_w, tile_h);
 
             if selected {
                 canvas.fill_rounded_rect(tile, 9.0 * scale, to_shell_color(theme.colors.surface));
@@ -421,10 +458,10 @@ fn draw_left_rail(
                     tile.x + 10.0 * scale,
                     tile.y + 8.0 * scale,
                     tile.w - 20.0 * scale,
-                    18.0 * scale,
+                    20.0 * scale,
                 ),
                 short_name,
-                12.0 * scale,
+                13.0 * scale,
                 600,
                 false,
                 to_shell_color(theme.colors.text_primary),
@@ -432,11 +469,16 @@ fn draw_left_rail(
                 false,
             );
 
-            let meta_y = tile.y + 28.0 * scale;
+            let meta_y = tile.y + 30.0 * scale;
+            let metric_w =
+                measure_native_text_width(&dev.summary.metric_label, 12.0 * scale, false)
+                    .min(tile.w * 0.58)
+                    .max(36.0 * scale);
+            let mode_w = (tile.w - 20.0 * scale - metric_w - 6.0 * scale).max(32.0 * scale);
             canvas.draw_text(
-                ShellRect::new(tile.x + 10.0 * scale, meta_y, tile.w * 0.52, 16.0 * scale),
+                ShellRect::new(tile.x + 10.0 * scale, meta_y, mode_w, 18.0 * scale),
                 dev.summary.connection_mode.to_string(),
-                10.5 * scale,
+                12.0 * scale,
                 500,
                 false,
                 to_shell_color(theme.colors.text_tertiary),
@@ -445,13 +487,13 @@ fn draw_left_rail(
             );
             canvas.draw_numeric_text(
                 ShellRect::new(
-                    tile.x + tile.w * 0.45,
+                    tile.right() - 10.0 * scale - metric_w,
                     meta_y,
-                    tile.w * 0.55 - 10.0 * scale,
-                    16.0 * scale,
+                    metric_w,
+                    18.0 * scale,
                 ),
                 dev.summary.metric_label.clone(),
-                10.5 * scale,
+                12.0 * scale,
                 600,
                 to_shell_color(dev.summary.status_color),
                 TextAlign::Right,
@@ -460,9 +502,9 @@ fn draw_left_rail(
             if let Some(pct) = dev.summary.battery_percentage {
                 let track = ShellRect::new(
                     tile.x + 10.0 * scale,
-                    tile.y + 52.0 * scale,
+                    tile.y + 56.0 * scale,
                     tile.w - 20.0 * scale,
-                    3.0 * scale,
+                    3.5 * scale,
                 );
                 canvas.fill_rounded_rect(track, 2.0 * scale, ShellColor::rgba(255, 255, 255, 20));
                 let fill_w = (track.w * (f32::from(pct) / 100.0)).max(2.0);
@@ -483,10 +525,38 @@ fn draw_left_rail(
             cy += tile_h + 8.0 * scale;
         }
     }
+    canvas.pop_clip();
 
-    let line_count = if memory_mb.is_some() { 3.0 } else { 2.0 };
-    let footer_h = (line_count * 16.0 + 18.0) * scale;
-    let footer_y = (rect.bottom() - footer_h).max(cy + 12.0 * scale);
+    let mut clipped_hits = Vec::with_capacity(hits.len().saturating_sub(rail_hit_start));
+    for mut region in hits.drain(rail_hit_start..) {
+        if let Some(clipped) = intersect_rect(region.rect, list_rect) {
+            region.rect = clipped;
+            clipped_hits.push(region);
+        }
+    }
+    hits.extend(clipped_hits);
+
+    if needs_scrollbar {
+        draw_scrollbar_thumb(
+            canvas,
+            ShellRect::new(
+                rect.right() - 7.0 * scale,
+                list_rect.y,
+                4.0 * scale,
+                list_rect.h,
+            ),
+            scroll_px,
+            list_rect.h,
+            total_content_h,
+            scale,
+            theme,
+        );
+    }
+
+    canvas.fill_rect(
+        ShellRect::new(rect.x, footer_y, rect.w - 1.0, rect.bottom() - footer_y),
+        to_shell_color(theme.colors.rail),
+    );
     canvas.draw_hline(
         rect.x + pad,
         footer_y,
@@ -495,20 +565,20 @@ fn draw_left_rail(
     );
     let mut fy = footer_y + 10.0 * scale;
     canvas.draw_text(
-        ShellRect::new(rect.x + pad, fy, inner_w, 15.0 * scale),
+        ShellRect::new(rect.x + pad, fy, inner_w, 17.0 * scale),
         "Local-only · No account",
-        10.5 * scale,
+        12.0 * scale,
         500,
         false,
         to_shell_color(theme.colors.text_tertiary),
         TextAlign::Left,
         false,
     );
-    fy += 15.0 * scale;
+    fy += 18.0 * scale;
     canvas.draw_text(
-        ShellRect::new(rect.x + pad, fy, inner_w, 15.0 * scale),
+        ShellRect::new(rect.x + pad, fy, inner_w, 17.0 * scale),
         "No firmware flashing",
-        10.5 * scale,
+        12.0 * scale,
         500,
         false,
         to_shell_color(theme.colors.text_tertiary),
@@ -516,16 +586,18 @@ fn draw_left_rail(
         false,
     );
     if let Some(mb) = memory_mb.filter(|v| v.is_finite() && *v >= 0.0) {
-        fy += 16.0 * scale;
+        fy += 18.0 * scale;
         canvas.draw_numeric_text(
-            ShellRect::new(rect.x + pad, fy, inner_w, 15.0 * scale),
+            ShellRect::new(rect.x + pad, fy, inner_w, 17.0 * scale),
             format!("Memory: {mb:.1} MB"),
-            10.5 * scale,
+            12.0 * scale,
             500,
             to_shell_color(theme.colors.text_secondary),
             TextAlign::Left,
         );
     }
+
+    max_scroll
 }
 
 fn draw_stacked_rail(
@@ -547,12 +619,12 @@ fn draw_stacked_rail(
     canvas.draw_text(
         ShellRect::new(
             rect.x + pad,
-            rect.y + 6.0 * scale,
+            rect.y + 5.0 * scale,
             rect.w - pad * 2.0,
-            15.0 * scale,
+            18.0 * scale,
         ),
         format!("Connected ({})", controller.devices.len()),
-        10.0 * scale,
+        12.0 * scale,
         600,
         false,
         to_shell_color(theme.colors.text_tertiary),
@@ -562,8 +634,8 @@ fn draw_stacked_rail(
     let count = controller.devices.len().max(1) as f32;
     let gap = 6.0 * scale;
     let tile_w = ((rect.w - pad * 2.0 - gap * (count - 1.0)) / count).max(60.0);
-    let tile_y = rect.y + 24.0 * scale;
-    let tile_h = rect.h - 32.0 * scale;
+    let tile_y = rect.y + 26.0 * scale;
+    let tile_h = rect.h - 34.0 * scale;
 
     for (i, dev) in controller.devices.iter().enumerate() {
         let selected = controller.selected_device_id.as_deref() == Some(dev.summary.id.as_str());
@@ -602,10 +674,10 @@ fn draw_stacked_rail(
                 tile.x + 6.0 * scale,
                 tile.y + 3.0 * scale,
                 tile.w - 12.0 * scale,
-                16.0 * scale,
+                18.0 * scale,
             ),
             short,
-            10.0 * scale,
+            12.0 * scale,
             600,
             false,
             to_shell_color(theme.colors.text_primary),
@@ -615,12 +687,12 @@ fn draw_stacked_rail(
         canvas.draw_numeric_text(
             ShellRect::new(
                 tile.x + 6.0 * scale,
-                tile.y + 20.0 * scale,
+                tile.y + 22.0 * scale,
                 tile.w - 12.0 * scale,
-                15.0 * scale,
+                18.0 * scale,
             ),
             dev.summary.metric_label.clone(),
-            9.5 * scale,
+            12.0 * scale,
             600,
             to_shell_color(dev.summary.status_color),
             TextAlign::Left,
@@ -645,8 +717,8 @@ fn draw_device_workspace(
     controller: &WorkbenchController,
     reduced_motion: bool,
     hits: &mut Vec<HitRegion>,
-) {
-    let header_h = if stacked { 42.0 * scale } else { 52.0 * scale };
+) -> (ShellRect, f32) {
+    let header_h = if stacked { 46.0 * scale } else { 54.0 * scale };
     let header = ShellRect::new(rect.x, rect.y, rect.w, header_h);
     canvas.draw_hline(
         header.x,
@@ -654,17 +726,6 @@ fn draw_device_workspace(
         header.w,
         to_shell_color(theme.colors.border),
     );
-    canvas.draw_text(
-        ShellRect::new(header.x + 18.0 * scale, header.y, header.w * 0.65, header.h),
-        device.summary.name.clone(),
-        if stacked { 13.5 * scale } else { 16.0 * scale },
-        600,
-        false,
-        to_shell_color(theme.colors.text_primary),
-        TextAlign::Left,
-        false,
-    );
-
     let (id_bg, id_border, id_fg, id_text) = if device.panel.is_read_only {
         (
             to_shell_color(theme.colors.warning_bg),
@@ -680,20 +741,32 @@ fn draw_device_workspace(
             device.identity_pill.clone(),
         )
     };
-    let id_w = measure_text_width(&id_text, 10.5 * scale, true) + 18.0 * scale;
-    let id_h = 22.0 * scale;
+    let id_font = 12.0 * scale;
+    let id_w = measure_native_text_width(&id_text, id_font, true) + 22.0 * scale;
+    let id_h = 26.0 * scale;
     let id_rect = ShellRect::new(
         header.right() - id_w - 18.0 * scale,
         header.y + (header.h - id_h) * 0.5,
         id_w,
         id_h,
     );
+    let title_w = (id_rect.x - header.x - 30.0 * scale).max(120.0 * scale);
+    canvas.draw_text(
+        ShellRect::new(header.x + 18.0 * scale, header.y, title_w, header.h),
+        device.summary.name.clone(),
+        if stacked { 14.5 * scale } else { 18.0 * scale },
+        600,
+        false,
+        to_shell_color(theme.colors.text_primary),
+        TextAlign::Left,
+        false,
+    );
     canvas.fill_rounded_rect(id_rect, 6.0 * scale, id_bg);
     canvas.stroke_rounded_rect(id_rect, 6.0 * scale, 1.0, id_border);
     canvas.draw_text(
         id_rect,
         id_text,
-        10.5 * scale,
+        id_font,
         600,
         true,
         id_fg,
@@ -722,7 +795,7 @@ fn draw_device_workspace(
             ),
         )
     } else {
-        let vw = (split_rect.w * 0.42).clamp(250.0 * scale, 360.0 * scale);
+        let vw = (split_rect.w * 0.42).clamp(290.0 * scale, 400.0 * scale);
         (
             ShellRect::new(split_rect.x, split_rect.y, vw, split_rect.h),
             ShellRect::new(
@@ -763,7 +836,7 @@ fn draw_device_workspace(
     }
 
     let vp = 14.0 * scale;
-    let guard_h = if stacked { 22.0 * scale } else { 28.0 * scale };
+    let guard_h = if stacked { 26.0 * scale } else { 32.0 * scale };
     let schematic_box = ShellRect::new(
         visual_rect.x + vp,
         visual_rect.y + vp,
@@ -852,15 +925,17 @@ fn draw_device_workspace(
     } else {
         to_shell_color(theme.colors.success)
     };
+    let guard_lbl_w =
+        measure_native_text_width("Protocol guard", 12.0 * scale, false) + 6.0 * scale;
     canvas.draw_text(
         ShellRect::new(
             guard_rect.x + 10.0 * scale,
             guard_rect.y,
-            92.0 * scale,
+            guard_lbl_w,
             guard_rect.h,
         ),
         "Protocol guard",
-        10.0 * scale,
+        12.0 * scale,
         600,
         false,
         to_shell_color(theme.colors.text_tertiary),
@@ -869,15 +944,15 @@ fn draw_device_workspace(
     );
     canvas.draw_text(
         ShellRect::new(
-            guard_rect.x + 98.0 * scale,
+            guard_rect.x + 16.0 * scale + guard_lbl_w,
             guard_rect.y,
-            (guard_rect.w - 108.0 * scale).max(20.0),
+            (guard_rect.w - guard_lbl_w - 26.0 * scale).max(20.0),
             guard_rect.h,
         ),
         device.protocol_guard_label.clone(),
-        10.0 * scale,
+        12.0 * scale,
         600,
-        true,
+        false,
         guard_color,
         TextAlign::Right,
         false,
@@ -886,15 +961,23 @@ fn draw_device_workspace(
     canvas.push_clip(controls_rect);
     let controls_hit_start = hits.len();
     let cp = 16.0 * scale;
-    let cw = (controls_rect.w - cp * 2.0).max(80.0);
-    let mut cy = controls_rect.y + cp - controller.controls_scroll_y * scale;
+    let cw = (controls_rect.w - cp * 2.0)
+        .min(MAX_CONTROLS_CONTENT_WIDTH * scale)
+        .max(80.0);
+    let cx = controls_rect.x + (controls_rect.w - cw) * 0.5;
+    let visible_h = (controls_rect.h - cp * 2.0).max(1.0);
+    let content_h = controls_content_height(device, controller, scale);
+    let controls_max_scroll = ((content_h - visible_h).max(0.0)) / scale;
+    let clamped_scroll_y = controller.controls_scroll_y.clamp(0.0, controls_max_scroll);
+    let cy_start = controls_rect.y + cp - clamped_scroll_y * scale;
+    let mut cy = cy_start;
     let enabled = !device.panel.is_read_only;
 
     match device.summary.kind {
         DeviceKind::Mouse => {
             cy = draw_onboard_slots_card(
                 canvas,
-                controls_rect.x + cp,
+                cx,
                 cy,
                 cw,
                 scale,
@@ -905,47 +988,18 @@ fn draw_device_workspace(
                 hits,
             );
             cy += 12.0 * scale;
-            cy = draw_dpi_card(
-                canvas,
-                controls_rect.x + cp,
-                cy,
-                cw,
-                scale,
-                theme,
-                device,
-                enabled,
-                hits,
-            );
+            cy = draw_dpi_card(canvas, cx, cy, cw, scale, theme, device, enabled, hits);
             cy += 12.0 * scale;
-            cy = draw_polling_card(
-                canvas,
-                controls_rect.x + cp,
-                cy,
-                cw,
-                scale,
-                theme,
-                device,
-                enabled,
-                hits,
-            );
+            cy = draw_polling_card(canvas, cx, cy, cw, scale, theme, device, enabled, hits);
             cy += 12.0 * scale;
             cy = draw_button_mapping_card(
-                canvas,
-                controls_rect.x + cp,
-                cy,
-                cw,
-                scale,
-                theme,
-                device,
-                controller,
-                enabled,
-                hits,
+                canvas, cx, cy, cw, scale, theme, device, controller, enabled, hits,
             );
         }
         DeviceKind::Keyboard => {
             cy = draw_onboard_slots_card(
                 canvas,
-                controls_rect.x + cp,
+                cx,
                 cy,
                 cw,
                 scale,
@@ -956,92 +1010,37 @@ fn draw_device_workspace(
                 hits,
             );
             cy += 12.0 * scale;
-            cy = draw_lightsync_card(
-                canvas,
-                controls_rect.x + cp,
-                cy,
-                cw,
-                scale,
-                theme,
-                device,
-                enabled,
-                hits,
-            );
+            cy = draw_lightsync_card(canvas, cx, cy, cw, scale, theme, device, enabled, hits);
             cy += 12.0 * scale;
             if device.panel.supports_game_mode || device.panel.supports_fn_inversion {
                 cy = draw_keyboard_controls_card(
-                    canvas,
-                    controls_rect.x + cp,
-                    cy,
-                    cw,
-                    scale,
-                    theme,
-                    device,
-                    enabled,
-                    hits,
+                    canvas, cx, cy, cw, scale, theme, device, enabled, hits,
                 );
                 cy += 12.0 * scale;
             }
             cy = draw_key_remap_card(
-                canvas,
-                controls_rect.x + cp,
-                cy,
-                cw,
-                scale,
-                theme,
-                device,
-                controller,
-                enabled,
-                hits,
+                canvas, cx, cy, cw, scale, theme, device, controller, enabled, hits,
             );
         }
         DeviceKind::Headset => {
             if device.panel.supports_sidetone {
-                cy = draw_sidetone_card(
-                    canvas,
-                    controls_rect.x + cp,
-                    cy,
-                    cw,
-                    scale,
-                    theme,
-                    device,
-                    enabled,
-                    hits,
-                );
+                cy = draw_sidetone_card(canvas, cx, cy, cw, scale, theme, device, enabled, hits);
                 cy += 10.0 * scale;
             }
             if device.panel.supports_headset_eq && device.panel.headset_eq.is_some() {
-                cy = draw_headset_eq_card(
-                    canvas,
-                    controls_rect.x + cp,
-                    cy,
-                    cw,
-                    scale,
-                    theme,
-                    device,
-                    enabled,
-                    hits,
-                );
+                cy = draw_headset_eq_card(canvas, cx, cy, cw, scale, theme, device, enabled, hits);
                 cy += 10.0 * scale;
             }
             if device.panel.supports_auto_power_off {
                 cy = draw_auto_power_off_card(
-                    canvas,
-                    controls_rect.x + cp,
-                    cy,
-                    cw,
-                    scale,
-                    theme,
-                    device,
-                    enabled,
-                    hits,
+                    canvas, cx, cy, cw, scale, theme, device, enabled, hits,
                 );
                 cy += 10.0 * scale;
             }
             if let Some(notice) = &device.panel.v2_notice {
                 cy = draw_v2_notice_card(
                     canvas,
-                    controls_rect.x + cp,
+                    cx,
                     cy,
                     cw,
                     scale,
@@ -1054,17 +1053,29 @@ fn draw_device_workspace(
         }
     }
     cy += 12.0 * scale;
-    let _ = draw_automation_card(
-        canvas,
-        controls_rect.x + cp,
-        cy,
-        cw,
-        scale,
-        theme,
-        controller,
-        hits,
+    let cy_end = draw_automation_card(canvas, cx, cy, cw, scale, theme, controller, hits);
+    debug_assert!(
+        ((cy_end - cy_start) - content_h).abs() < 0.5,
+        "controls_content_height drifted: expected {content_h}, got {}",
+        cy_end - cy_start
     );
     canvas.pop_clip();
+    if content_h > visible_h + 1.0 {
+        draw_scrollbar_thumb(
+            canvas,
+            ShellRect::new(
+                controls_rect.right() - 7.0 * scale,
+                controls_rect.y + 6.0 * scale,
+                4.0 * scale,
+                (controls_rect.h - 12.0 * scale).max(12.0),
+            ),
+            clamped_scroll_y * scale,
+            visible_h,
+            content_h,
+            scale,
+            theme,
+        );
+    }
     let mut clipped_hits = Vec::with_capacity(hits.len().saturating_sub(controls_hit_start));
     for mut region in hits.drain(controls_hit_start..) {
         if let Some(rect) = intersect_rect(region.rect, controls_rect) {
@@ -1075,6 +1086,114 @@ fn draw_device_workspace(
     hits.extend(clipped_hits);
 
     draw_commit_bar(canvas, commit_rect, scale, theme, device, hits);
+    (controls_rect, controls_max_scroll)
+}
+
+fn onboard_slots_card_h(scale: f32) -> f32 {
+    122.0 * scale
+}
+
+fn dpi_card_h(device: &ManagedDevice, scale: f32) -> f32 {
+    let show_y_slider = device.panel.supports_independent_xy && device.panel.independent_xy_enabled;
+    let show_lod = device.panel.supports_lod;
+    122.0 * scale
+        + if show_y_slider { 34.0 * scale } else { 0.0 }
+        + if show_lod { 34.0 * scale } else { 0.0 }
+}
+
+fn polling_card_h(scale: f32) -> f32 {
+    78.0 * scale
+}
+
+fn button_mapping_card_h(scale: f32) -> f32 {
+    184.0 * scale
+}
+
+fn lightsync_card_h(device: &ManagedDevice, scale: f32) -> f32 {
+    if device.panel.supports_per_key_rgb {
+        232.0 * scale
+    } else {
+        156.0 * scale
+    }
+}
+
+fn keyboard_controls_card_h(device: &ManagedDevice, scale: f32) -> f32 {
+    if device.panel.supports_game_mode && device.panel.supports_fn_inversion {
+        112.0 * scale
+    } else {
+        76.0 * scale
+    }
+}
+
+fn key_remap_card_h(scale: f32) -> f32 {
+    146.0 * scale
+}
+
+fn sidetone_card_h(scale: f32) -> f32 {
+    84.0 * scale
+}
+
+fn headset_eq_card_h(scale: f32) -> f32 {
+    224.0 * scale
+}
+
+fn auto_power_off_card_h(scale: f32) -> f32 {
+    74.0 * scale
+}
+
+fn v2_notice_card_h(scale: f32) -> f32 {
+    84.0 * scale
+}
+
+fn automation_card_h(controller: &WorkbenchController, scale: f32) -> f32 {
+    let visible_rules = controller.auto_switch_view_state().rules.len().min(4);
+    let row_h = 30.0 * scale;
+    let row_gap = 5.0 * scale;
+    let rules_h = if visible_rules == 0 {
+        26.0 * scale
+    } else {
+        visible_rules as f32 * row_h + (visible_rules.saturating_sub(1)) as f32 * row_gap
+    };
+    68.0 * scale + rules_h + 124.0 * scale
+}
+
+fn controls_content_height(
+    device: &ManagedDevice,
+    controller: &WorkbenchController,
+    scale: f32,
+) -> f32 {
+    let mut h = 0.0f32;
+    match device.summary.kind {
+        DeviceKind::Mouse => {
+            h += onboard_slots_card_h(scale) + 12.0 * scale;
+            h += dpi_card_h(device, scale) + 12.0 * scale;
+            h += polling_card_h(scale) + 12.0 * scale;
+            h += button_mapping_card_h(scale);
+        }
+        DeviceKind::Keyboard => {
+            h += onboard_slots_card_h(scale) + 12.0 * scale;
+            h += lightsync_card_h(device, scale) + 12.0 * scale;
+            if device.panel.supports_game_mode || device.panel.supports_fn_inversion {
+                h += keyboard_controls_card_h(device, scale) + 12.0 * scale;
+            }
+            h += key_remap_card_h(scale);
+        }
+        DeviceKind::Headset => {
+            if device.panel.supports_sidetone {
+                h += sidetone_card_h(scale) + 10.0 * scale;
+            }
+            if device.panel.supports_headset_eq && device.panel.headset_eq.is_some() {
+                h += headset_eq_card_h(scale) + 10.0 * scale;
+            }
+            if device.panel.supports_auto_power_off {
+                h += auto_power_off_card_h(scale) + 10.0 * scale;
+            }
+            if device.panel.v2_notice.is_some() {
+                h += v2_notice_card_h(scale);
+            }
+        }
+    }
+    h + 12.0 * scale + automation_card_h(controller, scale)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1090,27 +1209,27 @@ fn draw_onboard_slots_card(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    let card_h = 122.0 * scale;
+    let card_h = onboard_slots_card_h(scale);
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.56, 20.0 * scale),
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.56, 22.0 * scale),
         heading,
-        13.0 * scale,
-        600,
+        14.5 * scale,
+        700,
         false,
         to_shell_color(theme.colors.text_primary),
         TextAlign::Left,
         false,
     );
     let chip_txt = "Auto-backup before write";
-    let chip_w = measure_text_width(chip_txt, 10.0 * scale, false) + 14.0 * scale;
+    let chip_w = measure_native_text_width(chip_txt, 12.0 * scale, false) + 18.0 * scale;
     let chip = ShellRect::new(
         card.right() - chip_w - 14.0 * scale,
         y + 10.0 * scale,
         chip_w,
-        20.0 * scale,
+        22.0 * scale,
     );
     canvas.fill_rounded_rect(chip, 5.0 * scale, to_shell_color(theme.colors.success_bg));
     canvas.stroke_rounded_rect(
@@ -1122,7 +1241,7 @@ fn draw_onboard_slots_card(
     canvas.draw_text(
         chip,
         chip_txt,
-        10.0 * scale,
+        12.0 * scale,
         600,
         false,
         to_shell_color(theme.colors.success),
@@ -1162,7 +1281,7 @@ fn draw_onboard_slots_card(
                     14.0 * scale,
                 ),
                 format!("Slot {}", slot.slot + 1),
-                10.0 * scale,
+                12.0 * scale,
                 600,
                 true,
                 to_shell_color(theme.colors.text_tertiary).mul_alpha_u8(alpha_mult),
@@ -1177,7 +1296,7 @@ fn draw_onboard_slots_card(
                     17.0 * scale,
                 ),
                 slot.name.clone(),
-                11.5 * scale,
+                12.0 * scale,
                 600,
                 false,
                 to_shell_color(theme.colors.text_primary).mul_alpha_u8(alpha_mult),
@@ -1194,10 +1313,11 @@ fn draw_onboard_slots_card(
 
     let action_y = y + 86.0 * scale;
     let btn_h = 26.0 * scale;
-    let btn_gap = 6.0 * scale;
-    let import_w = 82.0 * scale;
-    let export_w = 82.0 * scale;
-    let restore_w = 108.0 * scale;
+    let btn_gap = 5.0 * scale;
+    let btn_pad = 12.0 * scale;
+    let import_w = measure_native_text_width("Import JSON", 12.0 * scale, false) + btn_pad;
+    let export_w = measure_native_text_width("Export JSON", 12.0 * scale, false) + btn_pad;
+    let restore_w = measure_native_text_width("Restore Latest", 12.0 * scale, false) + btn_pad;
     let import_rect = ShellRect::new(
         card.right() - 14.0 * scale - import_w,
         action_y,
@@ -1241,9 +1361,9 @@ fn draw_onboard_slots_card(
     canvas.draw_text(
         ShellRect::new(x + 14.0 * scale, action_y, status_w, btn_h),
         status_text,
-        10.0 * scale,
+        12.0 * scale,
         500,
-        true,
+        false,
         to_shell_color(theme.colors.text_tertiary),
         TextAlign::Left,
         false,
@@ -1253,7 +1373,7 @@ fn draw_onboard_slots_card(
         canvas,
         restore_rect,
         "Restore Latest",
-        10.0 * scale,
+        12.0 * scale,
         scale,
         theme,
         can_restore,
@@ -1268,7 +1388,7 @@ fn draw_onboard_slots_card(
         canvas,
         export_rect,
         "Export JSON",
-        10.0 * scale,
+        12.0 * scale,
         scale,
         theme,
         can_export,
@@ -1283,7 +1403,7 @@ fn draw_onboard_slots_card(
         canvas,
         import_rect,
         "Import JSON",
-        10.0 * scale,
+        12.0 * scale,
         scale,
         theme,
         enabled,
@@ -1312,9 +1432,7 @@ fn draw_dpi_card(
     let show_xy_toggle = device.panel.supports_independent_xy;
     let show_y_slider = show_xy_toggle && device.panel.independent_xy_enabled;
     let show_lod = device.panel.supports_lod;
-    let card_h = 122.0 * scale
-        + if show_y_slider { 34.0 * scale } else { 0.0 }
-        + if show_lod { 34.0 * scale } else { 0.0 };
+    let card_h = dpi_card_h(device, scale);
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
@@ -1324,10 +1442,10 @@ fn draw_dpi_card(
     let alpha_mult = if enabled { 255 } else { 115 };
 
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.35, 20.0 * scale),
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.35, 22.0 * scale),
         "DPI Stages",
-        13.0 * scale,
-        600,
+        14.5 * scale,
+        700,
         false,
         to_shell_color(theme.colors.text_primary),
         TextAlign::Left,
@@ -1341,12 +1459,12 @@ fn draw_dpi_card(
         } else {
             "LINK X/Y: OFF"
         };
-        let pw = measure_text_width(lbl, 9.5 * scale, true) + 16.0 * scale;
+        let pw = measure_native_text_width(lbl, 12.0 * scale, false) + 18.0 * scale;
         let pr = ShellRect::new(
             card.right() - pw - 14.0 * scale,
             y + 9.0 * scale,
             pw,
-            21.0 * scale,
+            23.0 * scale,
         );
         let fill = if !linked {
             to_shell_color(theme.colors.accent_bg)
@@ -1363,9 +1481,9 @@ fn draw_dpi_card(
         canvas.draw_text(
             pr,
             lbl,
-            9.5 * scale,
-            700,
-            true,
+            12.0 * scale,
+            600,
+            false,
             if !linked {
                 to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
             } else {
@@ -1384,7 +1502,7 @@ fn draw_dpi_card(
                 20.0 * scale,
             ),
             format!("{} stages · 50 DPI step", dpi.stages.len()),
-            10.5 * scale,
+            12.0 * scale,
             500,
             true,
             to_shell_color(theme.colors.text_tertiary),
@@ -1451,7 +1569,7 @@ fn draw_dpi_card(
         canvas.draw_text(
             ShellRect::new(x + 14.0 * scale, row_y, x_prefix_w, readout_h),
             "X",
-            10.5 * scale,
+            12.0 * scale,
             700,
             true,
             to_shell_color(theme.colors.text_secondary),
@@ -1493,7 +1611,7 @@ fn draw_dpi_card(
         canvas.draw_text(
             ShellRect::new(x + 14.0 * scale, row_y, x_prefix_w, readout_h),
             "Y",
-            10.5 * scale,
+            12.0 * scale,
             700,
             true,
             to_shell_color(theme.colors.text_secondary),
@@ -1537,7 +1655,7 @@ fn draw_dpi_card(
         canvas.draw_text(
             ShellRect::new(x + 14.0 * scale, pill_y, lod_label_w, pill_h),
             "LOD:",
-            10.5 * scale,
+            12.0 * scale,
             700,
             true,
             to_shell_color(theme.colors.text_secondary),
@@ -1575,7 +1693,7 @@ fn draw_dpi_card(
             canvas.draw_text(
                 pr,
                 *label,
-                10.0 * scale,
+                12.0 * scale,
                 700,
                 true,
                 if active {
@@ -1605,7 +1723,7 @@ fn draw_polling_card(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    let card_h = 78.0 * scale;
+    let card_h = polling_card_h(scale);
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
@@ -1622,10 +1740,10 @@ fn draw_polling_card(
     };
 
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.5, 20.0 * scale),
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.5, 22.0 * scale),
         "USB Polling Rate",
-        13.0 * scale,
-        600,
+        14.5 * scale,
+        700,
         false,
         to_shell_color(theme.colors.text_primary),
         TextAlign::Left,
@@ -1639,7 +1757,7 @@ fn draw_polling_card(
             20.0 * scale,
         ),
         format!("{interval_ms} report interval"),
-        10.5 * scale,
+        12.0 * scale,
         500,
         to_shell_color(theme.colors.text_tertiary),
         TextAlign::Right,
@@ -1679,7 +1797,7 @@ fn draw_polling_card(
             canvas.draw_numeric_text(
                 br,
                 label,
-                10.5 * scale,
+                12.0 * scale,
                 600,
                 if active {
                     to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
@@ -1711,15 +1829,15 @@ fn draw_button_mapping_card(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    let card_h = 152.0 * scale;
+    let card_h = button_mapping_card_h(scale);
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.55, 20.0 * scale),
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.55, 22.0 * scale),
         "Button Mapping",
-        13.0 * scale,
-        600,
+        14.5 * scale,
+        700,
         false,
         to_shell_color(theme.colors.text_primary),
         TextAlign::Left,
@@ -1733,7 +1851,7 @@ fn draw_button_mapping_card(
             20.0 * scale,
         ),
         "5 onboard buttons",
-        10.5 * scale,
+        12.0 * scale,
         500,
         true,
         to_shell_color(theme.colors.text_tertiary),
@@ -1765,7 +1883,7 @@ fn draw_button_mapping_card(
             17.0 * scale,
         ),
         zone.display_name(),
-        11.5 * scale,
+        12.0 * scale,
         600,
         false,
         to_shell_color(theme.colors.text_primary),
@@ -1780,7 +1898,7 @@ fn draw_button_mapping_card(
             14.0 * scale,
         ),
         "Assigned onboard action",
-        9.5 * scale,
+        12.0 * scale,
         500,
         false,
         to_shell_color(theme.colors.text_tertiary),
@@ -1815,7 +1933,7 @@ fn draw_button_mapping_card(
             combo.h,
         ),
         format_button_action(action),
-        11.0 * scale,
+        12.0 * scale,
         600,
         false,
         to_shell_color(theme.colors.text_primary).mul_alpha_u8(alpha_mult),
@@ -1825,7 +1943,7 @@ fn draw_button_mapping_card(
     canvas.draw_text(
         ShellRect::new(combo.right() - 18.0 * scale, combo.y, 14.0 * scale, combo.h),
         "v",
-        9.0 * scale,
+        12.0 * scale,
         600,
         false,
         to_shell_color(theme.colors.text_secondary).mul_alpha_u8(alpha_mult),
@@ -1839,39 +1957,48 @@ fn draw_button_mapping_card(
     ));
 
     let presets = &ButtonActionPreset::MOUSE_PRESETS;
-    let pgap = 4.0 * scale;
-    let py = y + 80.0 * scale;
+    let pgap = 5.0 * scale;
     let ph = 24.0 * scale;
-    let pw =
-        ((w - 28.0 * scale - pgap * (presets.len() as f32 - 1.0)) / presets.len() as f32).max(26.0);
-    for (i, &preset) in presets.iter().enumerate() {
-        let pr = ShellRect::new(x + 14.0 * scale + i as f32 * (pw + pgap), py, pw, ph);
-        let active = action == Some(&preset.to_action());
-        draw_mini_pill(
-            canvas,
-            pr,
-            preset.short_label(),
-            active,
-            enabled,
-            scale,
-            theme,
-        );
-        hits.push(HitRegion::new(
-            pr,
-            HitTarget::SelectMouseActionPreset(preset),
-            enabled,
-        ));
+    let inner_w = w - 28.0 * scale;
+    let row_split = 6usize;
+    for (row_idx, row_slice) in [&presets[..row_split], &presets[row_split..]]
+        .into_iter()
+        .enumerate()
+    {
+        let py = y + (80.0 + row_idx as f32 * 30.0) * scale;
+        let pw = ((inner_w - pgap * (row_slice.len().saturating_sub(1) as f32))
+            / row_slice.len() as f32)
+            .max(36.0 * scale);
+        for (i, &preset) in row_slice.iter().enumerate() {
+            let pr = ShellRect::new(x + 14.0 * scale + i as f32 * (pw + pgap), py, pw, ph);
+            let active = action == Some(&preset.to_action());
+            draw_mini_pill(
+                canvas,
+                pr,
+                preset.short_label(),
+                active,
+                enabled,
+                scale,
+                theme,
+            );
+            hits.push(HitRegion::new(
+                pr,
+                HitTarget::SelectMouseActionPreset(preset),
+                enabled,
+            ));
+        }
     }
 
-    let my = y + 114.0 * scale;
+    let my = y + 144.0 * scale;
     let mh = 26.0 * scale;
-    let mlabel_w = 108.0 * scale;
+    let macro_label = format!("MACRO ({} steps)", device.panel.macro_steps.len());
+    let mlabel_w = measure_native_text_width(&macro_label, 12.0 * scale, false) + 8.0 * scale;
     canvas.draw_text(
         ShellRect::new(x + 14.0 * scale, my, mlabel_w, mh),
-        format!("MACRO ({} steps)", device.panel.macro_steps.len()),
-        9.5 * scale,
+        macro_label,
+        12.0 * scale,
         600,
-        true,
+        false,
         to_shell_color(theme.colors.text_tertiary),
         TextAlign::Left,
         false,
@@ -1908,11 +2035,7 @@ fn draw_lightsync_card(
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
     let show_per_key = device.panel.supports_per_key_rgb;
-    let card_h = if show_per_key {
-        232.0 * scale
-    } else {
-        156.0 * scale
-    };
+    let card_h = lightsync_card_h(device, scale);
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
@@ -1934,17 +2057,18 @@ fn draw_lightsync_card(
     };
 
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.42, 20.0 * scale),
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.42, 22.0 * scale),
         "LIGHTSYNC RGB",
-        13.0 * scale,
-        600,
+        14.5 * scale,
+        700,
         false,
         to_shell_color(theme.colors.text_primary),
         TextAlign::Left,
         false,
     );
-    let sync_w = 88.0 * scale;
-    let sync_h = 20.0 * scale;
+    let sync_label = "SYNC ALL RGB";
+    let sync_w = measure_native_text_width(sync_label, 12.0 * scale, false) + 18.0 * scale;
+    let sync_h = 22.0 * scale;
     let sync_rect = ShellRect::new(
         card.right() - 14.0 * scale - 74.0 * scale - 8.0 * scale - sync_w,
         y + 10.0 * scale,
@@ -1954,7 +2078,7 @@ fn draw_lightsync_card(
     draw_mini_pill(
         canvas,
         sync_rect,
-        "SYNC ALL RGB",
+        sync_label,
         false,
         enabled && zone.is_some(),
         scale,
@@ -1973,7 +2097,7 @@ fn draw_lightsync_card(
             20.0 * scale,
         ),
         hex_label,
-        11.0 * scale,
+        12.0 * scale,
         600,
         true,
         to_shell_color(theme.colors.accent),
@@ -2012,7 +2136,7 @@ fn draw_lightsync_card(
         canvas.draw_text(
             mr,
             *label,
-            10.5 * scale,
+            12.0 * scale,
             600,
             false,
             if active {
@@ -2066,7 +2190,7 @@ fn draw_lightsync_card(
     canvas.draw_text(
         ShellRect::new(x + 14.0 * scale, by, 72.0 * scale, readout_h),
         "Brightness",
-        11.5 * scale,
+        12.0 * scale,
         500,
         false,
         to_shell_color(theme.colors.text_secondary),
@@ -2109,22 +2233,23 @@ fn draw_lightsync_card(
     if show_per_key {
         let py = y + 152.0 * scale;
         let ph = 28.0 * scale;
-        let label_w = 112.0 * scale;
+        let pk_label = "PER-KEY 0x8081";
+        let label_w = measure_native_text_width(pk_label, 12.0 * scale, false) + 6.0 * scale;
         canvas.draw_text(
             ShellRect::new(x + 14.0 * scale, py, label_w, ph),
-            "PER-KEY (0x8081)",
-            9.5 * scale,
+            pk_label,
+            12.0 * scale,
             600,
-            true,
+            false,
             to_shell_color(theme.colors.text_tertiary),
             TextAlign::Left,
             false,
         );
         let presets = [
-            ("OFF", PerKeyPreset::Off),
+            ("Off", PerKeyPreset::Off),
             ("FPS", PerKeyPreset::FpsWasdZqsd),
             ("MOBA", PerKeyPreset::MobaQwer),
-            ("ARROWS", PerKeyPreset::ArrowsModifiers),
+            ("Arrows", PerKeyPreset::ArrowsModifiers),
         ];
         let pgap = 5.0 * scale;
         let px_start = x + 14.0 * scale + label_w + 6.0 * scale;
@@ -2155,7 +2280,7 @@ fn draw_lightsync_card(
             canvas.draw_text(
                 pr,
                 label,
-                9.5 * scale,
+                12.0 * scale,
                 600,
                 false,
                 if active {
@@ -2175,11 +2300,13 @@ fn draw_lightsync_card(
 
         let ty = y + 188.0 * scale;
         let th = 28.0 * scale;
-        let paint_rect = ShellRect::new(x + 14.0 * scale, ty, 64.0 * scale, th);
+        let paint_label = "PAINT";
+        let paint_w = measure_native_text_width(paint_label, 12.0 * scale, false) + 20.0 * scale;
+        let paint_rect = ShellRect::new(x + 14.0 * scale, ty, paint_w, th);
         draw_mini_pill(
             canvas,
             paint_rect,
-            "PAINT",
+            paint_label,
             device.panel.per_key_paint_mode,
             enabled,
             scale,
@@ -2191,17 +2318,11 @@ fn draw_lightsync_card(
             enabled,
         ));
 
-        let save_rect = ShellRect::new(paint_rect.right() + 6.0 * scale, ty, 84.0 * scale, th);
+        let save_label = "SAVE THEME";
+        let save_w = measure_native_text_width(save_label, 12.0 * scale, false) + 20.0 * scale;
+        let save_rect = ShellRect::new(paint_rect.right() + 6.0 * scale, ty, save_w, th);
         let can_save = enabled && !device.panel.per_key_painted.is_empty();
-        draw_mini_pill(
-            canvas,
-            save_rect,
-            "SAVE THEME",
-            false,
-            can_save,
-            scale,
-            theme,
-        );
+        draw_mini_pill(canvas, save_rect, save_label, false, can_save, scale, theme);
         hits.push(HitRegion::new(
             save_rect,
             HitTarget::SaveCustomPerKeyTheme,
@@ -2210,8 +2331,8 @@ fn draw_lightsync_card(
 
         let mut tx = save_rect.right() + 6.0 * scale;
         for custom in device.panel.custom_themes.iter().take(3) {
-            let tw = (measure_text_width(custom.name(), 9.5 * scale, false) + 16.0 * scale)
-                .clamp(52.0 * scale, 96.0 * scale);
+            let tw = (measure_native_text_width(custom.name(), 12.0 * scale, false) + 18.0 * scale)
+                .clamp(56.0 * scale, 112.0 * scale);
             if tx + tw > card.right() - 14.0 * scale {
                 break;
             }
@@ -2242,18 +2363,14 @@ fn draw_keyboard_controls_card(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    let card_h = if device.panel.supports_game_mode && device.panel.supports_fn_inversion {
-        112.0 * scale
-    } else {
-        76.0 * scale
-    };
+    let card_h = keyboard_controls_card_h(device, scale);
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.55, 20.0 * scale),
-        "GAME MODE & FN",
-        12.0 * scale,
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.55, 22.0 * scale),
+        "Game Mode & Fn",
+        14.5 * scale,
         700,
         false,
         to_shell_color(theme.colors.text_primary),
@@ -2268,7 +2385,7 @@ fn draw_keyboard_controls_card(
             20.0 * scale,
         ),
         "0x4521/0x4522 · 0x40A3",
-        9.5 * scale,
+        12.0 * scale,
         500,
         true,
         to_shell_color(theme.colors.text_tertiary),
@@ -2322,7 +2439,7 @@ fn draw_keyboard_controls_card(
         canvas.draw_text(
             ShellRect::new(x + 14.0 * scale, ry, w * 0.56, ph),
             "FN LOCK (F1-F12 / MEDIA)",
-            10.5 * scale,
+            12.0 * scale,
             600,
             false,
             to_shell_color(theme.colors.text_secondary),
@@ -2378,8 +2495,8 @@ fn draw_mini_pill(
     canvas.draw_text(
         rect,
         label,
-        9.0 * scale,
-        700,
+        12.0 * scale,
+        600,
         false,
         if active {
             to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
@@ -2404,7 +2521,7 @@ fn draw_key_remap_card(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    let card_h = 116.0 * scale;
+    let card_h = key_remap_card_h(scale);
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
@@ -2419,10 +2536,10 @@ fn draw_key_remap_card(
         .map(|m| &m.action);
 
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.55, 20.0 * scale),
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.55, 22.0 * scale),
         "Key Remap & Macros",
-        13.0 * scale,
-        600,
+        14.5 * scale,
+        700,
         false,
         to_shell_color(theme.colors.text_primary),
         TextAlign::Left,
@@ -2436,7 +2553,7 @@ fn draw_key_remap_card(
             20.0 * scale,
         ),
         format!("Key: {}", key.label),
-        10.5 * scale,
+        12.0 * scale,
         600,
         true,
         to_shell_color(theme.colors.accent),
@@ -2460,7 +2577,7 @@ fn draw_key_remap_card(
             17.0 * scale,
         ),
         format!("{} key binding", key.label),
-        11.5 * scale,
+        12.0 * scale,
         600,
         false,
         to_shell_color(theme.colors.text_primary),
@@ -2478,7 +2595,7 @@ fn draw_key_remap_card(
             "{} custom bindings in profile",
             device.panel.button_mappings.len()
         ),
-        9.5 * scale,
+        12.0 * scale,
         500,
         false,
         to_shell_color(theme.colors.text_tertiary),
@@ -2513,7 +2630,7 @@ fn draw_key_remap_card(
             combo.h,
         ),
         format_button_action(action),
-        11.0 * scale,
+        12.0 * scale,
         600,
         false,
         to_shell_color(theme.colors.text_primary).mul_alpha_u8(alpha_mult),
@@ -2523,7 +2640,7 @@ fn draw_key_remap_card(
     canvas.draw_text(
         ShellRect::new(combo.right() - 18.0 * scale, combo.y, 14.0 * scale, combo.h),
         "v",
-        9.0 * scale,
+        12.0 * scale,
         600,
         false,
         to_shell_color(theme.colors.text_secondary).mul_alpha_u8(alpha_mult),
@@ -2533,28 +2650,36 @@ fn draw_key_remap_card(
     hits.push(HitRegion::new(combo, HitTarget::CycleKeyAction, enabled));
 
     let presets = &ButtonActionPreset::KEY_PRESETS;
-    let pgap = 4.0 * scale;
-    let py = y + 80.0 * scale;
+    let pgap = 5.0 * scale;
     let ph = 24.0 * scale;
-    let pw =
-        ((w - 28.0 * scale - pgap * (presets.len() as f32 - 1.0)) / presets.len() as f32).max(30.0);
-    for (i, &preset) in presets.iter().enumerate() {
-        let pr = ShellRect::new(x + 14.0 * scale + i as f32 * (pw + pgap), py, pw, ph);
-        let active = action == Some(&preset.to_action());
-        draw_mini_pill(
-            canvas,
-            pr,
-            preset.short_label(),
-            active,
-            enabled,
-            scale,
-            theme,
-        );
-        hits.push(HitRegion::new(
-            pr,
-            HitTarget::SelectKeyActionPreset(preset),
-            enabled,
-        ));
+    let inner_w = w - 28.0 * scale;
+    let row_split = 5usize;
+    for (row_idx, row_slice) in [&presets[..row_split], &presets[row_split..]]
+        .into_iter()
+        .enumerate()
+    {
+        let py = y + (80.0 + row_idx as f32 * 30.0) * scale;
+        let pw = ((inner_w - pgap * (row_slice.len().saturating_sub(1) as f32))
+            / row_slice.len() as f32)
+            .max(36.0 * scale);
+        for (i, &preset) in row_slice.iter().enumerate() {
+            let pr = ShellRect::new(x + 14.0 * scale + i as f32 * (pw + pgap), py, pw, ph);
+            let active = action == Some(&preset.to_action());
+            draw_mini_pill(
+                canvas,
+                pr,
+                preset.short_label(),
+                active,
+                enabled,
+                scale,
+                theme,
+            );
+            hits.push(HitRegion::new(
+                pr,
+                HitTarget::SelectKeyActionPreset(preset),
+                enabled,
+            ));
+        }
     }
     card.bottom()
 }
@@ -2571,16 +2696,16 @@ fn draw_sidetone_card(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    let card_h = 84.0 * scale;
+    let card_h = sidetone_card_h(scale);
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
     let pct = device.panel.sidetone.map_or(0, |s| s.as_percent());
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.65, 20.0 * scale),
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.65, 22.0 * scale),
         "Native USB HID Sidetone",
-        13.0 * scale,
-        600,
+        14.5 * scale,
+        700,
         false,
         to_shell_color(theme.colors.text_primary),
         TextAlign::Left,
@@ -2591,10 +2716,10 @@ fn draw_sidetone_card(
             x + w * 0.60,
             y + 10.0 * scale,
             w * 0.40 - 14.0 * scale,
-            20.0 * scale,
+            22.0 * scale,
         ),
         "HID++ 0x8300",
-        10.5 * scale,
+        12.0 * scale,
         500,
         true,
         to_shell_color(theme.colors.text_tertiary),
@@ -2633,6 +2758,19 @@ fn draw_sidetone_card(
     card.bottom()
 }
 
+fn format_eq_freq_label(freq_hz: u16) -> String {
+    if freq_hz >= 1000 {
+        let khz = freq_hz / 1000;
+        if freq_hz % 1000 == 0 {
+            format!("{khz} kHz")
+        } else {
+            format!("{:.1} kHz", f32::from(freq_hz) / 1000.0)
+        }
+    } else {
+        format!("{freq_hz} Hz")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_headset_eq_card(
     canvas: &mut Canvas,
@@ -2645,7 +2783,7 @@ fn draw_headset_eq_card(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    let card_h = 176.0 * scale;
+    let card_h = headset_eq_card_h(scale);
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
@@ -2655,9 +2793,9 @@ fn draw_headset_eq_card(
     let alpha_mult = if enabled { 255 } else { 115 };
 
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.56, 20.0 * scale),
-        "HARDWARE EQ (0x8310)",
-        12.0 * scale,
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.48, 22.0 * scale),
+        "Hardware EQ",
+        14.5 * scale,
         700,
         false,
         to_shell_color(theme.colors.text_primary),
@@ -2666,16 +2804,13 @@ fn draw_headset_eq_card(
     );
     canvas.draw_text(
         ShellRect::new(
-            x + w * 0.52,
+            x + w * 0.44,
             y + 10.0 * scale,
-            w * 0.48 - 14.0 * scale,
-            20.0 * scale,
+            w * 0.56 - 14.0 * scale,
+            22.0 * scale,
         ),
-        format!(
-            "{} bands · {}..+{} dB",
-            eq.info.band_count, eq.info.db_min, eq.info.db_max
-        ),
-        10.0 * scale,
+        format!("HID++ 0x8310 · {} bands", eq.info.band_count),
+        12.0 * scale,
         500,
         true,
         to_shell_color(theme.colors.text_tertiary),
@@ -2684,15 +2819,15 @@ fn draw_headset_eq_card(
     );
 
     let presets = [
-        (HeadsetEqPreset::Flat, "FLAT"),
-        (HeadsetEqPreset::BassBoost, "BASS"),
+        (HeadsetEqPreset::Flat, "Flat"),
+        (HeadsetEqPreset::BassBoost, "Bass"),
         (HeadsetEqPreset::FpsFootsteps, "FPS"),
-        (HeadsetEqPreset::VoiceClarity, "VOICE"),
+        (HeadsetEqPreset::VoiceClarity, "Voice"),
     ];
     let p_gap = 6.0 * scale;
-    let p_w = ((w - 28.0 * scale - p_gap * 3.0) / 4.0).max(48.0);
-    let p_y = y + 36.0 * scale;
-    let p_h = 26.0 * scale;
+    let p_w = ((w - 28.0 * scale - p_gap * 3.0) / 4.0).max(52.0 * scale);
+    let p_y = y + 38.0 * scale;
+    let p_h = 28.0 * scale;
     for (idx, (preset, label)) in presets.iter().enumerate() {
         let pr = ShellRect::new(x + 14.0 * scale + idx as f32 * (p_w + p_gap), p_y, p_w, p_h);
         let active = device.panel.headset_eq_preset == Some(*preset);
@@ -2711,9 +2846,9 @@ fn draw_headset_eq_card(
         canvas.draw_text(
             pr,
             *label,
-            10.0 * scale,
-            700,
-            true,
+            12.5 * scale,
+            600,
+            false,
             if active {
                 to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
             } else {
@@ -2731,12 +2866,18 @@ fn draw_headset_eq_card(
 
     let bands = eq.bands();
     let count = bands.len().max(1);
-    let b_gap = 6.0 * scale;
-    let col_w = ((w - 28.0 * scale - b_gap * (count as f32 - 1.0)) / count as f32).max(18.0);
-    let meter_top = y + 86.0 * scale;
-    let meter_h = 62.0 * scale;
+    let b_gap = 8.0 * scale;
+    let col_w =
+        ((w - 28.0 * scale - b_gap * (count as f32 - 1.0)) / count as f32).max(38.0 * scale);
+    let gain_y = y + 74.0 * scale;
+    let plus_y = y + 92.0 * scale;
+    let meter_top = y + 108.0 * scale;
+    let meter_h = 70.0 * scale;
     let mid_y = meter_top + meter_h * 0.5;
+    let minus_y = meter_top + meter_h + 2.0 * scale;
+    let freq_y = minus_y + 14.0 * scale;
     let span = f32::from(eq.info.db_max.max((-eq.info.db_min).max(1)));
+    let accent_col = to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult);
 
     for (idx, band) in bands.iter().enumerate() {
         let bx = x + 14.0 * scale + idx as f32 * (col_w + b_gap);
@@ -2746,46 +2887,78 @@ fn draw_headset_eq_card(
             format!("{}", band.gain_db)
         };
         canvas.draw_numeric_text(
-            ShellRect::new(bx, y + 68.0 * scale, col_w, 16.0 * scale),
+            ShellRect::new(bx, gain_y, col_w, 18.0 * scale),
             gain_lbl,
-            9.5 * scale,
+            12.0 * scale,
             600,
-            to_shell_color(if band.gain_db == 0 {
-                theme.colors.text_secondary
+            if band.gain_db == 0 {
+                to_shell_color(theme.colors.text_secondary).mul_alpha_u8(alpha_mult)
             } else {
-                theme.colors.accent
-            })
-            .mul_alpha_u8(alpha_mult),
+                accent_col
+            },
             TextAlign::Center,
         );
+        canvas.draw_text(
+            ShellRect::new(bx, plus_y, col_w, 14.0 * scale),
+            "+",
+            12.0 * scale,
+            600,
+            false,
+            to_shell_color(theme.colors.text_tertiary).mul_alpha_u8(alpha_mult),
+            TextAlign::Center,
+            false,
+        );
 
-        let bar_w = (col_w * 0.42).clamp(8.0 * scale, 18.0 * scale);
+        let bar_w = (col_w * 0.28).clamp(10.0 * scale, 16.0 * scale);
         let track = ShellRect::new(bx + (col_w - bar_w) * 0.5, meter_top, bar_w, meter_h);
         canvas.fill_rounded_rect(
             track,
-            4.0 * scale,
-            to_shell_color(theme.colors.input_well).mul_alpha_u8(alpha_mult),
+            5.0 * scale,
+            to_shell_color(theme.colors.surface_raised).mul_alpha_u8(alpha_mult),
+        );
+        canvas.stroke_rounded_rect(
+            track,
+            5.0 * scale,
+            1.0,
+            to_shell_color(theme.colors.border_strong).mul_alpha_u8(alpha_mult),
         );
         canvas.draw_hline(
-            track.x,
+            track.x - 4.0 * scale,
             mid_y,
-            track.w,
-            to_shell_color(theme.colors.border_strong),
+            track.w + 8.0 * scale,
+            to_shell_color(theme.colors.text_tertiary).mul_alpha_u8(alpha_mult),
         );
 
         let frac = (f32::from(band.gain_db) / span).clamp(-1.0, 1.0);
+        let half_travel = meter_h * 0.5 - 5.0 * scale;
+        let thumb_y = mid_y - frac * half_travel;
         if frac.abs() > 0.01 {
-            let fill_h = (frac.abs() * (meter_h * 0.5 - 2.0 * scale)).max(2.0 * scale);
+            let fill_h = (frac.abs() * half_travel).max(2.0 * scale);
             let fill_y = if frac > 0.0 { mid_y - fill_h } else { mid_y };
             canvas.fill_rounded_rect(
-                ShellRect::new(track.x + 1.0, fill_y, (track.w - 2.0).max(2.0), fill_h),
+                ShellRect::new(track.x + 1.5, fill_y, (track.w - 3.0).max(2.0), fill_h),
                 3.0 * scale,
-                to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult),
+                accent_col,
             );
         }
+        let thumb_w = bar_w + 10.0 * scale;
+        let thumb_h = 7.0 * scale;
+        let thumb = ShellRect::new(
+            track.x + (track.w - thumb_w) * 0.5,
+            thumb_y - thumb_h * 0.5,
+            thumb_w,
+            thumb_h,
+        );
+        canvas.fill_rounded_rect(thumb, thumb_h * 0.5, accent_col);
+        canvas.stroke_rounded_rect(
+            thumb,
+            thumb_h * 0.5,
+            1.0,
+            to_shell_color(theme.colors.accent_ink).mul_alpha_u8(alpha_mult),
+        );
 
         hits.push(HitRegion::new(
-            ShellRect::new(bx, meter_top, col_w, meter_h * 0.5),
+            ShellRect::new(bx, plus_y, col_w, mid_y - plus_y),
             HitTarget::AdjustHeadsetEqBand {
                 band_index: idx,
                 delta_db: 1,
@@ -2793,7 +2966,7 @@ fn draw_headset_eq_card(
             enabled,
         ));
         hits.push(HitRegion::new(
-            ShellRect::new(bx, mid_y, col_w, meter_h * 0.5),
+            ShellRect::new(bx, mid_y, col_w, minus_y + 14.0 * scale - mid_y),
             HitTarget::AdjustHeadsetEqBand {
                 band_index: idx,
                 delta_db: -1,
@@ -2801,23 +2974,23 @@ fn draw_headset_eq_card(
             enabled,
         ));
 
-        let freq_lbl = if band.frequency_hz >= 1000 {
-            let khz = band.frequency_hz / 1000;
-            if band.frequency_hz % 1000 == 0 {
-                format!("{khz}k")
-            } else {
-                format!("{:.1}k", f32::from(band.frequency_hz) / 1000.0)
-            }
-        } else {
-            format!("{}", band.frequency_hz)
-        };
         canvas.draw_text(
-            ShellRect::new(bx, meter_top + meter_h + 4.0 * scale, col_w, 16.0 * scale),
-            freq_lbl,
-            9.0 * scale,
-            500,
-            true,
+            ShellRect::new(bx, minus_y, col_w, 14.0 * scale),
+            "-",
+            12.0 * scale,
+            600,
+            false,
             to_shell_color(theme.colors.text_tertiary).mul_alpha_u8(alpha_mult),
+            TextAlign::Center,
+            false,
+        );
+        canvas.draw_text(
+            ShellRect::new(bx, freq_y, col_w, 18.0 * scale),
+            format_eq_freq_label(band.frequency_hz),
+            12.0 * scale,
+            500,
+            false,
+            to_shell_color(theme.colors.text_secondary).mul_alpha_u8(alpha_mult),
             TextAlign::Center,
             false,
         );
@@ -2838,7 +3011,7 @@ fn draw_auto_power_off_card(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
-    let card_h = 74.0 * scale;
+    let card_h = auto_power_off_card_h(scale);
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
@@ -2849,9 +3022,9 @@ fn draw_auto_power_off_card(
     let alpha_mult = if enabled { 255 } else { 115 };
 
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.62, 20.0 * scale),
-        "AUTO POWER OFF (0x1F20)",
-        12.0 * scale,
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.56, 22.0 * scale),
+        "Auto Power Off",
+        14.5 * scale,
         700,
         false,
         to_shell_color(theme.colors.text_primary),
@@ -2860,21 +3033,21 @@ fn draw_auto_power_off_card(
     );
     canvas.draw_text(
         ShellRect::new(
-            x + w * 0.60,
+            x + w * 0.52,
             y + 10.0 * scale,
-            w * 0.40 - 14.0 * scale,
-            20.0 * scale,
+            w * 0.48 - 14.0 * scale,
+            22.0 * scale,
         ),
-        current.to_string(),
-        10.5 * scale,
-        600,
+        format!("HID++ 0x1F20 · {current}"),
+        12.0 * scale,
+        500,
         true,
         to_shell_color(theme.colors.accent),
         TextAlign::Right,
         false,
     );
 
-    let presets = [(0u8, "OFF"), (5, "5m"), (15, "15m"), (30, "30m")];
+    let presets = [(0u8, "Off"), (5, "5m"), (15, "15m"), (30, "30m")];
     let gap = 6.0 * scale;
     let btn_w = ((w - 28.0 * scale - gap * 3.0) / 4.0).max(48.0);
     let by = y + 36.0 * scale;
@@ -2898,9 +3071,9 @@ fn draw_auto_power_off_card(
         canvas.draw_text(
             br,
             *label,
-            10.5 * scale,
-            700,
-            true,
+            12.5 * scale,
+            600,
+            false,
             if active {
                 to_shell_color(theme.colors.accent).mul_alpha_u8(alpha_mult)
             } else {
@@ -2934,19 +3107,14 @@ fn draw_automation_card(
     let visible_rules = view.rules.len().min(4);
     let row_h = 30.0 * scale;
     let row_gap = 5.0 * scale;
-    let rules_h = if visible_rules == 0 {
-        26.0 * scale
-    } else {
-        visible_rules as f32 * row_h + (visible_rules.saturating_sub(1)) as f32 * row_gap
-    };
-    let card_h = 62.0 * scale + rules_h + 112.0 * scale;
+    let card_h = automation_card_h(controller, scale);
     let card = ShellRect::new(x, y, w, card_h);
     draw_card_frame(canvas, card, scale, theme);
 
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.65, 20.0 * scale),
-        "AUTOMATION & STARTUP",
-        11.5 * scale,
+        ShellRect::new(x + 14.0 * scale, y + 10.0 * scale, w * 0.65, 22.0 * scale),
+        "Automation & Startup",
+        14.5 * scale,
         700,
         false,
         to_shell_color(theme.colors.text_primary),
@@ -2954,8 +3122,8 @@ fn draw_automation_card(
         false,
     );
 
-    let toggle_w = 50.0 * scale;
-    let toggle_h = 22.0 * scale;
+    let toggle_w = 54.0 * scale;
+    let toggle_h = 24.0 * scale;
     let master_rect = ShellRect::new(
         card.right() - toggle_w - 14.0 * scale,
         y + 9.0 * scale,
@@ -2980,7 +3148,7 @@ fn draw_automation_card(
         .max(0.0)
         .min((w - 28.0 * scale).max(0.0));
     let fg_pill_w = view.foreground_process.as_deref().map_or(0.0, |proc_name| {
-        (measure_text_width(proc_name, 10.0 * scale, true) + 16.0 * scale).min(max_fg_pill_w)
+        (measure_native_text_width(proc_name, 12.0 * scale, true) + 18.0 * scale).min(max_fg_pill_w)
     });
     let status_w = (w
         - 44.0 * scale
@@ -2991,9 +3159,9 @@ fn draw_automation_card(
         })
     .max(40.0 * scale);
     canvas.draw_text(
-        ShellRect::new(x + 28.0 * scale, status_y, status_w, 18.0 * scale),
+        ShellRect::new(x + 28.0 * scale, status_y, status_w, 20.0 * scale),
         view.status_label,
-        10.5 * scale,
+        12.0 * scale,
         500,
         false,
         to_shell_color(theme.colors.text_secondary),
@@ -3006,14 +3174,14 @@ fn draw_automation_card(
                 card.right() - fg_pill_w - 14.0 * scale,
                 status_y,
                 fg_pill_w,
-                18.0 * scale,
+                20.0 * scale,
             );
             canvas.fill_rounded_rect(pr, 5.0 * scale, to_shell_color(theme.colors.input_well));
             canvas.stroke_rounded_rect(pr, 5.0 * scale, 1.0, to_shell_color(theme.colors.border));
             canvas.draw_text(
                 pr,
                 proc_name.clone(),
-                10.0 * scale,
+                12.0 * scale,
                 500,
                 true,
                 to_shell_color(theme.colors.text_primary),
@@ -3023,12 +3191,12 @@ fn draw_automation_card(
         }
     }
 
-    let mut ry = y + 60.0 * scale;
+    let mut ry = y + 64.0 * scale;
     if visible_rules == 0 {
         canvas.draw_text(
             ShellRect::new(x + 14.0 * scale, ry, w - 28.0 * scale, 22.0 * scale),
             "No auto-switch rules configured",
-            10.5 * scale,
+            12.0 * scale,
             400,
             false,
             to_shell_color(theme.colors.text_tertiary),
@@ -3066,7 +3234,7 @@ fn draw_automation_card(
                     rr.h,
                 ),
                 name_txt,
-                10.5 * scale,
+                12.0 * scale,
                 600,
                 false,
                 to_shell_color(if rule.enabled {
@@ -3080,9 +3248,9 @@ fn draw_automation_card(
             canvas.draw_text(
                 ShellRect::new(rr.right() - summary_w - 8.0 * scale, rr.y, summary_w, rr.h),
                 rule.summary_label.clone(),
-                10.0 * scale,
+                12.0 * scale,
                 500,
-                true,
+                false,
                 to_shell_color(if rule.is_active {
                     theme.colors.success
                 } else {
@@ -3100,7 +3268,7 @@ fn draw_automation_card(
         }
     }
 
-    let alert_div_y = card.bottom() - 106.0 * scale;
+    let alert_div_y = card.bottom() - 118.0 * scale;
     canvas.draw_hline(
         x + 14.0 * scale,
         alert_div_y,
@@ -3108,11 +3276,11 @@ fn draw_automation_card(
         to_shell_color(theme.colors.border),
     );
     let alert_y = alert_div_y + 7.0 * scale;
-    let alert_h = 20.0 * scale;
+    let alert_h = 24.0 * scale;
     canvas.draw_text(
-        ShellRect::new(x + 14.0 * scale, alert_y, w * 0.42, alert_h),
+        ShellRect::new(x + 14.0 * scale, alert_y, w * 0.40, alert_h),
         "Low Battery Alert",
-        10.5 * scale,
+        12.5 * scale,
         500,
         false,
         to_shell_color(theme.colors.text_primary),
@@ -3121,13 +3289,13 @@ fn draw_automation_card(
     );
     let alert_cfg = controller.preferences.battery_alert;
     let alert_options: [(&str, Option<u8>); 4] = [
-        ("OFF", None),
+        ("Off", None),
         ("10%", Some(10)),
         ("15%", Some(15)),
         ("20%", Some(20)),
     ];
-    let pill_w = 40.0 * scale;
-    let pill_gap = 4.0 * scale;
+    let pill_w = 48.0 * scale;
+    let pill_gap = 5.0 * scale;
     let total_pills_w = pill_w * 4.0 + pill_gap * 3.0;
     let mut px = card.right() - 14.0 * scale - total_pills_w;
     for (label, value) in alert_options {
@@ -3145,7 +3313,7 @@ fn draw_automation_card(
         px += pill_w + pill_gap;
     }
 
-    let div_y = card.bottom() - 72.0 * scale;
+    let div_y = card.bottom() - 80.0 * scale;
     canvas.draw_hline(
         x + 14.0 * scale,
         div_y,
@@ -3166,7 +3334,7 @@ fn draw_automation_card(
             toggle_h,
         ),
         startup_label,
-        11.0 * scale,
+        13.0 * scale,
         500,
         false,
         to_shell_color(theme.colors.text_primary),
@@ -3186,7 +3354,7 @@ fn draw_automation_card(
         true,
     ));
 
-    let update_div_y = card.bottom() - 38.0 * scale;
+    let update_div_y = card.bottom() - 42.0 * scale;
     canvas.draw_hline(
         x + 14.0 * scale,
         update_div_y,
@@ -3194,16 +3362,17 @@ fn draw_automation_card(
         to_shell_color(theme.colors.border),
     );
     let update_y = update_div_y + 7.0 * scale;
-    let update_h = 22.0 * scale;
-    let btn_label = "CHECK UPDATES";
-    let btn_w = measure_text_width(btn_label, 9.5 * scale, false) + 18.0 * scale;
+    let update_h = 26.0 * scale;
+    let btn_label = "Check updates";
+    let btn_font = 12.5 * scale;
+    let btn_w = measure_native_text_width(btn_label, btn_font, false) + 24.0 * scale;
     let btn_rect = ShellRect::new(
         card.right() - btn_w - 14.0 * scale,
         update_y,
         btn_w,
         update_h,
     );
-    draw_ghost_button(canvas, btn_rect, btn_label, 9.5 * scale, scale, theme, true);
+    draw_ghost_button(canvas, btn_rect, btn_label, btn_font, scale, theme, true);
     hits.push(HitRegion::new(btn_rect, HitTarget::CheckForUpdates, true));
 
     let (update_text, update_color) = match &controller.update_status {
@@ -3229,7 +3398,7 @@ fn draw_automation_card(
             update_h,
         ),
         update_text,
-        10.5 * scale,
+        12.0 * scale,
         500,
         false,
         to_shell_color(update_color),
@@ -3267,9 +3436,9 @@ fn draw_toggle_pill(
     canvas.draw_text(
         rect,
         label,
-        10.0 * scale,
-        700,
-        true,
+        12.0 * scale,
+        600,
+        false,
         fg,
         TextAlign::Center,
         false,
@@ -3288,7 +3457,7 @@ fn draw_v2_notice_card(
     title: &str,
     body: &str,
 ) -> f32 {
-    let card_h = 84.0 * scale;
+    let card_h = v2_notice_card_h(scale);
     let card = ShellRect::new(x, y, w, card_h);
     canvas.fill_rounded_rect(card, 9.0 * scale, ShellColor::rgba(255, 255, 255, 7));
     canvas.stroke_dashed_rounded_rect(
@@ -3301,9 +3470,9 @@ fn draw_v2_notice_card(
     );
     let badge_rect = ShellRect::new(
         x + 12.0 * scale,
-        y + 12.0 * scale,
-        26.0 * scale,
-        18.0 * scale,
+        y + 11.0 * scale,
+        30.0 * scale,
+        20.0 * scale,
     );
     canvas.fill_rounded_rect(
         badge_rect,
@@ -3319,9 +3488,9 @@ fn draw_v2_notice_card(
     canvas.draw_text(
         badge_rect,
         badge,
-        10.0 * scale,
-        700,
-        true,
+        12.0 * scale,
+        600,
+        false,
         to_shell_color(theme.colors.accent),
         TextAlign::Center,
         false,
@@ -3329,12 +3498,12 @@ fn draw_v2_notice_card(
     canvas.draw_text(
         ShellRect::new(
             badge_rect.right() + 8.0 * scale,
-            y + 11.0 * scale,
-            w - 58.0 * scale,
-            20.0 * scale,
+            y + 10.0 * scale,
+            w - 62.0 * scale,
+            22.0 * scale,
         ),
         title,
-        12.5 * scale,
+        13.5 * scale,
         600,
         false,
         to_shell_color(theme.colors.text_primary),
@@ -3346,10 +3515,10 @@ fn draw_v2_notice_card(
             x + 12.0 * scale,
             y + 36.0 * scale,
             w - 24.0 * scale,
-            40.0 * scale,
+            44.0 * scale,
         ),
         body,
-        11.0 * scale,
+        12.0 * scale,
         400,
         false,
         to_shell_color(theme.colors.text_secondary),
@@ -3388,11 +3557,11 @@ fn draw_commit_bar(
             ShellRect::new(
                 rect.x + 30.0 * scale,
                 rect.y,
-                rect.w - 150.0 * scale,
+                rect.w - 154.0 * scale,
                 rect.h,
             ),
             status,
-            11.5 * scale,
+            12.0 * scale,
             500,
             false,
             to_shell_color(theme.colors.text_secondary),
@@ -3400,11 +3569,11 @@ fn draw_commit_bar(
             false,
         );
         canvas.draw_text(
-            ShellRect::new(rect.right() - 120.0 * scale, rect.y, 102.0 * scale, rect.h),
+            ShellRect::new(rect.right() - 124.0 * scale, rect.y, 108.0 * scale, rect.h),
             "Zero telemetry",
-            11.0 * scale,
+            12.0 * scale,
             500,
-            true,
+            false,
             to_shell_color(theme.colors.text_tertiary),
             TextAlign::Right,
             false,
@@ -3418,7 +3587,7 @@ fn draw_commit_bar(
 
     let btn_h = 30.0 * scale;
     let btn_y = rect.y + (rect.h - btn_h) * 0.5;
-    let primary_w = measure_text_width(primary_label, 11.5 * scale, false) + 26.0 * scale;
+    let primary_w = measure_native_text_width(primary_label, 12.5 * scale, false) + 28.0 * scale;
     let primary_rect = ShellRect::new(
         rect.right() - primary_w - 16.0 * scale,
         btn_y,
@@ -3429,7 +3598,7 @@ fn draw_commit_bar(
         canvas,
         primary_rect,
         primary_label,
-        11.5 * scale,
+        12.5 * scale,
         scale,
         theme,
         can_write,
@@ -3442,9 +3611,9 @@ fn draw_commit_bar(
 
     let mut status_right = primary_rect.x - 14.0 * scale;
     if can_revert {
-        let rev_w = 64.0 * scale;
+        let rev_w = measure_native_text_width("Revert", 12.5 * scale, false) + 24.0 * scale;
         let rev_rect = ShellRect::new(primary_rect.x - rev_w - 8.0 * scale, btn_y, rev_w, btn_h);
-        draw_ghost_button(canvas, rev_rect, "Revert", 11.5 * scale, scale, theme, true);
+        draw_ghost_button(canvas, rev_rect, "Revert", 12.5 * scale, scale, theme, true);
         hits.push(HitRegion::new(rev_rect, HitTarget::RevertChanges, true));
         status_right = rev_rect.x - 12.0 * scale;
     }
@@ -3457,9 +3626,9 @@ fn draw_commit_bar(
             rect.h,
         ),
         status,
-        11.0 * scale,
+        12.0 * scale,
         500,
-        true,
+        false,
         to_shell_color(theme.colors.text_secondary),
         TextAlign::Left,
         false,
@@ -3500,7 +3669,7 @@ fn draw_empty_workspace(
     canvas.draw_text(
         ShellRect::new(card.x + 24.0 * scale, card.y + 54.0 * scale, card.w - 48.0 * scale, 42.0 * scale),
         "Connect a device via USB or LIGHTSPEED receiver, or run Import G HUB to preview local profiles.",
-        11.5 * scale,
+        12.0 * scale,
         400,
         false,
         to_shell_color(theme.colors.text_secondary),
@@ -3524,7 +3693,7 @@ fn draw_empty_workspace(
         canvas,
         rescan,
         "Rescan HID",
-        11.5 * scale,
+        12.0 * scale,
         scale,
         theme,
         true,
@@ -3533,7 +3702,7 @@ fn draw_empty_workspace(
         canvas,
         import,
         "Import G HUB",
-        11.5 * scale,
+        12.0 * scale,
         scale,
         theme,
         true,
@@ -3576,11 +3745,26 @@ fn draw_import_modal(
         || "Import Logitech G HUB settings.db".to_string(),
         |p| p.headline.clone(),
     );
+    let close_w = 98.0 * scale;
+    let close_rect = ShellRect::new(
+        card.right() - pad - close_w,
+        card.y + 17.0 * scale,
+        close_w,
+        26.0 * scale,
+    );
+    let badge_label = "Read-only SQLite";
+    let badge_w = measure_native_text_width(badge_label, 12.0 * scale, false) + 20.0 * scale;
+    let badge_rect = ShellRect::new(
+        close_rect.x - 10.0 * scale - badge_w,
+        card.y + 19.0 * scale,
+        badge_w,
+        22.0 * scale,
+    );
     canvas.draw_text(
         ShellRect::new(
             card.x + pad,
             card.y + 16.0 * scale,
-            inner_w * 0.72,
+            (badge_rect.x - (card.x + pad) - 12.0 * scale).max(80.0 * scale),
             28.0 * scale,
         ),
         headline,
@@ -3590,12 +3774,6 @@ fn draw_import_modal(
         to_shell_color(theme.colors.text_primary),
         TextAlign::Left,
         false,
-    );
-    let badge_rect = ShellRect::new(
-        card.right() - pad - 216.0 * scale,
-        card.y + 19.0 * scale,
-        108.0 * scale,
-        22.0 * scale,
     );
     canvas.fill_rounded_rect(
         badge_rect,
@@ -3610,25 +3788,19 @@ fn draw_import_modal(
     );
     canvas.draw_text(
         badge_rect,
-        "Read-only SQLite",
-        10.0 * scale,
+        badge_label,
+        12.0 * scale,
         600,
         false,
         to_shell_color(theme.colors.accent),
         TextAlign::Center,
         false,
     );
-    let close_rect = ShellRect::new(
-        card.right() - pad - 98.0 * scale,
-        card.y + 17.0 * scale,
-        98.0 * scale,
-        26.0 * scale,
-    );
     draw_ghost_button(
         canvas,
         close_rect,
         "← Back",
-        11.0 * scale,
+        12.0 * scale,
         scale,
         theme,
         true,
@@ -3648,15 +3820,32 @@ fn draw_import_modal(
         let src = ShellRect::new(card.x + pad, cy, inner_w, src_h);
         canvas.fill_rounded_rect(src, 8.0 * scale, to_shell_color(theme.colors.input_well));
         canvas.stroke_rounded_rect(src, 8.0 * scale, 1.0, to_shell_color(theme.colors.border));
+        let browse_w = 68.0 * scale;
+        let browse = ShellRect::new(
+            src.right() - 12.0 * scale - browse_w,
+            src.y + 13.0 * scale,
+            browse_w,
+            26.0 * scale,
+        );
+        let untouched_label = "File untouched";
+        let untouched_w =
+            measure_native_text_width(untouched_label, 12.0 * scale, false) + 20.0 * scale;
+        let untouched = ShellRect::new(
+            browse.x - 8.0 * scale - untouched_w,
+            src.y + 15.0 * scale,
+            untouched_w,
+            22.0 * scale,
+        );
+        let src_text_w = (untouched.x - (src.x + 12.0 * scale) - 10.0 * scale).max(80.0 * scale);
         canvas.draw_text(
             ShellRect::new(
                 src.x + 12.0 * scale,
                 src.y + 7.0 * scale,
-                src.w - 190.0 * scale,
+                src_text_w,
                 16.0 * scale,
             ),
             "Detected local SQLite database (opened read-only)",
-            10.5 * scale,
+            12.0 * scale,
             500,
             false,
             to_shell_color(theme.colors.text_secondary),
@@ -3668,22 +3857,16 @@ fn draw_import_modal(
             ShellRect::new(
                 src.x + 12.0 * scale,
                 src.y + 26.0 * scale,
-                src.w - 190.0 * scale,
+                src_text_w,
                 18.0 * scale,
             ),
             format!("{} ({kb} KB)", preview.source_label),
-            11.0 * scale,
+            12.0 * scale,
             500,
             true,
             to_shell_color(theme.colors.text_primary),
             TextAlign::Left,
             false,
-        );
-        let untouched = ShellRect::new(
-            src.right() - 180.0 * scale,
-            src.y + 15.0 * scale,
-            92.0 * scale,
-            22.0 * scale,
         );
         canvas.fill_rounded_rect(
             untouched,
@@ -3698,25 +3881,19 @@ fn draw_import_modal(
         );
         canvas.draw_text(
             untouched,
-            "File untouched",
-            10.0 * scale,
+            untouched_label,
+            12.0 * scale,
             600,
             false,
             to_shell_color(theme.colors.success),
             TextAlign::Center,
             false,
         );
-        let browse = ShellRect::new(
-            src.right() - 80.0 * scale,
-            src.y + 13.0 * scale,
-            68.0 * scale,
-            26.0 * scale,
-        );
         draw_ghost_button(
             canvas,
             browse,
             "Browse...",
-            10.5 * scale,
+            12.0 * scale,
             scale,
             theme,
             true,
@@ -3742,19 +3919,24 @@ fn draw_import_modal(
                     to_shell_color(theme.colors.text_secondary),
                 ),
             };
-            let wh = 34.0 * scale;
+            let warning_text = format!("{} · {}", warning.title, warning.detail);
+            let wraps = measure_native_text_width(&warning_text, 12.0 * scale, false)
+                > (inner_w - 24.0 * scale);
+            let wh = if wraps { 44.0 * scale } else { 32.0 * scale };
             let wr = ShellRect::new(card.x + pad, cy, inner_w, wh);
             canvas.fill_rounded_rect(wr, 7.0 * scale, bg);
             canvas.stroke_rounded_rect(wr, 7.0 * scale, 1.0, border);
+            let ty = if wraps { wr.y + 6.0 * scale } else { wr.y };
+            let th = if wraps { wh - 10.0 * scale } else { wh };
             canvas.draw_text(
-                ShellRect::new(wr.x + 12.0 * scale, wr.y, wr.w - 24.0 * scale, wh),
-                format!("{} · {}", warning.title, warning.detail),
-                10.5 * scale,
+                ShellRect::new(wr.x + 12.0 * scale, ty, wr.w - 24.0 * scale, th),
+                warning_text,
+                12.0 * scale,
                 500,
                 false,
                 fg,
                 TextAlign::Left,
-                false,
+                wraps,
             );
             cy = wr.bottom() + 8.0 * scale;
         }
@@ -3787,7 +3969,7 @@ fn draw_import_modal(
                 canvas.draw_text(
                     cb,
                     "✓",
-                    11.0 * scale,
+                    12.0 * scale,
                     700,
                     false,
                     to_shell_color(theme.colors.accent_ink),
@@ -3826,14 +4008,15 @@ fn draw_import_modal(
                     16.0 * scale,
                 ),
                 format!("Slot {} · {}", row.slot + 1, row.summary_badge),
-                10.5 * scale,
+                12.0 * scale,
                 500,
                 true,
                 to_shell_color(theme.colors.text_secondary),
                 TextAlign::Left,
                 false,
             );
-            let dtag_w = measure_text_width(&row.device_name, 10.0 * scale, false) + 16.0 * scale;
+            let dtag_w =
+                measure_native_text_width(&row.device_name, 12.0 * scale, false) + 18.0 * scale;
             let dtag = ShellRect::new(
                 rr.right() - dtag_w - 12.0 * scale,
                 rr.y + 14.0 * scale,
@@ -3850,7 +4033,7 @@ fn draw_import_modal(
             canvas.draw_text(
                 dtag,
                 row.device_name.clone(),
-                10.0 * scale,
+                12.0 * scale,
                 600,
                 false,
                 to_shell_color(theme.colors.accent),
@@ -3890,7 +4073,7 @@ fn draw_import_modal(
                 40.0 * scale,
             ),
             default_path.clone(),
-            11.0 * scale,
+            12.0 * scale,
             500,
             true,
             to_shell_color(theme.colors.text_secondary),
@@ -3929,7 +4112,7 @@ fn draw_import_modal(
                 28.0 * scale,
             ),
             err.detail.clone(),
-            11.0 * scale,
+            12.0 * scale,
             400,
             true,
             to_shell_color(theme.colors.text_primary),
@@ -3949,7 +4132,7 @@ fn draw_import_modal(
     );
 
     let cta_label = modal.primary_cta_label();
-    let cta_w = measure_text_width(&cta_label, 11.5 * scale, false) + 28.0 * scale;
+    let cta_w = measure_native_text_width(&cta_label, 12.5 * scale, false) + 28.0 * scale;
     let cta_rect = ShellRect::new(
         footer.right() - cta_w - pad,
         footer.y + (footer_h - 32.0 * scale) * 0.5,
@@ -3967,7 +4150,7 @@ fn draw_import_modal(
         canvas,
         cta_rect,
         &cta_label,
-        11.5 * scale,
+        12.0 * scale,
         scale,
         theme,
         cta_enabled,
@@ -3997,7 +4180,7 @@ fn draw_import_modal(
             footer_h,
         ),
         modal.footer_message(),
-        10.5 * scale,
+        12.0 * scale,
         500,
         false,
         to_shell_color(theme.colors.text_secondary),
@@ -4048,7 +4231,7 @@ pub fn render_tray_popover(
         TextAlign::Left,
         false,
     );
-    let st_w = measure_text_width(&tray.status_label, 10.5 * scale, true) + 18.0 * scale;
+    let st_w = measure_native_text_width(&tray.status_label, 12.0 * scale, false) + 20.0 * scale;
     let st_rect = ShellRect::new(
         w - st_w - 14.0 * scale,
         (header_h - 22.0 * scale) * 0.5,
@@ -4071,9 +4254,9 @@ pub fn render_tray_popover(
     canvas.draw_text(
         st_rect,
         tray.status_label,
-        10.5 * scale,
+        12.0 * scale,
         600,
-        true,
+        false,
         to_shell_color(tray.status_color),
         TextAlign::Center,
         false,
@@ -4106,7 +4289,7 @@ pub fn render_tray_popover(
                 18.0 * scale,
             ),
             title_str,
-            11.5 * scale,
+            12.0 * scale,
             600,
             false,
             to_shell_color(theme.colors.text_primary),
@@ -4121,7 +4304,7 @@ pub fn render_tray_popover(
                 18.0 * scale,
             ),
             row.status_label.clone(),
-            11.0 * scale,
+            12.0 * scale,
             600,
             to_shell_color(row.status_color),
             TextAlign::Right,
@@ -4167,7 +4350,7 @@ pub fn render_tray_popover(
                     canvas.draw_numeric_text(
                         ShellRect::new(dr.x + 16.0 * scale, dr.y, dr.w - 20.0 * scale, dh),
                         format!("{dpi}"),
-                        10.5 * scale,
+                        12.0 * scale,
                         600,
                         to_shell_color(theme.colors.text_primary).mul_alpha_u8(alpha_mult),
                         TextAlign::Center,
@@ -4212,7 +4395,7 @@ pub fn render_tray_popover(
                     canvas.draw_text(
                         sr,
                         label.clone(),
-                        10.0 * scale,
+                        12.0 * scale,
                         600,
                         false,
                         if active {
@@ -4247,7 +4430,7 @@ pub fn render_tray_popover(
                         20.0 * scale,
                     ),
                     rgb_txt,
-                    10.5 * scale,
+                    12.0 * scale,
                     500,
                     false,
                     to_shell_color(theme.colors.text_secondary),
@@ -4265,7 +4448,7 @@ pub fn render_tray_popover(
                         &mut canvas,
                         tb,
                         toggle_lbl,
-                        10.0 * scale,
+                        12.0 * scale,
                         scale,
                         theme,
                         row.controls_enabled,
@@ -4311,7 +4494,7 @@ pub fn render_tray_popover(
         &mut canvas,
         open_rect,
         tray.open_label,
-        11.0 * scale,
+        12.0 * scale,
         scale,
         theme,
         true,
@@ -4320,7 +4503,7 @@ pub fn render_tray_popover(
         &mut canvas,
         import_rect,
         tray.import_label,
-        11.0 * scale,
+        12.0 * scale,
         scale,
         theme,
         true,
@@ -4329,7 +4512,7 @@ pub fn render_tray_popover(
         &mut canvas,
         quit_rect,
         tray.quit_label,
-        11.0 * scale,
+        12.0 * scale,
         scale,
         theme,
         true,
@@ -4346,6 +4529,30 @@ pub fn render_tray_popover(
         },
         hits,
     )
+}
+
+fn draw_scrollbar_thumb(
+    canvas: &mut Canvas,
+    track: ShellRect,
+    scroll_px: f32,
+    visible_h: f32,
+    content_h: f32,
+    scale: f32,
+    theme: &DesignTheme,
+) {
+    if content_h <= visible_h || track.h <= 8.0 {
+        return;
+    }
+    let ratio = (visible_h / content_h).clamp(0.08, 1.0);
+    let thumb_h = (track.h * ratio).max(24.0 * scale).min(track.h);
+    let max_scroll = (content_h - visible_h).max(1.0);
+    let max_thumb_y = (track.h - thumb_h).max(0.0);
+    let thumb_y = track.y + (scroll_px / max_scroll).clamp(0.0, 1.0) * max_thumb_y;
+    canvas.fill_rounded_rect(
+        ShellRect::new(track.x, thumb_y, track.w, thumb_h),
+        track.w * 0.5,
+        to_shell_color(theme.colors.text_tertiary).with_alpha(120),
+    );
 }
 
 fn draw_card_frame(canvas: &mut Canvas, rect: ShellRect, scale: f32, theme: &DesignTheme) {
@@ -4402,10 +4609,10 @@ fn draw_numeric_readout(
         1.0,
         to_shell_color(theme.colors.border_strong).mul_alpha_u8(alpha_mult),
     );
-    canvas.draw_numeric_text(
+    canvas.draw_mono_numeric_text(
         ShellRect::new(rect.x + 8.0 * scale, rect.y, rect.w - 16.0 * scale, rect.h),
         text,
-        12.5 * scale,
+        13.0 * scale,
         700,
         to_shell_color(theme.colors.text_primary).mul_alpha_u8(alpha_mult),
         TextAlign::Right,

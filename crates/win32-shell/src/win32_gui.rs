@@ -160,7 +160,7 @@ const DIB_RGB_COLORS: u32 = 0;
 const SRCCOPY: u32 = 0x00CC_0020;
 const TRANSPARENT: i32 = 1;
 
-const CLEARTYPE_QUALITY: u8 = 5;
+const ANTIALIASED_QUALITY: u8 = 4;
 const DEFAULT_CHARSET: u8 = 1;
 const OUT_DEFAULT_PRECIS: u8 = 0;
 const CLIP_DEFAULT_PRECIS: u8 = 0;
@@ -416,6 +416,7 @@ extern "system" {
         u_flags: u32,
     ) -> Bool;
     fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> Bool;
+    fn ScreenToClient(hwnd: Hwnd, lp_point: *mut Point) -> Bool;
     fn AdjustWindowRectExForDpi(
         lp_rect: *mut Rect,
         dw_style: Dword,
@@ -835,7 +836,15 @@ impl FontCache {
         if let Some((_, guard)) = self.entries.iter().find(|(k, _)| *k == key) {
             return guard.0;
         }
-        let face_name = if monospace { "Consolas" } else { "Segoe UI" };
+        let (face_name, gdi_weight) = if monospace {
+            ("Consolas", if weight >= 650 { 700 } else { 400 })
+        } else if (550..=649).contains(&weight) {
+            ("Segoe UI Semibold", 400)
+        } else if weight >= 650 {
+            ("Segoe UI", 700)
+        } else {
+            ("Segoe UI", 400)
+        };
         let wide = to_wide_null(face_name);
         // SAFETY: `wide` is a null-terminated UTF-16 face name living for the duration of the call.
         let hfont = unsafe {
@@ -844,14 +853,14 @@ impl FontCache {
                 0,
                 0,
                 0,
-                i32::from(weight),
+                gdi_weight,
                 0,
                 0,
                 0,
                 DEFAULT_CHARSET as Dword,
                 OUT_DEFAULT_PRECIS as Dword,
                 CLIP_DEFAULT_PRECIS as Dword,
-                CLEARTYPE_QUALITY as Dword,
+                ANTIALIASED_QUALITY as Dword,
                 DEFAULT_PITCH as Dword,
                 wide.as_ptr(),
             )
@@ -1943,10 +1952,20 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let wheel_raw = ((w_param >> 16) & 0xFFFF) as i16 as f32;
+            let mut pt = Point {
+                x: low_word_i16(l_param) as i32,
+                y: high_word_i16(l_param) as i32,
+            };
+            // SAFETY: `hwnd` is a valid live window and `pt` is writable stack memory.
+            unsafe {
+                ScreenToClient(hwnd, &mut pt);
+            }
             let action = dispatch_event(
                 state,
                 ShellEvent::Wheel {
                     window: WindowKind::Main,
+                    x: pt.x as f32,
+                    y: pt.y as f32,
                     delta_y: wheel_raw / 120.0 * 48.0,
                 },
             );

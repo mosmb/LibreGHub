@@ -170,8 +170,51 @@ pub const DEFAULT_WINDOW_HEIGHT: f32 = 680.0;
 pub const STACK_BREAKPOINT_WIDTH: f32 = 860.0;
 /// DPI/text scale threshold at or above which shell and split panes stack vertically.
 pub const STACK_DPI_SCALE: f32 = 1.8;
-/// Fixed left device rail logical width (`SPEC.md` Section 2.2).
-pub const RAIL_WIDTH: f32 = 224.0;
+/// Fixed left device rail logical width.
+pub const RAIL_WIDTH: f32 = 244.0;
+/// Maximum logical width for the inner controls card stack on wide/maximized windows.
+pub const MAX_CONTROLS_CONTENT_WIDTH: f32 = 880.0;
+
+/// Cached viewport geometry and dynamic scroll ceilings updated on each main render pass.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ScrollBounds {
+    /// Physical bounds of the left device rail (empty when stacked).
+    pub rail_rect: ShellRect,
+    /// Maximum logical vertical scroll offset for the left device rail.
+    pub rail_max_scroll: f32,
+    /// Physical bounds of the right controls pane.
+    pub controls_rect: ShellRect,
+    /// Maximum logical vertical scroll offset for the right controls pane.
+    pub controls_max_scroll: f32,
+}
+
+/// Conservative Windows native text width estimate (`Segoe UI` / `Segoe UI Semibold` / `Consolas`)
+/// used to size pills, buttons, and headers so GDI never triggers `DT_END_ELLIPSIS`.
+#[must_use]
+pub fn measure_native_text_width(text: &str, size_px: f32, monospace: bool) -> f32 {
+    if monospace {
+        return text.chars().count() as f32 * size_px * 0.60;
+    }
+    text.chars()
+        .map(|ch| {
+            if matches!(ch, 'm' | 'w' | 'M' | 'W' | '→' | '←' | '●') {
+                0.80
+            } else if matches!(
+                ch,
+                ' ' | 'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '·'
+            ) {
+                0.32
+            } else if ch.is_ascii_uppercase() || ch == '%' || ch == '+' {
+                0.70
+            } else if ch.is_ascii_digit() {
+                0.58
+            } else {
+                0.56
+            }
+        })
+        .sum::<f32>()
+        * size_px
+}
 /// Logical titlebar height (`SPEC.md` Section 2.1).
 pub const TITLEBAR_HEIGHT: f32 = 40.0;
 /// Logical System Tray popover width (`SPEC.md` Section 4).

@@ -280,7 +280,10 @@ fn live_session_hydration_identifies_all_devices_and_disambiguates_ids() {
         controller.devices[0].protocol_guard_label,
         "HID++ 4.5 verified"
     );
-    assert!(controller.devices[0].identity_pill.contains("idx 0x01"));
+    assert_eq!(
+        controller.devices[0].identity_pill,
+        "USB 046D:C094 · Slot 1"
+    );
     assert_eq!(controller.devices[0].panel.slots.len(), 2);
 
     assert_eq!(controller.devices[1].summary.id, "g915-x-lightspeed-tkl");
@@ -1540,14 +1543,10 @@ fn lot_b_headset_eq_and_auto_power_off_controls_and_ro_guard() {
 
     let (frame, hits) =
         app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
-    assert!(frame
-        .texts
-        .iter()
-        .any(|t| t.text.contains("HARDWARE EQ (0x8310)")));
-    assert!(frame
-        .texts
-        .iter()
-        .any(|t| t.text.contains("AUTO POWER OFF (0x1F20)")));
+    assert!(frame.texts.iter().any(|t| t.text == "Hardware EQ"));
+    assert!(frame.texts.iter().any(|t| t.text.contains("HID++ 0x8310")));
+    assert!(frame.texts.iter().any(|t| t.text == "Auto Power Off"));
+    assert!(frame.texts.iter().any(|t| t.text.contains("HID++ 0x1F20")));
 
     let fps_pill = hits
         .iter()
@@ -1712,6 +1711,7 @@ fn lot_d_workbench_button_macro_gamemode_fn_and_per_key_painter() {
         dpi_scale: 1.0,
     };
 
+    controller.controls_scroll_y = 120.0;
     let (_frame, hits) =
         app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
     let shift_pill = hits
@@ -2123,7 +2123,7 @@ fn workbench_check_updates_is_manual_only_and_preserves_read_only_banner() {
     };
     let (frame, hits) =
         app::workbench::renderer::render_main_window(&controller, 1040, 1280, metrics);
-    assert!(frame.texts.iter().any(|t| t.text == "CHECK UPDATES"));
+    assert!(frame.texts.iter().any(|t| t.text == "Check updates"));
     assert!(frame
         .texts
         .iter()
@@ -2135,7 +2135,7 @@ fn workbench_check_updates_is_manual_only_and_preserves_read_only_banner() {
             app::workbench::HitTarget::CheckForUpdates if r.enabled => Some(r.rect),
             _ => None,
         })
-        .expect("CHECK UPDATES enabled hit region");
+        .expect("Check updates enabled hit region");
 
     let _ = controller.render_main(1040, 1280, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
@@ -2159,4 +2159,847 @@ fn workbench_check_updates_is_manual_only_and_preserves_read_only_banner() {
         .texts
         .iter()
         .any(|t| t.text.contains("Update v99.0.0 available")));
+}
+
+fn independent_windows_text_width_bound(text: &str, size_px: f32, monospace: bool) -> f32 {
+    if monospace {
+        return text.chars().count() as f32 * size_px * 0.59;
+    }
+    text.chars()
+        .map(|ch| match ch {
+            'M' | 'W' | 'm' | 'w' | '→' | '←' | '●' => 0.78,
+            'I' | 'i' | 'l' | '!' | '.' | ',' | ':' | ';' | '·' | ' ' => 0.30,
+            '0'..='9' => 0.56,
+            'A'..='Z' | '%' | '+' => 0.68,
+            _ => 0.54,
+        })
+        .sum::<f32>()
+        * size_px
+}
+
+#[test]
+fn measure_native_text_width_orders_wide_normal_and_narrow_glyphs() {
+    use app::workbench::layout::measure_native_text_width;
+
+    let size = 12.0;
+    let w_a = measure_native_text_width("A", size, false);
+    let w_m = measure_native_text_width("M", size, false);
+    let w_w = measure_native_text_width("W", size, false);
+    let w_i = measure_native_text_width("I", size, false);
+    let w_lower_i = measure_native_text_width("i", size, false);
+    let w_lower_l = measure_native_text_width("l", size, false);
+
+    assert!(w_m > w_a, "expected 'M' ({w_m}) wider than 'A' ({w_a})");
+    assert!(w_w > w_a, "expected 'W' ({w_w}) wider than 'A' ({w_a})");
+    assert!(w_i < w_a, "expected 'I' ({w_i}) narrower than 'A' ({w_a})");
+    assert!(
+        w_lower_i < w_a && w_lower_l < w_a,
+        "expected narrow lowercase glyphs smaller than 'A' ({w_a})"
+    );
+    assert_eq!(
+        measure_native_text_width("I", size, true),
+        measure_native_text_width("W", size, true),
+        "monospace width must be uniform"
+    );
+}
+
+#[test]
+fn titlebar_header_and_buttons_fit_windows_font_widths_across_dpi_scales() {
+    for scale in [1.0f32, 1.5, 2.0] {
+        let w = (1040.0 * scale).round() as u32;
+        let h = (1460.0 * scale).round() as u32;
+        let metrics = HostMetrics {
+            memory_mb: Some(11.4),
+            reduced_motion: true,
+            dpi_scale: scale,
+        };
+        let stacked = scale >= app::workbench::layout::STACK_DPI_SCALE;
+
+        let mut mouse = WorkbenchController::new_mock();
+        mouse.draw_caption_buttons = true;
+        let (mouse_frame, _) = app::workbench::renderer::render_main_window(&mouse, w, h, metrics);
+        let title_status = if stacked {
+            "HID++ 2.0"
+        } else {
+            "HID++ 2.0 verified"
+        };
+        let import_btn = if stacked { "Import" } else { "Import G HUB" };
+        for label in [
+            title_status,
+            import_btn,
+            "Tray",
+            "Check updates",
+            "Restore Latest",
+            "Export JSON",
+            "Import JSON",
+            "USB 046D:C094",
+            "1 backup ready",
+        ] {
+            let cmd = mouse_frame
+                .texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("scale={scale} missing mouse label {label:?}"));
+            let needed =
+                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace)
+                    + 6.0 * scale;
+            assert!(
+                cmd.rect.w >= needed,
+                "scale={scale} label={label:?} rect.w={:.1} < needed={:.1}",
+                cmd.rect.w,
+                needed
+            );
+        }
+        for preset in app::workbench::layout::ButtonActionPreset::MOUSE_PRESETS {
+            let label = preset.short_label();
+            let cmd = mouse_frame
+                .texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("scale={scale} missing mouse preset {label:?}"));
+            let needed =
+                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace)
+                    + 4.0 * scale;
+            assert!(
+                cmd.rect.w >= needed,
+                "scale={scale} preset={label:?} rect.w={:.1} < needed={:.1}",
+                cmd.rect.w,
+                needed
+            );
+        }
+
+        let mut mouse_slot = WorkbenchController::new_mock();
+        mouse_slot.devices[0].identity_pill =
+            app::workbench::controller::format_identity_pill("046d:c094", 0x01);
+        let (slot_frame, _) =
+            app::workbench::renderer::render_main_window(&mouse_slot, w, h, metrics);
+        let slot_pill = slot_frame
+            .texts
+            .iter()
+            .find(|t| t.text == "USB 046D:C094 · Slot 1")
+            .unwrap_or_else(|| panic!("scale={scale} missing slot identity pill"));
+        let slot_needed = independent_windows_text_width_bound(
+            &slot_pill.text,
+            slot_pill.size_px,
+            slot_pill.monospace,
+        ) + 6.0 * scale;
+        assert!(
+            slot_pill.rect.w >= slot_needed,
+            "scale={scale} slot pill rect.w={:.1} < needed={:.1}",
+            slot_pill.rect.w,
+            slot_needed
+        );
+
+        let mut ro = WorkbenchController::new_mock();
+        ro.devices[0]
+            .panel
+            .set_read_only("unverified".to_string(), &ro.theme);
+        ro.devices[0].summary.is_read_only = true;
+        let (ro_frame, _) = app::workbench::renderer::render_main_window(&ro, w, h, metrics);
+        let ro_label = if stacked {
+            "Read-only"
+        } else {
+            "Read-only · HID++ unverified"
+        };
+        let ro_pill = ro_frame
+            .texts
+            .iter()
+            .find(|t| t.text == ro_label)
+            .unwrap_or_else(|| panic!("scale={scale} missing read-only title pill {ro_label:?}"));
+        let ro_needed =
+            independent_windows_text_width_bound(&ro_pill.text, ro_pill.size_px, ro_pill.monospace)
+                + 6.0 * scale;
+        assert!(
+            ro_pill.rect.w >= ro_needed,
+            "scale={scale} ro pill rect.w={:.1} < needed={:.1}",
+            ro_pill.rect.w,
+            ro_needed
+        );
+
+        let mut kb = WorkbenchController::new_mock();
+        kb.select_device("g915-x-lightspeed-tkl");
+        kb.controls_scroll_y = 320.0;
+        let (kb_frame, _) = app::workbench::renderer::render_main_window(&kb, w, h, metrics);
+        for label in [
+            "SYNC ALL RGB",
+            "PAINT",
+            "SAVE THEME",
+            "Import JSON",
+            "Export JSON",
+            "No backups yet",
+        ] {
+            let cmd = kb_frame
+                .texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("scale={scale} missing keyboard label {label:?}"));
+            let needed =
+                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace)
+                    + 6.0 * scale;
+            assert!(
+                cmd.rect.w >= needed,
+                "scale={scale} kb label={label:?} rect.w={:.1} < needed={:.1}",
+                cmd.rect.w,
+                needed
+            );
+        }
+        for preset in app::workbench::layout::ButtonActionPreset::KEY_PRESETS {
+            let label = preset.short_label();
+            let cmd = kb_frame
+                .texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("scale={scale} missing keyboard preset {label:?}"));
+            let needed =
+                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace)
+                    + 4.0 * scale;
+            assert!(
+                cmd.rect.w >= needed,
+                "scale={scale} kb preset={label:?} rect.w={:.1} < needed={:.1}",
+                cmd.rect.w,
+                needed
+            );
+        }
+
+        let mut mouse_macro = WorkbenchController::new_mock();
+        for _ in 0..12 {
+            let _ = mouse_macro.devices[0]
+                .panel
+                .add_macro_step(domain::MacroStep::DelayMs(50));
+        }
+        let (macro_frame, macro_hits) =
+            app::workbench::renderer::render_main_window(&mouse_macro, w, h, metrics);
+        let macro_lbl = "MACRO (12 steps)";
+        let macro_cmd = macro_frame
+            .texts
+            .iter()
+            .find(|t| t.text == macro_lbl)
+            .unwrap_or_else(|| panic!("scale={scale} missing {macro_lbl:?}"));
+        assert!(
+            !macro_cmd.monospace,
+            "scale={scale} {macro_lbl:?} must use proportional UI font"
+        );
+        let macro_needed = independent_windows_text_width_bound(
+            &macro_cmd.text,
+            macro_cmd.size_px,
+            macro_cmd.monospace,
+        ) + 6.0 * scale;
+        assert!(
+            macro_cmd.rect.w >= macro_needed,
+            "scale={scale} {macro_lbl:?} rect.w={:.1} < needed={:.1}",
+            macro_cmd.rect.w,
+            macro_needed
+        );
+        let first_macro_btn = macro_hits
+            .iter()
+            .find(|hit| {
+                matches!(
+                    hit.target,
+                    app::workbench::layout::HitTarget::AddMacroStep(domain::MacroStep::KeyDown(
+                        0x04
+                    ))
+                )
+            })
+            .unwrap_or_else(|| panic!("scale={scale} missing +A macro button hit region"));
+        assert!(
+            macro_cmd.rect.right() <= first_macro_btn.rect.x,
+            "scale={scale} {macro_lbl:?} overlaps +A button ({:.1} > {:.1})",
+            macro_cmd.rect.right(),
+            first_macro_btn.rect.x
+        );
+
+        let mut hs = WorkbenchController::new_mock();
+        hs.select_device("g-pro-x-headset");
+        let (hs_frame, _) = app::workbench::renderer::render_main_window(&hs, w, h, metrics);
+        for label in [
+            "Flat",
+            "Bass",
+            "FPS",
+            "Voice",
+            "Off",
+            "10%",
+            "15%",
+            "20%",
+            "USB 046D:0AAA",
+        ] {
+            let cmd = hs_frame
+                .texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("scale={scale} missing headset label {label:?}"));
+            let needed =
+                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace)
+                    + 4.0 * scale;
+            assert!(
+                cmd.rect.w >= needed,
+                "scale={scale} label={label:?} rect.w={:.1} < needed={:.1}",
+                cmd.rect.w,
+                needed
+            );
+        }
+
+        let mut imp = WorkbenchController::new_mock();
+        imp.open_import_modal();
+        let (imp_frame, _) = app::workbench::renderer::render_main_window(&imp, w, h, metrics);
+        for label in ["Read-only SQLite", "File untouched"] {
+            let cmd = imp_frame
+                .texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("scale={scale} missing import modal label {label:?}"));
+            let needed =
+                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace)
+                    + 6.0 * scale;
+            assert!(
+                cmd.rect.w >= needed,
+                "scale={scale} import label={label:?} rect.w={:.1} < needed={:.1}",
+                cmd.rect.w,
+                needed
+            );
+        }
+    }
+}
+
+#[test]
+fn mouse_preset_pills_fit_at_default_and_wide_resolutions() {
+    for (w, h) in [(1040u32, 680u32), (1920, 1080)] {
+        let mut controller = WorkbenchController::new_mock();
+        controller.controls_scroll_y = 120.0;
+        let metrics = HostMetrics {
+            memory_mb: Some(11.4),
+            reduced_motion: true,
+            dpi_scale: 1.0,
+        };
+        let (frame, _) = app::workbench::renderer::render_main_window(&controller, w, h, metrics);
+        for preset in app::workbench::layout::ButtonActionPreset::MOUSE_PRESETS {
+            let label = preset.short_label();
+            let cmd = frame
+                .texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("{w}x{h} missing mouse preset {label:?}"));
+            let needed =
+                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace) + 6.0;
+            assert!(
+                cmd.rect.w >= needed,
+                "{w}x{h} preset={label:?} rect.w={:.1} < needed={:.1}",
+                cmd.rect.w,
+                needed
+            );
+        }
+
+        let mut kb = WorkbenchController::new_mock();
+        kb.select_device("g915-x-lightspeed-tkl");
+        kb.controls_scroll_y = 360.0;
+        let (kb_frame, _) = app::workbench::renderer::render_main_window(&kb, w, h, metrics);
+        for preset in app::workbench::layout::ButtonActionPreset::KEY_PRESETS {
+            let label = preset.short_label();
+            let cmd = kb_frame
+                .texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("{w}x{h} missing keyboard preset {label:?}"));
+            let needed =
+                independent_windows_text_width_bound(&cmd.text, cmd.size_px, cmd.monospace) + 6.0;
+            assert!(
+                cmd.rect.w >= needed,
+                "{w}x{h} kb preset={label:?} rect.w={:.1} < needed={:.1}",
+                cmd.rect.w,
+                needed
+            );
+        }
+    }
+}
+
+#[test]
+fn keyboard_schematic_emits_esc_and_f12_without_ellipsis() {
+    let mut kb = WorkbenchController::new_mock();
+    kb.select_device("g915-x-lightspeed-tkl");
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, _) = app::workbench::renderer::render_main_window(&kb, 1040, 680, metrics);
+    for key in [
+        "ESC", "F10", "F11", "F12", "PRT", "INS", "DEL", "END", "PGD",
+    ] {
+        let cmd = frame
+            .texts
+            .iter()
+            .find(|t| t.text == key)
+            .unwrap_or_else(|| panic!("keyboard schematic missing keycap legend {key:?}"));
+        assert!(
+            cmd.no_ellipsis,
+            "keycap legend {key:?} must set no_ellipsis=true"
+        );
+        assert!(
+            !cmd.monospace,
+            "keycap legend {key:?} should use proportional font to fit 1.0u keycaps"
+        );
+    }
+}
+
+#[test]
+fn tray_popover_status_label_uses_sans_font() {
+    let controller = WorkbenchController::new_mock();
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, _) = app::workbench::renderer::render_tray_popover(&controller, 352, 310, metrics);
+    let mem = frame
+        .texts
+        .iter()
+        .find(|t| t.text == "Memory: 11.4 MB")
+        .expect("tray memory status pill");
+    assert!(
+        !mem.monospace,
+        "tray memory status pill must use sans font matching its width measurement"
+    );
+}
+
+#[test]
+fn card_headings_share_title_case_and_fluent_scale_across_devices() {
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let cases = [
+        (
+            "g-pro-x-lightspeed",
+            vec![
+                "Onboard Memory Slots",
+                "DPI Stages",
+                "USB Polling Rate",
+                "Button Mapping",
+                "Automation & Startup",
+            ],
+        ),
+        (
+            "g915-x-lightspeed-tkl",
+            vec![
+                "Onboard Profiles",
+                "LIGHTSYNC RGB",
+                "Game Mode & Fn",
+                "Key Remap & Macros",
+                "Automation & Startup",
+            ],
+        ),
+        (
+            "g-pro-x-headset",
+            vec![
+                "Native USB HID Sidetone",
+                "Hardware EQ",
+                "Auto Power Off",
+                "Automation & Startup",
+            ],
+        ),
+    ];
+
+    for (device_id, expected_headings) in cases {
+        let mut controller = WorkbenchController::new_mock();
+        controller.select_device(device_id);
+        let (frame, _) =
+            app::workbench::renderer::render_main_window(&controller, 1040, 1400, metrics);
+        assert!(
+            !frame.texts.iter().any(|t| t.text == "GAME MODE & FN"),
+            "all-caps heading leaked on {device_id}"
+        );
+        for heading in expected_headings {
+            let cmd = frame
+                .texts
+                .iter()
+                .find(|t| t.text == heading)
+                .unwrap_or_else(|| panic!("missing heading {heading:?} on {device_id}"));
+            assert!(
+                (cmd.size_px - 14.5).abs() < 0.01 && cmd.weight == 700,
+                "heading {heading:?} on {device_id} expected 14.5px/700, got {}px/{}",
+                cmd.size_px,
+                cmd.weight
+            );
+        }
+    }
+}
+
+#[test]
+fn controls_scroll_clamps_on_resize_and_thumb_shows_for_small_overflow() {
+    let mut controller = WorkbenchController::new_mock();
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+
+    let _ = controller.render_main(1040, 680, metrics);
+    let small_max = controller.scroll_bounds().controls_max_scroll;
+    assert!(small_max > 100.0);
+    controller.controls_scroll_y = small_max;
+
+    let frame_big = controller.render_main(1920, 1080, metrics);
+    let big_max = controller.scroll_bounds().controls_max_scroll;
+    assert!(big_max < small_max);
+    assert_eq!(controller.controls_scroll_y, big_max);
+
+    let first_card = frame_big
+        .texts
+        .iter()
+        .find(|t| t.text == "Onboard Memory Slots")
+        .expect("first card title visible after maximize clamp");
+    assert!(
+        first_card.rect.y >= 90.0 && first_card.rect.y < 140.0,
+        "expected first card near top after maximize, got {:?}",
+        first_card.rect
+    );
+
+    let mut hs = WorkbenchController::new_mock();
+    hs.select_device("g-pro-x-headset");
+    let _ = hs.render_main(1040, 1280, metrics);
+    let full_h = hs.scroll_bounds().controls_max_scroll;
+    assert_eq!(full_h, 0.0);
+
+    let mut found_height = None;
+    for test_h in (600u32..1000).step_by(2) {
+        let _ = hs.render_main(1040, test_h, metrics);
+        let overflow = hs.scroll_bounds().controls_max_scroll;
+        if overflow > 2.0 && overflow <= 18.0 {
+            found_height = Some(test_h);
+            break;
+        }
+    }
+    let test_h = found_height.expect("expected height producing 2..=18px overflow");
+    let frame_overflow = hs.render_main(1040, test_h, metrics);
+    let bounds = hs.scroll_bounds();
+    let thumb_x = (bounds.controls_rect.right() - 5.0).round() as u32;
+    let thumb_y = (bounds.controls_rect.y + 30.0).round() as u32;
+    let idx = ((thumb_y * frame_overflow.framebuffer.width + thumb_x) * 4) as usize;
+    let bg = hs.theme.colors.background;
+    let dr = (frame_overflow.framebuffer.pixels[idx] as i32 - bg.r as i32).abs();
+    let dg = (frame_overflow.framebuffer.pixels[idx + 1] as i32 - bg.g as i32).abs();
+    let db = (frame_overflow.framebuffer.pixels[idx + 2] as i32 - bg.b as i32).abs();
+    assert!(
+        dr + dg + db > 25,
+        "expected visible scrollbar thumb at ({thumb_x},{thumb_y}) for overflow={:.1}px",
+        bounds.controls_max_scroll
+    );
+}
+
+#[test]
+fn headset_schematic_header_labels_do_not_overlap() {
+    for (base_w, base_h) in [(1040.0f32, 680.0f32), (1920.0, 1080.0)] {
+        for scale in [1.0f32, 1.5, 2.0] {
+            let w = (base_w * scale).round() as u32;
+            let h = (base_h * scale).round() as u32;
+            let metrics = HostMetrics {
+                memory_mb: Some(11.4),
+                reduced_motion: true,
+                dpi_scale: scale,
+            };
+            let mut hs = WorkbenchController::new_mock();
+            hs.select_device("g-pro-x-headset");
+            let (frame, _) = app::workbench::renderer::render_main_window(&hs, w, h, metrics);
+            let left = frame
+                .texts
+                .iter()
+                .find(|t| t.text.contains("Acoustic monitor"))
+                .expect("headset schematic left header");
+            let right = frame
+                .texts
+                .iter()
+                .find(|t| t.text.contains("sidetone") && t.text.contains('%'))
+                .expect("headset schematic right status");
+
+            let disjoint_x = left.rect.right() <= right.rect.x;
+            let disjoint_y = left.rect.bottom() <= right.rect.y;
+            assert!(
+                disjoint_x || disjoint_y,
+                "{base_w}x{base_h} scale={scale} bounding boxes overlap: left={:?} right={:?}",
+                left.rect,
+                right.rect
+            );
+            if base_w >= 1920.0 && scale < 1.8 {
+                assert!(
+                    disjoint_x,
+                    "{base_w}x{base_h} scale={scale} wide headset header should sit on one non-overlapping row: left={:?} right={:?}",
+                    left.rect,
+                    right.rect
+                );
+            }
+            let left_needed =
+                independent_windows_text_width_bound(&left.text, left.size_px, left.monospace);
+            let right_needed =
+                independent_windows_text_width_bound(&right.text, right.size_px, right.monospace);
+            assert!(
+                left.rect.w >= left_needed && right.rect.w >= right_needed,
+                "{base_w}x{base_h} scale={scale} header text overflows: left_w={:.1}/{:.1} right_w={:.1}/{:.1}",
+                left.rect.w,
+                left_needed,
+                right.rect.w,
+                right_needed
+            );
+        }
+    }
+}
+
+#[test]
+fn pointer_aware_wheel_routes_rail_and_controls_independently() {
+    let mut controller = WorkbenchController::new_mock();
+    for i in 3..12 {
+        let mut transport = MockTransport::g_pro_x_lightspeed();
+        transport.state_mut().info.name = format!("Logitech Test Device {i}");
+        controller.add_hydrated_mock_session(DeviceSession::new(transport));
+    }
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let _ = controller.render_main(1040, 680, metrics);
+    let bounds = controller.scroll_bounds();
+    assert!(bounds.rail_max_scroll > 100.0);
+    assert!(bounds.controls_max_scroll > 50.0);
+
+    let rail_x = bounds.rail_rect.x + bounds.rail_rect.w * 0.5;
+    let rail_y = bounds.rail_rect.y + bounds.rail_rect.h * 0.5;
+    let _ = controller.handle_event(ShellEvent::Wheel {
+        window: WindowKind::Main,
+        x: rail_x,
+        y: rail_y,
+        delta_y: -120.0,
+    });
+    assert_eq!(controller.rail_scroll_y, 120.0);
+    assert_eq!(controller.controls_scroll_y, 0.0);
+
+    let ctrl_x = bounds.controls_rect.x + bounds.controls_rect.w * 0.5;
+    let ctrl_y = bounds.controls_rect.y + bounds.controls_rect.h * 0.5;
+    let _ = controller.handle_event(ShellEvent::Wheel {
+        window: WindowKind::Main,
+        x: ctrl_x,
+        y: ctrl_y,
+        delta_y: -96.0,
+    });
+    assert_eq!(controller.rail_scroll_y, 120.0);
+    assert_eq!(controller.controls_scroll_y, 96.0);
+
+    let _ = controller.handle_event(ShellEvent::Wheel {
+        window: WindowKind::Main,
+        x: rail_x,
+        y: rail_y,
+        delta_y: -9999.0,
+    });
+    assert_eq!(controller.rail_scroll_y, bounds.rail_max_scroll);
+
+    let _ = controller.handle_event(ShellEvent::Wheel {
+        window: WindowKind::Main,
+        x: ctrl_x,
+        y: ctrl_y,
+        delta_y: -9999.0,
+    });
+    assert_eq!(controller.controls_scroll_y, bounds.controls_max_scroll);
+}
+
+#[test]
+fn format_identity_pill_cleans_hex_and_slot_range() {
+    use app::workbench::controller::format_identity_pill;
+    assert_eq!(format_identity_pill("046d:0aaa", 0xFF), "USB 046D:0AAA");
+    assert_eq!(format_identity_pill("046d:0aaa", 0x00), "USB 046D:0AAA");
+    assert_eq!(
+        format_identity_pill("046d:c094", 0x01),
+        "USB 046D:C094 · Slot 1"
+    );
+    assert_eq!(
+        format_identity_pill("046d:c547", 0x06),
+        "USB 046D:C547 · Slot 6"
+    );
+    assert_eq!(format_identity_pill("046d:c547", 0x07), "USB 046D:C547");
+}
+
+#[test]
+fn wide_window_caps_controls_content_width() {
+    let controller = WorkbenchController::new_mock();
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1920, 1080, metrics);
+    let slot_left = hits
+        .iter()
+        .filter_map(|r| match r.target {
+            app::workbench::HitTarget::SelectSlot(_) => Some(r.rect.x),
+            _ => None,
+        })
+        .fold(f32::INFINITY, f32::min);
+    let slot_right = hits
+        .iter()
+        .filter_map(|r| match r.target {
+            app::workbench::HitTarget::SelectSlot(_) => Some(r.rect.right()),
+            _ => None,
+        })
+        .fold(0.0f32, f32::max);
+    let stack_w = slot_right - slot_left;
+    assert!(
+        stack_w <= app::workbench::layout::MAX_CONTROLS_CONTENT_WIDTH,
+        "wide 1920x1080 controls stack stretched to {stack_w}px > cap {}",
+        app::workbench::layout::MAX_CONTROLS_CONTENT_WIDTH
+    );
+    assert!(
+        frame.texts.iter().any(|t| t.text == "HID++ 2.0 verified"),
+        "missing titlebar status pill at 1920x1080"
+    );
+}
+
+#[test]
+fn fluent_minimum_font_scale_and_sans_status_copy() {
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let mut hs = WorkbenchController::new_mock();
+    hs.select_device("g-pro-x-headset");
+    let (frame, _) = app::workbench::renderer::render_main_window(&hs, 1040, 1280, metrics);
+
+    for cmd in &frame.texts {
+        if cmd.text.contains("Live sidetone")
+            || cmd.text.contains("Memory:")
+            || cmd.text.contains("Charging")
+            || cmd.text.contains("Full")
+            || cmd.text.ends_with('%')
+                && cmd.text.len() <= 4
+                && cmd.rect.w > 40.0
+                && cmd.rect.x < 240.0
+        {
+            assert!(
+                !cmd.monospace,
+                "UI status copy {:?} must use sans font, not monospace",
+                cmd.text
+            );
+        }
+        assert!(
+            cmd.size_px >= 12.0,
+            "text {:?} uses tiny font size {} < 12.0",
+            cmd.text,
+            cmd.size_px
+        );
+    }
+
+    assert!(frame.texts.iter().any(|t| t.text == "Hardware EQ"));
+    assert!(frame.texts.iter().any(|t| t.text == "Automation & Startup"));
+    assert!(frame.texts.iter().any(|t| t.text == "Check updates"));
+}
+
+#[test]
+fn rail_with_twelve_devices_pins_footer_and_clips_hits() {
+    let mut controller = WorkbenchController::new_mock();
+    for i in 3..12 {
+        let mut transport = MockTransport::g_pro_x_lightspeed();
+        transport.state_mut().info.name = format!("Logitech Test Device {i}");
+        controller.add_hydrated_mock_session(DeviceSession::new(transport));
+    }
+    const { assert!(app::workbench::layout::RAIL_WIDTH >= 244.0) };
+
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+
+    let header = frame
+        .texts
+        .iter()
+        .find(|t| t.text == "Connected (12)")
+        .expect("rail header");
+    let footer = frame
+        .texts
+        .iter()
+        .find(|t| t.text == "Local-only · No account")
+        .expect("rail footer");
+    assert!(
+        footer.rect.bottom() <= 680.0,
+        "rail footer pushed off-screen: {:?}",
+        footer.rect
+    );
+    assert!(
+        footer.rect.y > header.rect.bottom(),
+        "rail footer collided with header"
+    );
+
+    for region in &hits {
+        if matches!(region.target, app::workbench::HitTarget::SelectDevice(_)) {
+            assert!(
+                region.rect.y >= header.rect.bottom() - 0.5,
+                "device tile hit leaked into header: {:?}",
+                region
+            );
+            assert!(
+                region.rect.bottom() <= footer.rect.y + 0.5,
+                "device tile hit leaked into footer: {:?}",
+                region
+            );
+        }
+    }
+}
+
+#[test]
+fn headset_eq_renders_readable_labels_and_zero_db_thumb() {
+    let mut hs = WorkbenchController::new_mock();
+    hs.select_device("g-pro-x-headset");
+    if let Some(dev) = hs.active_device_mut() {
+        let _ = dev
+            .panel
+            .apply_headset_eq_preset(domain::HeadsetEqPreset::Flat);
+    }
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, hits) = app::workbench::renderer::render_main_window(&hs, 1040, 680, metrics);
+    let freq_texts: Vec<_> = frame
+        .texts
+        .iter()
+        .filter(|t| t.text.ends_with("Hz"))
+        .collect();
+    assert!(
+        freq_texts.len() >= 5,
+        "expected >= 5 readable Hz/kHz EQ labels, got: {:?}",
+        freq_texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    for t in freq_texts {
+        assert!(
+            t.size_px >= 12.0,
+            "EQ label {:?} too small: {}",
+            t.text,
+            t.size_px
+        );
+    }
+
+    let band0_up = hits
+        .iter()
+        .find(|r| {
+            matches!(
+                r.target,
+                app::workbench::HitTarget::AdjustHeadsetEqBand {
+                    band_index: 0,
+                    delta_db: 1
+                }
+            )
+        })
+        .expect("band 0 up hit");
+    let center_x = (band0_up.rect.x + band0_up.rect.w * 0.5).round() as u32;
+    let center_y = band0_up.rect.bottom().round() as u32;
+    let idx = ((center_y * frame.framebuffer.width + center_x) * 4) as usize;
+    let r = frame.framebuffer.pixels[idx];
+    let g = frame.framebuffer.pixels[idx + 1];
+    let b = frame.framebuffer.pixels[idx + 2];
+    assert!(
+        b > 180 && g > 140 && r < 100,
+        "expected bright cyan EQ thumb at 0 dB center ({center_x},{center_y}), got rgb({r},{g},{b})"
+    );
 }

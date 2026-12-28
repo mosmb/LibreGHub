@@ -1306,15 +1306,17 @@ extern "C" fn view_mouse_up(this: Id, _cmd: Sel, event: Id) {
 }
 
 extern "C" fn view_scroll_wheel(this: Id, _cmd: Sel, event: Id) {
-    let (window, dy) = unsafe {
-        let (kind, _, _) = event_coords(this, event);
+    let (window, x, y, dy) = unsafe {
+        let (kind, ex, ey) = event_coords(this, event);
         let raw_dy = msg_0_f64(event, sel("scrollingDeltaY"));
         let precise = msg_0_bool(event, sel("hasPreciseScrollingDeltas")) == YES;
         let scaled = if precise { raw_dy } else { raw_dy * 40.0 };
-        (kind, scaled as f32)
+        (kind, ex, ey, scaled as f32)
     };
     dispatch_event(ShellEvent::Wheel {
         window,
+        x,
+        y,
         delta_y: dy,
     });
 }
