@@ -280,7 +280,10 @@ fn live_session_hydration_identifies_all_devices_and_disambiguates_ids() {
         controller.devices[0].protocol_guard_label,
         "HID++ 4.5 verified"
     );
-    assert!(controller.devices[0].identity_pill.contains("idx 0x01"));
+    assert_eq!(
+        controller.devices[0].identity_pill,
+        "USB 046D:C094 · Slot 1"
+    );
     assert_eq!(controller.devices[0].panel.slots.len(), 2);
 
     assert_eq!(controller.devices[1].summary.id, "g915-x-lightspeed-tkl");
@@ -1540,14 +1543,10 @@ fn lot_b_headset_eq_and_auto_power_off_controls_and_ro_guard() {
 
     let (frame, hits) =
         app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
-    assert!(frame
-        .texts
-        .iter()
-        .any(|t| t.text.contains("HARDWARE EQ (0x8310)")));
-    assert!(frame
-        .texts
-        .iter()
-        .any(|t| t.text.contains("AUTO POWER OFF (0x1F20)")));
+    assert!(frame.texts.iter().any(|t| t.text == "Hardware EQ"));
+    assert!(frame.texts.iter().any(|t| t.text.contains("HID++ 0x8310")));
+    assert!(frame.texts.iter().any(|t| t.text == "Auto Power Off"));
+    assert!(frame.texts.iter().any(|t| t.text.contains("HID++ 0x1F20")));
 
     let fps_pill = hits
         .iter()
@@ -2123,7 +2122,7 @@ fn workbench_check_updates_is_manual_only_and_preserves_read_only_banner() {
     };
     let (frame, hits) =
         app::workbench::renderer::render_main_window(&controller, 1040, 1280, metrics);
-    assert!(frame.texts.iter().any(|t| t.text == "CHECK UPDATES"));
+    assert!(frame.texts.iter().any(|t| t.text == "Check updates"));
     assert!(frame
         .texts
         .iter()
@@ -2135,7 +2134,7 @@ fn workbench_check_updates_is_manual_only_and_preserves_read_only_banner() {
             app::workbench::HitTarget::CheckForUpdates if r.enabled => Some(r.rect),
             _ => None,
         })
-        .expect("CHECK UPDATES enabled hit region");
+        .expect("Check updates enabled hit region");
 
     let _ = controller.render_main(1040, 1280, metrics);
     let _ = controller.handle_event(ShellEvent::PointerDown {
@@ -2171,7 +2170,10 @@ fn conservative_windows_text_width(text: &str, size_px: f32, monospace: bool) ->
                 0.70
             } else if matches!(ch, 'm' | 'w' | 'M' | 'W' | '→' | '←' | '●') {
                 0.80
-            } else if matches!(ch, ' ' | 'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '·') {
+            } else if matches!(
+                ch,
+                ' ' | 'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '·'
+            ) {
                 0.32
             } else if ch.is_ascii_digit() {
                 0.58
@@ -2205,9 +2207,8 @@ fn titlebar_header_and_buttons_fit_windows_font_widths_across_dpi_scales() {
             "Check updates",
         ] {
             if let Some(cmd) = frame.texts.iter().find(|t| t.text == label) {
-                let needed =
-                    conservative_windows_text_width(&cmd.text, cmd.size_px, cmd.monospace)
-                        + 6.0 * scale;
+                let needed = conservative_windows_text_width(&cmd.text, cmd.size_px, cmd.monospace)
+                    + 6.0 * scale;
                 assert!(
                     cmd.rect.w >= needed,
                     "scale={scale} label={label:?} rect.w={:.1} < needed={:.1}",
@@ -2228,9 +2229,8 @@ fn titlebar_header_and_buttons_fit_windows_font_widths_across_dpi_scales() {
                 .iter()
                 .find(|t| t.text == label)
                 .unwrap_or_else(|| panic!("scale={scale} missing label {label:?}"));
-            let needed =
-                conservative_windows_text_width(&cmd.text, cmd.size_px, cmd.monospace)
-                    + 4.0 * scale;
+            let needed = conservative_windows_text_width(&cmd.text, cmd.size_px, cmd.monospace)
+                + 4.0 * scale;
             assert!(
                 cmd.rect.w >= needed,
                 "scale={scale} label={label:?} rect.w={:.1} < needed={:.1}",
@@ -2243,47 +2243,168 @@ fn titlebar_header_and_buttons_fit_windows_font_widths_across_dpi_scales() {
 
 #[test]
 fn headset_schematic_header_labels_do_not_overlap() {
-    for scale in [1.0f32, 1.5, 2.0] {
-        let w = (1040.0 * scale).round() as u32;
-        let h = (680.0 * scale).round() as u32;
-        let metrics = HostMetrics {
-            memory_mb: Some(11.4),
-            reduced_motion: true,
-            dpi_scale: scale,
-        };
-        let mut hs = WorkbenchController::new_mock();
-        hs.select_device("g-pro-x-headset");
-        let (frame, _) = app::workbench::renderer::render_main_window(&hs, w, h, metrics);
-        let left = frame
-            .texts
-            .iter()
-            .find(|t| t.text.contains("Acoustic monitor"))
-            .expect("headset schematic left header");
-        let right = frame
-            .texts
-            .iter()
-            .find(|t| t.text.contains("sidetone") && t.text.contains('%'))
-            .expect("headset schematic right status");
+    for (base_w, base_h) in [(1040.0f32, 680.0f32), (1920.0, 1080.0)] {
+        for scale in [1.0f32, 1.5, 2.0] {
+            let w = (base_w * scale).round() as u32;
+            let h = (base_h * scale).round() as u32;
+            let metrics = HostMetrics {
+                memory_mb: Some(11.4),
+                reduced_motion: true,
+                dpi_scale: scale,
+            };
+            let mut hs = WorkbenchController::new_mock();
+            hs.select_device("g-pro-x-headset");
+            let (frame, _) = app::workbench::renderer::render_main_window(&hs, w, h, metrics);
+            let left = frame
+                .texts
+                .iter()
+                .find(|t| t.text.contains("Acoustic monitor"))
+                .expect("headset schematic left header");
+            let right = frame
+                .texts
+                .iter()
+                .find(|t| t.text.contains("sidetone") && t.text.contains('%'))
+                .expect("headset schematic right status");
 
-        assert!(
-            left.rect.right() <= right.rect.x,
-            "scale={scale} bounding boxes overlap: left={:?} right={:?}",
-            left.rect,
-            right.rect
-        );
-        let left_needed =
-            conservative_windows_text_width(&left.text, left.size_px, left.monospace);
-        let right_needed =
-            conservative_windows_text_width(&right.text, right.size_px, right.monospace);
-        assert!(
-            left.rect.w >= left_needed && right.rect.w >= right_needed,
-            "scale={scale} header text overflows: left_w={:.1}/{:.1} right_w={:.1}/{:.1}",
-            left.rect.w,
-            left_needed,
-            right.rect.w,
-            right_needed
-        );
+            let disjoint_x = left.rect.right() <= right.rect.x;
+            let disjoint_y = left.rect.bottom() <= right.rect.y;
+            assert!(
+                disjoint_x || disjoint_y,
+                "{base_w}x{base_h} scale={scale} bounding boxes overlap: left={:?} right={:?}",
+                left.rect,
+                right.rect
+            );
+            if base_w >= 1920.0 && scale < 1.8 {
+                assert!(
+                    disjoint_x,
+                    "{base_w}x{base_h} scale={scale} wide headset header should sit on one non-overlapping row: left={:?} right={:?}",
+                    left.rect,
+                    right.rect
+                );
+            }
+            let left_needed =
+                conservative_windows_text_width(&left.text, left.size_px, left.monospace);
+            let right_needed =
+                conservative_windows_text_width(&right.text, right.size_px, right.monospace);
+            assert!(
+                left.rect.w >= left_needed && right.rect.w >= right_needed,
+                "{base_w}x{base_h} scale={scale} header text overflows: left_w={:.1}/{:.1} right_w={:.1}/{:.1}",
+                left.rect.w,
+                left_needed,
+                right.rect.w,
+                right_needed
+            );
+        }
     }
+}
+
+#[test]
+fn pointer_aware_wheel_routes_rail_and_controls_independently() {
+    let mut controller = WorkbenchController::new_mock();
+    for i in 3..12 {
+        let mut transport = MockTransport::g_pro_x_lightspeed();
+        transport.state_mut().info.name = format!("Logitech Test Device {i}");
+        controller.add_hydrated_mock_session(DeviceSession::new(transport));
+    }
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let _ = controller.render_main(1040, 680, metrics);
+    let bounds = controller.scroll_bounds();
+    assert!(bounds.rail_max_scroll > 100.0);
+    assert!(bounds.controls_max_scroll > 50.0);
+
+    let rail_x = bounds.rail_rect.x + bounds.rail_rect.w * 0.5;
+    let rail_y = bounds.rail_rect.y + bounds.rail_rect.h * 0.5;
+    let _ = controller.handle_event(ShellEvent::Wheel {
+        window: WindowKind::Main,
+        x: rail_x,
+        y: rail_y,
+        delta_y: -120.0,
+    });
+    assert_eq!(controller.rail_scroll_y, 120.0);
+    assert_eq!(controller.controls_scroll_y, 0.0);
+
+    let ctrl_x = bounds.controls_rect.x + bounds.controls_rect.w * 0.5;
+    let ctrl_y = bounds.controls_rect.y + bounds.controls_rect.h * 0.5;
+    let _ = controller.handle_event(ShellEvent::Wheel {
+        window: WindowKind::Main,
+        x: ctrl_x,
+        y: ctrl_y,
+        delta_y: -96.0,
+    });
+    assert_eq!(controller.rail_scroll_y, 120.0);
+    assert_eq!(controller.controls_scroll_y, 96.0);
+
+    let _ = controller.handle_event(ShellEvent::Wheel {
+        window: WindowKind::Main,
+        x: rail_x,
+        y: rail_y,
+        delta_y: -9999.0,
+    });
+    assert_eq!(controller.rail_scroll_y, bounds.rail_max_scroll);
+
+    let _ = controller.handle_event(ShellEvent::Wheel {
+        window: WindowKind::Main,
+        x: ctrl_x,
+        y: ctrl_y,
+        delta_y: -9999.0,
+    });
+    assert_eq!(controller.controls_scroll_y, bounds.controls_max_scroll);
+}
+
+#[test]
+fn format_identity_pill_cleans_hex_and_slot_range() {
+    use app::workbench::controller::format_identity_pill;
+    assert_eq!(format_identity_pill("046d:0aaa", 0xFF), "USB 046D:0AAA");
+    assert_eq!(format_identity_pill("046d:0aaa", 0x00), "USB 046D:0AAA");
+    assert_eq!(
+        format_identity_pill("046d:c094", 0x01),
+        "USB 046D:C094 · Slot 1"
+    );
+    assert_eq!(
+        format_identity_pill("046d:c547", 0x06),
+        "USB 046D:C547 · Slot 6"
+    );
+    assert_eq!(format_identity_pill("046d:c547", 0x07), "USB 046D:C547");
+}
+
+#[test]
+fn wide_window_caps_controls_content_width() {
+    let controller = WorkbenchController::new_mock();
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1920, 1080, metrics);
+    let slot_left = hits
+        .iter()
+        .filter_map(|r| match r.target {
+            app::workbench::HitTarget::SelectSlot(_) => Some(r.rect.x),
+            _ => None,
+        })
+        .fold(f32::INFINITY, f32::min);
+    let slot_right = hits
+        .iter()
+        .filter_map(|r| match r.target {
+            app::workbench::HitTarget::SelectSlot(_) => Some(r.rect.right()),
+            _ => None,
+        })
+        .fold(0.0f32, f32::max);
+    let stack_w = slot_right - slot_left;
+    assert!(
+        stack_w <= app::workbench::layout::MAX_CONTROLS_CONTENT_WIDTH,
+        "wide 1920x1080 controls stack stretched to {stack_w}px > cap {}",
+        app::workbench::layout::MAX_CONTROLS_CONTENT_WIDTH
+    );
+    assert!(
+        frame.texts.iter().any(|t| t.text == "HID++ 2.0 verified"),
+        "missing titlebar status pill at 1920x1080"
+    );
 }
 
 #[test]
@@ -2334,7 +2455,7 @@ fn rail_with_twelve_devices_pins_footer_and_clips_hits() {
         transport.state_mut().info.name = format!("Logitech Test Device {i}");
         controller.add_hydrated_mock_session(DeviceSession::new(transport));
     }
-    assert!(app::workbench::layout::RAIL_WIDTH >= 244.0);
+    const { assert!(app::workbench::layout::RAIL_WIDTH >= 244.0) };
 
     let metrics = HostMetrics {
         memory_mb: Some(11.4),
@@ -2385,7 +2506,9 @@ fn headset_eq_renders_readable_labels_and_zero_db_thumb() {
     let mut hs = WorkbenchController::new_mock();
     hs.select_device("g-pro-x-headset");
     if let Some(dev) = hs.active_device_mut() {
-        let _ = dev.panel.apply_headset_eq_preset(domain::HeadsetEqPreset::Flat);
+        let _ = dev
+            .panel
+            .apply_headset_eq_preset(domain::HeadsetEqPreset::Flat);
     }
     let metrics = HostMetrics {
         memory_mb: Some(11.4),
@@ -2404,7 +2527,12 @@ fn headset_eq_renders_readable_labels_and_zero_db_thumb() {
         freq_texts.iter().map(|t| &t.text).collect::<Vec<_>>()
     );
     for t in freq_texts {
-        assert!(t.size_px >= 12.0, "EQ label {:?} too small: {}", t.text, t.size_px);
+        assert!(
+            t.size_px >= 12.0,
+            "EQ label {:?} too small: {}",
+            t.text,
+            t.size_px
+        );
     }
 
     let band0_up = hits

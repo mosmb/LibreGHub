@@ -1993,12 +1993,16 @@ mod runtime {
                         x: f32::from(x.max(0)),
                         y: f32::from(y.max(0)),
                     }),
-                    X11Event::ButtonPress { button: 4, .. } => Some(ShellEvent::Wheel {
+                    X11Event::ButtonPress { button: 4, x, y } => Some(ShellEvent::Wheel {
                         window: WindowKind::Main,
+                        x: f32::from(x.max(0)),
+                        y: f32::from(y.max(0)),
                         delta_y: 120.0,
                     }),
-                    X11Event::ButtonPress { button: 5, .. } => Some(ShellEvent::Wheel {
+                    X11Event::ButtonPress { button: 5, x, y } => Some(ShellEvent::Wheel {
                         window: WindowKind::Main,
+                        x: f32::from(x.max(0)),
+                        y: f32::from(y.max(0)),
                         delta_y: -120.0,
                     }),
                     X11Event::MotionNotify { x, y } => Some(ShellEvent::PointerMove {

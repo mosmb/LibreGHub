@@ -57,7 +57,7 @@ mod tests {
         assert_eq!(c.border_strong, ColorToken::rgba(255, 255, 255, 41));
         assert_eq!(c.text_primary.to_hex_rgb(), "#F1F4F9");
         assert_eq!(c.text_secondary.to_hex_rgb(), "#A5B0C4");
-        assert_eq!(c.text_tertiary.to_hex_rgb(), "#6E7A90");
+        assert_eq!(c.text_tertiary.to_hex_rgb(), "#8E9BB2");
         assert_eq!(c.accent.to_hex_rgb(), "#38BDF8");
         assert_eq!(c.accent_ink.to_hex_rgb(), "#07131A");
         assert_eq!(c.accent_bg, ColorToken::rgba(56, 189, 248, 33));

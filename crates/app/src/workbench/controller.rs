@@ -1,5 +1,6 @@
 //! Application controller wiring `hid-windows`, `hidpp`, `data`, `ui`, and `win32-shell`.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,7 +47,7 @@ use crate::update_check::{
 use crate::workbench::canvas::to_shell_color;
 use crate::workbench::layout::{
     default_tkl_key_index, hit_test, tkl_control_to_hid_usage, HitRegion, HitTarget, MouseZone,
-    DPI_SLIDER_MAX, TKL_KEYS,
+    ScrollBounds, DPI_SLIDER_MAX, TKL_KEYS,
 };
 use crate::workbench::renderer;
 
@@ -380,8 +381,12 @@ pub struct WorkbenchController {
     pub import_report: Option<ImportReport>,
     /// Default path inspected when opening the Import modal.
     pub default_import_path: String,
+    /// Scroll offset (logical pixels) for the left device rail.
+    pub rail_scroll_y: f32,
     /// Scroll offset (logical pixels) for the controls pane.
     pub controls_scroll_y: f32,
+    /// Cached viewport rects and dynamic scroll ceilings from the latest main render.
+    scroll_bounds: Cell<ScrollBounds>,
     /// Animation phase (`0.0..1.0`) for Breathing/ColorCycle/acoustic previews.
     pub animation_phase: f32,
     /// Whether this controller uses mock devices (`--mock` or `--render-preview`).
@@ -450,7 +455,9 @@ impl WorkbenchController {
             import_modal: None,
             import_report: None,
             default_import_path: r"%LOCALAPPDATA%\LGHUB\settings.db".to_string(),
+            rail_scroll_y: 0.0,
             controls_scroll_y: 0.0,
+            scroll_bounds: Cell::new(ScrollBounds::default()),
             animation_phase: 0.25,
             is_mock: true,
             draw_caption_buttons: false,
@@ -506,7 +513,9 @@ impl WorkbenchController {
             import_modal: None,
             import_report: None,
             default_import_path: default_import,
+            rail_scroll_y: 0.0,
             controls_scroll_y: 0.0,
+            scroll_bounds: Cell::new(ScrollBounds::default()),
             animation_phase: 0.0,
             is_mock: false,
             draw_caption_buttons: false,
@@ -604,7 +613,7 @@ impl WorkbenchController {
             panel: mouse_panel,
             battery: mouse_battery,
             protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
-            identity_pill: format!("USB VID:PID {}", mouse_info.usb_id),
+            identity_pill: format_identity_pill(&mouse_info.usb_id.to_string(), 0xFF),
             backend: DeviceBackend::Mock(Box::new(mouse_session)),
         });
 
@@ -677,7 +686,7 @@ impl WorkbenchController {
             panel: kb_panel,
             battery: kb_battery,
             protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
-            identity_pill: format!("USB VID:PID {}", kb_info.usb_id),
+            identity_pill: format_identity_pill(&kb_info.usb_id.to_string(), 0xFF),
             backend: DeviceBackend::Mock(Box::new(kb_session)),
         });
 
@@ -715,7 +724,7 @@ impl WorkbenchController {
             panel: hs_panel,
             battery: hs_battery,
             protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
-            identity_pill: format!("USB VID:PID {}", hs_info.usb_id),
+            identity_pill: format_identity_pill(&hs_info.usb_id.to_string(), 0xFF),
             backend: DeviceBackend::Mock(Box::new(hs_session)),
         });
 
@@ -1541,6 +1550,17 @@ impl WorkbenchController {
             dev.summary.status_color = theme.colors.read_only;
             dev.protocol_guard_label = format_fail_closed_guard(&reason);
         }
+    }
+
+    /// Returns the cached viewport geometry and dynamic scroll bounds from the last main render.
+    #[must_use]
+    pub fn scroll_bounds(&self) -> ScrollBounds {
+        self.scroll_bounds.get()
+    }
+
+    /// Updates cached viewport geometry and dynamic scroll bounds after rendering.
+    pub fn set_scroll_bounds(&self, bounds: ScrollBounds) {
+        self.scroll_bounds.set(bounds);
     }
 
     /// Selects a device by ID and resets controls pane scrolling.
@@ -3033,9 +3053,18 @@ impl ShellCallbacks for WorkbenchController {
             }
             ShellEvent::Wheel {
                 window: WindowKind::Main,
+                x,
+                y,
                 delta_y,
             } => {
-                self.controls_scroll_y = (self.controls_scroll_y - delta_y).clamp(0.0, 900.0);
+                let bounds = self.scroll_bounds.get();
+                if bounds.rail_rect.contains(x, y) {
+                    self.rail_scroll_y =
+                        (self.rail_scroll_y - delta_y).clamp(0.0, bounds.rail_max_scroll);
+                } else {
+                    self.controls_scroll_y =
+                        (self.controls_scroll_y - delta_y).clamp(0.0, bounds.controls_max_scroll);
+                }
                 ShellAction::Redraw
             }
             ShellEvent::KeyDown { vk: 0x1B } => {
@@ -3233,6 +3262,18 @@ fn next_key_action(mappings: &[ButtonMapping], control_id: u16) -> ButtonAction 
         Some(ButtonAction::MacroRef(_)) => ButtonAction::Disabled,
         Some(ButtonAction::Disabled) => ButtonAction::Default,
         _ => ButtonAction::Default,
+    }
+}
+
+/// Formats a clean uppercase hardware identity pill (`USB 046D:0AAA`), appending `· Slot N`
+/// only for multi-device receiver slots (`0x01..=0x06`).
+#[must_use]
+pub fn format_identity_pill(usb_id: &str, dev_idx: u8) -> String {
+    let upper = usb_id.to_ascii_uppercase();
+    if (0x01..=0x06).contains(&dev_idx) {
+        format!("USB {upper} · Slot {dev_idx}")
+    } else {
+        format!("USB {upper}")
     }
 }
 
@@ -3609,7 +3650,7 @@ fn build_managed_device_from_session<T: HidTransport>(
         "HID++ 2.0 packet length checked".to_string()
     };
     let is_read_only = ro_reason.is_some();
-    let identity_pill = format!("USB {} · idx 0x{dev_idx:02X}", info.usb_id);
+    let identity_pill = format_identity_pill(&info.usb_id.to_string(), dev_idx);
     let mut panel =
         ControlPanelState::from_device(&info, slots, active_slot, sidetone, ro_reason, theme);
     if let Some((ind_y, supports_lod, lod)) = ext_dpi {

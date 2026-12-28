@@ -247,6 +247,10 @@ pub enum ShellEvent {
     Wheel {
         /// Window receiving the event.
         window: WindowKind,
+        /// Physical X coordinate of the cursor in client space.
+        x: f32,
+        /// Physical Y coordinate of the cursor in client space.
+        y: f32,
         /// Positive scrolls up, negative scrolls down (logical pixels).
         delta_y: f32,
     },

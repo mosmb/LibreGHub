@@ -9,7 +9,7 @@ use win32_shell::{ShellColor, ShellRect, TextAlign};
 
 use crate::workbench::canvas::{rgb_to_shell, to_shell_color, Canvas};
 use crate::workbench::layout::{
-    tkl_control_to_hid_usage, HitRegion, HitTarget, MouseZone, TKL_KEYS,
+    measure_native_text_width, tkl_control_to_hid_usage, HitRegion, HitTarget, MouseZone, TKL_KEYS,
 };
 
 /// Colors used for DPI stage LED dots (matching `SPEC.md` semantic signal rule).
@@ -42,31 +42,30 @@ pub fn draw_mouse_schematic(
     let active_stage = dpi.map_or(0, |d| d.active_stage);
     let led_color = stage_color(active_stage);
 
+    let header_font = 12.0 * scale;
+    let stage_lbl = format!("LED ● Stage {}", active_stage + 1);
+    let right_w = (measure_native_text_width(&stage_lbl, header_font, false) + 6.0 * scale)
+        .min(bounds.w * 0.44);
+    let left_w = (bounds.w - pad * 2.0 - right_w - 8.0 * scale).max(60.0 * scale);
     canvas.draw_text(
-        ShellRect::new(
-            bounds.x + pad,
-            bounds.y + 8.0 * scale,
-            bounds.w * 0.65,
-            18.0 * scale,
-        ),
-        "Physical button map · click a zone",
-        11.0 * scale,
+        ShellRect::new(bounds.x + pad, bounds.y + 8.0 * scale, left_w, 20.0 * scale),
+        "Button map · click a zone",
+        header_font,
         600,
         false,
         to_shell_color(theme.colors.text_tertiary),
         TextAlign::Left,
         false,
     );
-    let stage_lbl = format!("LED ● Stage {}", active_stage + 1);
     canvas.draw_numeric_text(
         ShellRect::new(
-            bounds.x + bounds.w * 0.60,
+            bounds.right() - pad - right_w,
             bounds.y + 8.0 * scale,
-            bounds.w * 0.40 - pad,
-            18.0 * scale,
+            right_w,
+            20.0 * scale,
         ),
         stage_lbl,
-        11.0 * scale,
+        header_font,
         600,
         led_color,
         TextAlign::Right,
@@ -412,7 +411,7 @@ fn draw_callout(
     canvas.draw_text(
         label_rect,
         label,
-        11.0 * scale,
+        12.0 * scale,
         600,
         true,
         text_color,
@@ -439,15 +438,15 @@ pub fn draw_keyboard_schematic(
     hits: &mut Vec<HitRegion>,
 ) {
     let pad = 12.0 * scale;
+    let header_font = 12.0 * scale;
+    let right_lbl = "● = custom bind";
+    let right_w = (measure_native_text_width(right_lbl, header_font, false) + 6.0 * scale)
+        .min(bounds.w * 0.46);
+    let left_w = (bounds.w - pad * 2.0 - right_w - 8.0 * scale).max(60.0 * scale);
     canvas.draw_text(
-        ShellRect::new(
-            bounds.x + pad,
-            bounds.y + 8.0 * scale,
-            bounds.w * 0.70,
-            18.0 * scale,
-        ),
-        "G915 X TKL · click any key to remap",
-        11.0 * scale,
+        ShellRect::new(bounds.x + pad, bounds.y + 8.0 * scale, left_w, 20.0 * scale),
+        "G915 X TKL · click a key",
+        header_font,
         600,
         false,
         to_shell_color(theme.colors.text_tertiary),
@@ -456,13 +455,13 @@ pub fn draw_keyboard_schematic(
     );
     canvas.draw_text(
         ShellRect::new(
-            bounds.x + bounds.w * 0.65,
+            bounds.right() - pad - right_w,
             bounds.y + 8.0 * scale,
-            bounds.w * 0.35 - pad,
-            18.0 * scale,
+            right_w,
+            20.0 * scale,
         ),
-        "● = custom bind",
-        11.0 * scale,
+        right_lbl,
+        header_font,
         600,
         false,
         to_shell_color(theme.colors.accent),
@@ -722,11 +721,11 @@ pub fn draw_keyboard_schematic(
         format!("{mode_label} · 0x8081: {}", per_key_preset.label())
     };
     canvas.draw_text(
-        ShellRect::new(bounds.x + pad, legend_y, bounds.w - pad * 2.0, 16.0 * scale),
+        ShellRect::new(bounds.x + pad, legend_y, bounds.w - pad * 2.0, 18.0 * scale),
         full_legend,
-        11.0 * scale,
+        12.0 * scale,
         500,
-        true,
+        false,
         to_shell_color(theme.colors.text_secondary),
         TextAlign::Center,
         false,
@@ -808,58 +807,97 @@ pub fn draw_headset_schematic(
         to_shell_color(theme.colors.text_secondary)
     };
 
-    canvas.draw_text(
-        ShellRect::new(
-            bounds.x + pad,
-            bounds.y + 8.0 * scale,
-            bounds.w * 0.56,
-            18.0 * scale,
-        ),
-        "G PRO X · Acoustic monitor",
-        11.0 * scale,
-        600,
-        false,
-        to_shell_color(theme.colors.text_tertiary),
-        TextAlign::Left,
-        false,
-    );
-    canvas.draw_numeric_text(
-        ShellRect::new(
-            bounds.x + bounds.w * 0.55,
-            bounds.y + 8.0 * scale,
-            bounds.w * 0.45 - pad,
-            18.0 * scale,
-        ),
-        status_text,
-        11.0 * scale,
-        600,
-        status_color,
-        TextAlign::Right,
-    );
+    let header_font = 12.0 * scale;
+    let right_w = measure_native_text_width(&status_text, header_font, false) + 4.0 * scale;
+    let left_label = "G PRO X · Acoustic monitor";
+    let left_needed = measure_native_text_width(left_label, header_font, false) + 4.0 * scale;
+    let available = (bounds.w - pad * 2.0).max(80.0 * scale);
+
+    if left_needed + 10.0 * scale + right_w <= available {
+        canvas.draw_text(
+            ShellRect::new(
+                bounds.x + pad,
+                bounds.y + 8.0 * scale,
+                left_needed,
+                20.0 * scale,
+            ),
+            left_label,
+            header_font,
+            600,
+            false,
+            to_shell_color(theme.colors.text_tertiary),
+            TextAlign::Left,
+            false,
+        );
+        canvas.draw_numeric_text(
+            ShellRect::new(
+                bounds.right() - pad - right_w,
+                bounds.y + 8.0 * scale,
+                right_w,
+                20.0 * scale,
+            ),
+            status_text,
+            header_font,
+            600,
+            status_color,
+            TextAlign::Right,
+        );
+    } else {
+        canvas.draw_text(
+            ShellRect::new(
+                bounds.x + pad,
+                bounds.y + 6.0 * scale,
+                available,
+                18.0 * scale,
+            ),
+            left_label,
+            header_font,
+            600,
+            false,
+            to_shell_color(theme.colors.text_tertiary),
+            TextAlign::Left,
+            false,
+        );
+        canvas.draw_numeric_text(
+            ShellRect::new(
+                bounds.x + pad,
+                bounds.y + 24.0 * scale,
+                available,
+                18.0 * scale,
+            ),
+            status_text,
+            header_font,
+            600,
+            status_color,
+            TextAlign::Left,
+        );
+    }
 
     let cx = bounds.x + bounds.w * 0.5;
-    let cy = bounds.y + bounds.h * 0.52;
-    let r = (bounds.h * 0.25).min(68.0 * scale);
+    let cy = bounds.y + bounds.h * 0.54;
+    let r = (bounds.h * 0.24).min(68.0 * scale);
 
-    let pill = ShellRect::new(
-        cx - 42.0 * scale,
-        bounds.y + 38.0 * scale,
-        84.0 * scale,
-        22.0 * scale,
-    );
-    canvas.fill_rounded_rect(pill, 11.0 * scale, to_shell_color(theme.colors.accent_bg));
+    let pill_y = if left_needed + 10.0 * scale + right_w <= available {
+        bounds.y + 38.0 * scale
+    } else {
+        bounds.y + 48.0 * scale
+    };
+    let pill_w = (measure_native_text_width(connection_label, 12.0 * scale, false) + 24.0 * scale)
+        .max(76.0 * scale);
+    let pill = ShellRect::new(cx - pill_w * 0.5, pill_y, pill_w, 24.0 * scale);
+    canvas.fill_rounded_rect(pill, 12.0 * scale, to_shell_color(theme.colors.accent_bg));
     canvas.stroke_rounded_rect(
         pill,
-        11.0 * scale,
+        12.0 * scale,
         1.0 * scale,
         to_shell_color(theme.colors.accent_border),
     );
     canvas.draw_text(
         pill,
         connection_label,
-        10.5 * scale,
+        12.0 * scale,
         600,
-        true,
+        false,
         to_shell_color(theme.colors.accent),
         TextAlign::Center,
         false,
