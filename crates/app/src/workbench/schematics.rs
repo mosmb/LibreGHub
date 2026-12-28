@@ -667,31 +667,26 @@ pub fn draw_keyboard_schematic(
             );
         }
 
-        if kw >= 11.0 * scale && spec.label.len() <= 3 {
-            canvas.draw_text(
+        if kw >= 10.0 * scale && (spec.label.len() <= 3 || spec.label == "SPACE") {
+            let unit_w = measure_native_text_width(spec.label, 1.0, false).max(0.5);
+            let max_by_w = (kw - 1.5 * scale) / unit_w;
+            let max_by_h = (kh - 3.0 * scale) * 0.46;
+            let key_font = max_by_w.min(max_by_h).clamp(5.2 * scale, 8.2 * scale);
+            let legend_color = if spec.label == "SPACE" {
+                ShellColor::rgba(220, 228, 240, 140)
+            } else if is_selected {
+                ShellColor::rgb(241, 244, 249)
+            } else {
+                ShellColor::rgba(220, 228, 240, 210)
+            };
+            canvas.draw_text_no_ellipsis(
                 ShellRect::new(kx, ky, kw, kh - 2.0 * scale),
                 spec.label,
-                (7.5 * scale).max(7.0),
+                key_font,
                 600,
-                true,
-                if is_selected {
-                    ShellColor::rgb(241, 244, 249)
-                } else {
-                    ShellColor::rgba(220, 228, 240, 200)
-                },
-                TextAlign::Center,
                 false,
-            );
-        } else if spec.label == "SPACE" {
-            canvas.draw_text(
-                ShellRect::new(kx, ky, kw, kh - 2.0 * scale),
-                "SPACE",
-                (7.5 * scale).max(7.0),
-                600,
-                true,
-                ShellColor::rgba(220, 228, 240, 140),
+                legend_color,
                 TextAlign::Center,
-                false,
             );
         }
 

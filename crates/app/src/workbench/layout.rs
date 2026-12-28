@@ -197,15 +197,15 @@ pub fn measure_native_text_width(text: &str, size_px: f32, monospace: bool) -> f
     }
     text.chars()
         .map(|ch| {
-            if ch.is_ascii_uppercase() || ch == '%' || ch == '+' {
-                0.70
-            } else if matches!(ch, 'm' | 'w' | 'M' | 'W' | '→' | '←' | '●') {
+            if matches!(ch, 'm' | 'w' | 'M' | 'W' | '→' | '←' | '●') {
                 0.80
             } else if matches!(
                 ch,
                 ' ' | 'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '·'
             ) {
                 0.32
+            } else if ch.is_ascii_uppercase() || ch == '%' || ch == '+' {
+                0.70
             } else if ch.is_ascii_digit() {
                 0.58
             } else {

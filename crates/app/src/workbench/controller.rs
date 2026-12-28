@@ -3011,6 +3011,11 @@ impl WorkbenchController {
 impl ShellCallbacks for WorkbenchController {
     fn render_main(&mut self, width: u32, height: u32, metrics: HostMetrics) -> RenderedFrame {
         let (frame, hits) = renderer::render_main_window(self, width, height, metrics);
+        let bounds = self.scroll_bounds.get();
+        self.rail_scroll_y = self.rail_scroll_y.clamp(0.0, bounds.rail_max_scroll);
+        self.controls_scroll_y = self
+            .controls_scroll_y
+            .clamp(0.0, bounds.controls_max_scroll);
         self.main_hits = hits;
         frame
     }

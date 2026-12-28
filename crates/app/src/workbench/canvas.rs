@@ -584,6 +584,23 @@ impl Canvas {
         );
     }
 
+    /// Queues a single-line text command with ellipsis disabled (for scaled diagram legends).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_no_ellipsis(
+        &mut self,
+        rect: ShellRect,
+        text: impl Into<String>,
+        size_px: f32,
+        weight: u16,
+        monospace: bool,
+        color: ShellColor,
+        align: TextAlign,
+    ) {
+        self.queue_text(
+            rect, text, size_px, weight, monospace, color, align, false, true,
+        );
+    }
+
     /// Queues a single-line UI sans status/numeric text command with `DT_END_ELLIPSIS` disabled.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_numeric_text(
