@@ -4,7 +4,25 @@ All notable changes to LibreGHub will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Pre-V1 releases are published on GitHub Releases (`v0.1.0` through `v0.6.0`).
+Pre-V1 releases are published on GitHub Releases (`v0.1.0` through `v0.6.1`).
+
+## [0.6.1] - 2026-12-28
+
+### Fixed
+
+- **Device deduplication & wired USB transport detection (PR #32):**
+  - Eliminated 7x device duplication on direct USB peripherals and single-device receivers by deduplicating echoed device indices during probe enumeration (`crates/hid-windows`).
+  - Reported accurate active `ConnectionMode` for wired USB headsets such as PRO X instead of misclassifying active transport mode (`crates/hidpp`).
+- **Windows 11 UI readability, layout & scrolling (PR #33):**
+  - Sharpened Windows 11 Fluent 2 typography legibility and calibrated pill/button widths with zero `...` truncation (including wrapped key remap preset rows and dynamically sized macro labels).
+  - Added independent pointer-aware scrolling for the left device rail and right controls column with a pinned footer and wide-window layout bounds.
+  - Resolved headset schematic header overlap, increased Hardware EQ slider visibility, and restored TKL keycap legends.
+- **Windows benchmark harness & real figures (PR #31):**
+  - Updated `scripts/bench-windows.ps1` to wait for GUI `libreghub.exe` via `Start-Process -Wait`, added a static guard in `scripts/pr-check.sh`, and published measured Windows 11 `v0.6.0` vs Logitech G HUB `2026.8` benchmark figures in `README.md`.
+
+### Changed
+
+- Workspace version bumped from `0.6.0` to `0.6.1` across `Cargo.toml`, `scripts/pr-check.sh`, packaging manifests/installers, and top-level status docs (packaging SHA-256 values retain prior `v0.6.0` hashes until `v0.6.1` release artifacts are tagged).
 
 ## [0.6.0] - 2026-12-27 (Lot F packaging)
 

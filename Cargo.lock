@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "app"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "core-designsystem",
  "data",
@@ -17,22 +17,22 @@ dependencies = [
 
 [[package]]
 name = "core-designsystem"
-version = "0.6.0"
+version = "0.6.1"
 
 [[package]]
 name = "data"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "domain",
 ]
 
 [[package]]
 name = "domain"
-version = "0.6.0"
+version = "0.6.1"
 
 [[package]]
 name = "hid-windows"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "domain",
  "hidpp",
@@ -40,14 +40,14 @@ dependencies = [
 
 [[package]]
 name = "hidpp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "domain",
 ]
 
 [[package]]
 name = "ui"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "core-designsystem",
  "domain",
@@ -55,4 +55,4 @@ dependencies = [
 
 [[package]]
 name = "win32-shell"
-version = "0.6.0"
+version = "0.6.1"

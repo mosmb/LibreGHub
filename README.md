@@ -3,11 +3,11 @@
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Language: Rust](https://img.shields.io/badge/language-Rust-orange.svg)
 ![Platforms: Windows | macOS | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)
-![Status: Pre-V1 v0.6.0](https://img.shields.io/badge/status-v0.6.0%20%28Pre--V1%29-yellow.svg)
+![Status: Pre-V1 v0.6.1](https://img.shields.io/badge/status-v0.6.1%20%28Pre--V1%29-yellow.svg)
 
 LibreGHub is an open-source, native Rust Logitech G HUB alternative for Windows, macOS, and Linux. It communicates directly with Logitech G mice, keyboards, and headsets over USB HID++ 2.0 to configure onboard memory profiles (with 1-click backup restore and portable JSON export/import), DPI stages (including HERO 2 independent X/Y and lift-off distance), polling rates up to 8 kHz, button remapping, macros, LIGHTSYNC & per-key `0x8081` RGB lighting, hardware headset EQ (`0x8310`), auto-power-off (`0x1F20` v2+), sidetone (`0x8300`), and battery status without an account, cloud sync, or telemetry.
 
-> **Project status:** LibreGHub is Pre-V1 (`v0.6.0`) and under active development. Release binaries for Windows x64, macOS ARM64, and Linux (`x86_64` / `aarch64`) are published on [GitHub Releases](https://github.com/mosmb/LibreGHub/releases). Protocol and UI flows are validated against raw-wire HID++ 2.0 virtual hardware tests (`21/21` scenarios); physical USB hardware verification across Windows, macOS, and Linux is ongoing.
+> **Project status:** LibreGHub is Pre-V1 (`v0.6.1`) and under active development. Release binaries for Windows x64, macOS ARM64, and Linux (`x86_64` / `aarch64`) are published on [GitHub Releases](https://github.com/mosmb/LibreGHub/releases). Protocol and UI flows are validated against raw-wire HID++ 2.0 virtual hardware tests (`21/21` scenarios); physical USB hardware verification across Windows, macOS, and Linux is ongoing.
 
 ## Why LibreGHub
 
@@ -263,17 +263,17 @@ Built-in presets use layout-independent physical HID keycodes (`off`, `fps`, `mo
 
 ### 1-Click Installation & Package Managers
 
-Manifests and installers live under `packaging/` for Windows, macOS, and Linux, pinned to the `v0.6.0` release `SHA256SUMS.txt`.
+Manifests and installers live under `packaging/` for Windows, macOS, and Linux (targeting `v0.6.1`; SHA-256 values retain prior `v0.6.0` hashes until `v0.6.1` release `SHA256SUMS.txt` is tagged).
 
 | Platform | Method | Command / Artifact |
 | --- | --- | --- |
 | Windows | Winget (manifest) | `packaging/winget/mosmb.LibreGHub.yaml` (`portable`, x64) |
 | Windows | Scoop (manifest) | `packaging/scoop/libreghub.json` (`libreghub`, `libreghub-cli`, `libreghub-probe`) |
 | Windows | PowerShell (no admin) | `./packaging/windows/install.ps1` (supports `-LocalDir <dir>`, `-CreateShortcut`, `-Uninstall`) |
-| macOS | `.app` / `.dmg` | `./scripts/package-macos-app.sh <bin-dir> <out-dir> 0.6.0` (builds `LibreGHub-0.6.0-macos-arm64.dmg`) |
+| macOS | `.app` / `.dmg` | `./scripts/package-macos-app.sh <bin-dir> <out-dir> 0.6.1` (builds `LibreGHub-0.6.1-macos-arm64.dmg`) |
 | macOS / Linux | Homebrew (formula) | `packaging/homebrew/libreghub.rb` (macOS ARM64, Linux x86_64 & ARM64) |
-| Linux | Debian `.deb` | `./scripts/package-linux-deb.sh <bin-dir> amd64 <out-dir> 0.6.0` (portable `ar` + `tar`, includes udev rules & `.desktop`) |
-| Linux | AppDir | `./scripts/package-linux-appdir.sh <bin-dir> <out-dir> 0.6.0` (ready for `appimagetool`) |
+| Linux | Debian `.deb` | `./scripts/package-linux-deb.sh <bin-dir> amd64 <out-dir> 0.6.1` (portable `ar` + `tar`, includes udev rules & `.desktop`) |
+| Linux | AppDir | `./scripts/package-linux-appdir.sh <bin-dir> <out-dir> 0.6.1` (ready for `appimagetool`) |
 | Linux | 1-click shell script | `./packaging/linux/install.sh` (supports `--local-dir <dir>`, `--with-systemd`, `--uninstall`) |
 
 ### Platform setup (Windows, macOS, Linux)
@@ -306,7 +306,7 @@ LibreGHub uses no GitHub Actions or paid CI minutes. Run all checks locally with
 ./scripts/pr-check.sh
 ```
 
-`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, validates packaging manifests (Winget, Scoop, `Info.plist`, `.desktop`, `install.ps1`, Homebrew formula syntax, and `bash -n` on packaging scripts), validates benchmark scripts (`scripts/bench.sh` and `scripts/bench-windows.ps1`), checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (host + Windows + Linux musl), `cargo test --workspace`, `libreghub-probe --self-test` (raw-wire virtual HID bus validation scenarios), and `libreghub-cli` `--mock list --json` / `--version` (`0.6.0`) checks.
+`scripts/pr-check.sh` validates required repository files, confirms `.github/workflows` does not exist, validates `.github/ISSUE_TEMPLATE/*.yml`, validates packaging manifests (Winget, Scoop, `Info.plist`, `.desktop`, `install.ps1`, Homebrew formula syntax, and `bash -n` on packaging scripts), validates benchmark scripts (`scripts/bench.sh` and `scripts/bench-windows.ps1`), checks relative markdown links in repository documentation, enforces crate architecture boundaries and hardware safety static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (host + Windows + Linux musl), `cargo test --workspace`, `libreghub-probe --self-test` (raw-wire virtual HID bus validation scenarios), and `libreghub-cli` `--mock list --json` / `--version` (`0.6.1`) checks.
 
 To run the raw-wire self-test directly (with optional machine-readable JSON):
 
