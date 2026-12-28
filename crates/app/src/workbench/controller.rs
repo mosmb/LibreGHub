@@ -16,10 +16,10 @@ use domain::{
     normalize_process_name, AppProfileRule, AutoPowerOffTimeout, AutoSwitchConfig, AutoSwitchStore,
     BatteryAlertConfig, BatteryAlertEvent, BatteryAlertTracker, BatteryStatus, ButtonAction,
     ButtonMapping, ChargingState, CustomPerKeyTheme, DeviceCapability, DeviceKind, DomainError,
-    DpiConfig, DpiStage, GameModeConfig, HeadsetEqConfig, ImportReport, ImportWarning,
-    LiftOffDistance, LightingConfig, LightingEffect, LightingSyncDeviceResult, LightingSyncReport,
-    MacroStep, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame, PerKeyPreset, PollingRate,
-    ProfileBackup, RgbColor, SidetoneLevel, UpdateStatus,
+    DpiConfig, DpiStage, GameModeConfig, HeadsetEqConfig, HeadsetEqPreset, ImportReport,
+    ImportWarning, LiftOffDistance, LightingConfig, LightingEffect, LightingSyncDeviceResult,
+    LightingSyncReport, MacroStep, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame,
+    PerKeyPreset, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UpdateStatus,
 };
 use hid_windows::{NativeHidTransport, VirtualHidTransport};
 use hidpp::{
@@ -30,8 +30,9 @@ use hidpp::{
     DeviceSession, FeatureId, HidTransport, MockTransport,
 };
 use ui::{
-    AppViewState, AutoSwitchViewState, BannerSeverity, ControlPanelState, DeviceSummaryView,
-    ImportModalPhase, ImportModalState, SafetyBanner, TrayPopoverView,
+    ActionCategory, AppViewState, AutoSwitchViewState, BannerSeverity, ControlPanelState,
+    DeviceSummaryView, ImportModalPhase, ImportModalState, QuickFindState, QuickFindTarget, Route,
+    SafetyBanner, StudioTab, TrayPopoverView,
 };
 use win32_shell::{
     pick_open_file, query_start_at_login, send_desktop_notification, set_start_at_login,
@@ -351,13 +352,14 @@ struct AutoSwitchBaseline {
     lighting: Vec<LightingConfig>,
 }
 
-/// Drag state for continuous horizontal sliders.
+/// Drag state for continuous sliders (horizontal DPI/brightness/sidetone, vertical EQ).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ActiveDrag {
     Dpi { x: f32, w: f32 },
     DpiY { x: f32, w: f32 },
     Brightness { x: f32, w: f32 },
     Sidetone { x: f32, w: f32 },
+    HeadsetEqBand { band_index: usize, y: f32, h: f32 },
 }
 
 /// Injectable desktop notification sink used by [`WorkbenchController`] for testing and live runs.
@@ -365,10 +367,27 @@ pub type NotificationSink = Box<dyn FnMut(&str, &str) -> Result<(), String>>;
 
 /// Top-level Workbench controller implementing [`ShellCallbacks`].
 pub struct WorkbenchController {
-    /// Active dark Fluent 2 theme.
+    /// Active dark Nocturne theme.
     pub theme: DesignTheme,
     /// Connected/mocked peripherals.
     pub devices: Vec<ManagedDevice>,
+    /// Active top-level shell route.
+    pub route: Route,
+    /// Featured device index inside the Home Hero showcase card.
+    pub hero_device_index: usize,
+    /// Whether the left navigation rail is expanded (`224 px`) instead of collapsed (`72 px`).
+    pub rail_expanded: bool,
+    /// Active global Quick Find overlay state, if open.
+    pub quick_find: Option<QuickFindState>,
+    /// Whether Mouse `Advanced Sensor` progressive disclosure is expanded.
+    pub advanced_sensor_expanded: bool,
+    /// Whether Settings `Hardware Diagnostics` drawer is expanded.
+    pub diagnostics_expanded: bool,
+    /// Selected action preset filter category in button/key studios.
+    pub selected_action_category: ActionCategory,
+    /// Transient bottom-right confirmation toast shown after a successful device save.
+    pub saved_toast: Option<String>,
+    toast_ticks_remaining: u8,
     /// Currently selected device ID.
     pub selected_device_id: Option<String>,
     /// Selected zone on the mouse blueprint schematic.
@@ -449,6 +468,15 @@ impl WorkbenchController {
         let mut controller = Self {
             theme,
             devices: Vec::new(),
+            route: Route::Home,
+            hero_device_index: 0,
+            rail_expanded: false,
+            quick_find: None,
+            advanced_sensor_expanded: false,
+            diagnostics_expanded: false,
+            selected_action_category: ActionCategory::Standard,
+            saved_toast: None,
+            toast_ticks_remaining: 0,
             selected_device_id: None,
             selected_mouse_zone: MouseZone::G5,
             selected_key_index: default_tkl_key_index(),
@@ -507,6 +535,15 @@ impl WorkbenchController {
         let mut controller = Self {
             theme,
             devices: Vec::new(),
+            route: Route::Home,
+            hero_device_index: 0,
+            rail_expanded: false,
+            quick_find: None,
+            advanced_sensor_expanded: false,
+            diagnostics_expanded: false,
+            selected_action_category: ActionCategory::Standard,
+            saved_toast: None,
+            toast_ticks_remaining: 0,
             selected_device_id: None,
             selected_mouse_zone: MouseZone::G5,
             selected_key_index: default_tkl_key_index(),
@@ -626,7 +663,7 @@ impl WorkbenchController {
                 0,
                 "Memory 1",
                 LightingEffect::Static {
-                    color: RgbColor::new(56, 189, 248),
+                    color: RgbColor::new(127, 212, 255),
                 },
                 65,
             ),
@@ -634,7 +671,7 @@ impl WorkbenchController {
                 1,
                 "Memory 2",
                 LightingEffect::Breathing {
-                    color: RgbColor::new(52, 211, 153),
+                    color: RgbColor::new(86, 230, 165),
                     period_ms: 2600,
                 },
                 80,
@@ -1159,7 +1196,12 @@ impl WorkbenchController {
         let theme = self.theme;
         let source = self
             .active_device()
-            .and_then(|dev| dev.panel.lighting.first().copied());
+            .and_then(|dev| dev.panel.lighting.first().copied())
+            .or_else(|| {
+                self.devices
+                    .iter()
+                    .find_map(|dev| dev.panel.lighting.first().copied())
+            });
         let Some(source_cfg) = source else {
             let report = LightingSyncReport::default();
             let summary = "No active LIGHTSYNC RGB settings to sync".to_string();
@@ -1565,9 +1607,139 @@ impl WorkbenchController {
 
     /// Selects a device by ID and resets controls pane scrolling.
     pub fn select_device(&mut self, device_id: &str) {
-        if self.devices.iter().any(|d| d.summary.id == device_id) {
+        if let Some(pos) = self.devices.iter().position(|d| d.summary.id == device_id) {
+            let kind = self.devices[pos].summary.kind;
             self.selected_device_id = Some(device_id.to_string());
+            self.hero_device_index = pos;
             self.controls_scroll_y = 0.0;
+            if self.route.is_device_studio() {
+                self.route = Route::device_studio_for(device_id.to_string(), kind);
+            }
+        }
+    }
+
+    /// Navigates to a top-level shell route and resets scroll position.
+    pub fn navigate(&mut self, route: Route) {
+        if let Route::DeviceStudio { device_id, .. } = &route {
+            if let Some(pos) = self.devices.iter().position(|d| d.summary.id == *device_id) {
+                self.selected_device_id = Some(device_id.clone());
+                self.hero_device_index = pos;
+            }
+        }
+        self.route = route;
+        self.controls_scroll_y = 0.0;
+        self.active_drag = None;
+    }
+
+    /// Opens the global Quick Find overlay indexed over current devices and supported tabs.
+    pub fn open_quick_find(&mut self) {
+        let entries: Vec<(&DeviceSummaryView, Option<&ControlPanelState>)> = self
+            .devices
+            .iter()
+            .map(|d| (&d.summary, Some(&d.panel)))
+            .collect();
+        self.quick_find = Some(QuickFindState::build_index(&entries));
+    }
+
+    /// Closes the global Quick Find overlay.
+    pub fn close_quick_find(&mut self) {
+        self.quick_find = None;
+    }
+
+    /// Executes the Quick Find item at `visible_index` inside the current filtered list.
+    pub fn execute_quick_find_at(&mut self, visible_index: usize) {
+        let target = self.quick_find.as_ref().and_then(|qf| {
+            qf.filtered_items()
+                .get(visible_index)
+                .map(|i| i.target.clone())
+        });
+        self.quick_find = None;
+        if let Some(target) = target {
+            self.apply_quick_find_target(target);
+        }
+    }
+
+    fn apply_quick_find_target(&mut self, target: QuickFindTarget) {
+        match target {
+            QuickFindTarget::OpenRoute(route) => self.navigate(route),
+            QuickFindTarget::OpenImportModal => self.open_import_modal(),
+            QuickFindTarget::SyncAllLighting => {
+                let _ = self.sync_lighting_all_devices();
+            }
+            QuickFindTarget::ToggleAutoSwitch => {
+                self.set_auto_switch_enabled(!self.auto_switch_config.enabled);
+            }
+            QuickFindTarget::ExpandAdvancedSensor(device_id) => {
+                self.advanced_sensor_expanded = true;
+                self.navigate(Route::DeviceStudio {
+                    device_id,
+                    tab: StudioTab::MouseSensitivity,
+                });
+            }
+        }
+    }
+
+    /// Runs the Hero showcase card's secondary quick action (cycle DPI / toggle lights / cycle EQ).
+    pub fn run_hero_quick_action(&mut self, device_id: &str) {
+        let theme = self.theme;
+        let Some(dev) = self.devices.iter_mut().find(|d| d.summary.id == device_id) else {
+            return;
+        };
+        if dev.panel.is_read_only {
+            return;
+        }
+        match dev.summary.kind {
+            DeviceKind::Mouse => {
+                if let Some(dpi) = &dev.panel.dpi {
+                    let count = dpi.stages.len();
+                    if count > 1 {
+                        let cur_pos = dpi
+                            .stages
+                            .iter()
+                            .position(|s| s.index == dpi.active_stage)
+                            .unwrap_or(0);
+                        let next_idx = dpi.stages[(cur_pos + 1) % count].index;
+                        let _ = dev.panel.set_active_dpi_stage(next_idx);
+                    }
+                }
+            }
+            DeviceKind::Keyboard => {
+                let _ = dev.panel.toggle_rgb(RgbColor::new(127, 212, 255), 75);
+                let configs = dev.panel.lighting.clone();
+                for cfg in &configs {
+                    let _ = dev.backend.set_lighting(cfg);
+                }
+            }
+            DeviceKind::Headset if dev.panel.supports_headset_eq => {
+                let order = [
+                    HeadsetEqPreset::Flat,
+                    HeadsetEqPreset::BassBoost,
+                    HeadsetEqPreset::FpsFootsteps,
+                    HeadsetEqPreset::VoiceClarity,
+                ];
+                let next = match dev.panel.headset_eq_preset {
+                    Some(cur) => {
+                        let idx = order.iter().position(|p| *p == cur).unwrap_or(0);
+                        order[(idx + 1) % order.len()]
+                    }
+                    None => HeadsetEqPreset::FpsFootsteps,
+                };
+                if dev.panel.apply_headset_eq_preset(next).is_ok()
+                    && dev.backend.has_feature(FeatureId::EQUALIZER)
+                {
+                    if let Some(eq) = dev.panel.headset_eq.clone() {
+                        if let Err(err) = dev.backend.set_equalizer(&eq) {
+                            dev.panel.safety_banner = Some(SafetyBanner {
+                                severity: BannerSeverity::Error,
+                                title: "Headset EQ update failed".to_string(),
+                                detail: err.to_string(),
+                                accent_color: theme.colors.danger,
+                            });
+                        }
+                    }
+                }
+            }
+            DeviceKind::Headset => {}
         }
     }
 
@@ -1877,11 +2049,19 @@ impl WorkbenchController {
 
                     dev.panel.complete_write(label);
                     let dev_id = dev.summary.id.clone();
+                    let short_name = dev
+                        .summary
+                        .name
+                        .strip_prefix("Logitech ")
+                        .unwrap_or(&dev.summary.name)
+                        .to_string();
                     let profile_count = onboard_desc.as_ref().map_or(5, |d| d.profile_count);
                     if let Ok(list) = self.backup_store.list_backups(&dev_id) {
                         dev.panel
                             .set_backup_entries(filter_profile_backups(list, profile_count));
                     }
+                    self.saved_toast = Some(format!("Saved to {short_name} · Backup created"));
+                    self.toast_ticks_remaining = 45;
                 }
                 Err(err) => {
                     dev.panel.fail_write(&err, &theme);
@@ -1973,11 +2153,19 @@ impl WorkbenchController {
 
         dev.panel.complete_write(label);
         let dev_id = dev.summary.id.clone();
+        let short_name = dev
+            .summary
+            .name
+            .strip_prefix("Logitech ")
+            .unwrap_or(&dev.summary.name)
+            .to_string();
         let profile_count = onboard_desc.as_ref().map_or(5, |d| d.profile_count);
         if let Ok(list) = self.backup_store.list_backups(&dev_id) {
             dev.panel
                 .set_backup_entries(filter_profile_backups(list, profile_count));
         }
+        self.saved_toast = Some(format!("Saved to {short_name} · Backup created"));
+        self.toast_ticks_remaining = 45;
     }
 
     /// Restores the latest validated backup for the active device via `write_onboard_profile`.
@@ -2187,6 +2375,62 @@ impl WorkbenchController {
                 self.open_import_modal();
                 ShellAction::Redraw
             }
+            HitTarget::ToggleSidebar => {
+                self.rail_expanded = !self.rail_expanded;
+                ShellAction::Redraw
+            }
+            HitTarget::Navigate(route) => {
+                self.navigate(route);
+                ShellAction::Redraw
+            }
+            HitTarget::SelectHeroDevice(idx) => {
+                if !self.devices.is_empty() {
+                    self.hero_device_index = idx.min(self.devices.len() - 1);
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::HeroQuickAction(id) => {
+                self.run_hero_quick_action(&id);
+                ShellAction::Redraw
+            }
+            HitTarget::SelectStudioTab(tab) => {
+                if let Route::DeviceStudio { device_id, .. } = self.route.clone() {
+                    self.route = Route::DeviceStudio { device_id, tab };
+                    self.controls_scroll_y = 0.0;
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::ToggleAdvancedSensor => {
+                self.advanced_sensor_expanded = !self.advanced_sensor_expanded;
+                ShellAction::Redraw
+            }
+            HitTarget::SelectActionCategory(cat) => {
+                self.selected_action_category = cat;
+                ShellAction::Redraw
+            }
+            HitTarget::OpenQuickFind => {
+                if self.quick_find.is_none() {
+                    self.open_quick_find();
+                }
+                ShellAction::Redraw
+            }
+            HitTarget::CloseQuickFind => {
+                self.close_quick_find();
+                ShellAction::Redraw
+            }
+            HitTarget::ExecuteQuickFindHit(idx) => {
+                self.execute_quick_find_at(idx);
+                ShellAction::Redraw
+            }
+            HitTarget::ToggleHardwareDiagnostics => {
+                self.diagnostics_expanded = !self.diagnostics_expanded;
+                ShellAction::Redraw
+            }
+            HitTarget::ExportBugReport => {
+                self.saved_toast = Some("Diagnostics report exported locally".to_string());
+                self.toast_ticks_remaining = 45;
+                ShellAction::Redraw
+            }
             HitTarget::MinimizeToTray => ShellAction::HideMain,
             HitTarget::SelectDevice(id) => {
                 self.select_device(&id);
@@ -2353,6 +2597,14 @@ impl WorkbenchController {
                         }
                     }
                 }
+                ShellAction::Redraw
+            }
+            HitTarget::HeadsetEqBandSlider { band_index, track } => {
+                self.active_drag = Some(ActiveDrag::HeadsetEqBand {
+                    band_index,
+                    y: track.y,
+                    h: track.h,
+                });
                 ShellAction::Redraw
             }
             HitTarget::SelectAutoPowerOff(timeout) => {
@@ -2906,15 +3158,61 @@ impl WorkbenchController {
         }
     }
 
-    fn apply_drag_position(&mut self, px: f32) -> bool {
+    fn apply_drag_position(&mut self, px: f32, py: f32) -> bool {
         let Some(drag) = self.active_drag else {
             return false;
         };
+        if let ActiveDrag::HeadsetEqBand { band_index, y, h } = drag {
+            let ratio = ((py - y) / h.max(1.0)).clamp(0.0, 1.0);
+            let theme = self.theme;
+            if let Some(dev) = self.active_device_mut() {
+                let target_gain = dev.panel.headset_eq.as_ref().map(|eq| {
+                    let min_db = f32::from(eq.info.db_min.min(-1));
+                    let max_db = f32::from(eq.info.db_max.max(1));
+                    let raw = max_db - ratio * (max_db - min_db);
+                    eq.info.clamp_gain(raw.round() as i8)
+                });
+                if let Some(gain_db) = target_gain {
+                    if dev
+                        .panel
+                        .headset_eq
+                        .as_ref()
+                        .and_then(|eq| eq.gains_db.get(band_index).copied())
+                        == Some(gain_db)
+                    {
+                        return false;
+                    }
+                    if dev.panel.set_headset_eq_band(band_index, gain_db).is_ok()
+                        && dev.backend.has_feature(FeatureId::EQUALIZER)
+                    {
+                        if let Some(eq) = dev.panel.headset_eq.clone() {
+                            match dev.backend.set_equalizer(&eq) {
+                                Ok(()) => {
+                                    if !dev.panel.is_read_only {
+                                        dev.panel.safety_banner = None;
+                                    }
+                                }
+                                Err(err) => {
+                                    dev.panel.safety_banner = Some(SafetyBanner {
+                                        severity: BannerSeverity::Error,
+                                        title: "Headset EQ update failed".to_string(),
+                                        detail: err.to_string(),
+                                        accent_color: theme.colors.danger,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         let (x, w) = match drag {
             ActiveDrag::Dpi { x, w }
             | ActiveDrag::DpiY { x, w }
             | ActiveDrag::Brightness { x, w }
             | ActiveDrag::Sidetone { x, w } => (x, w),
+            ActiveDrag::HeadsetEqBand { .. } => return false,
         };
         let ratio = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
         match drag {
@@ -3003,6 +3301,7 @@ impl WorkbenchController {
                     }
                 }
             }
+            ActiveDrag::HeadsetEqBand { .. } => return false,
         }
         true
     }
@@ -3041,12 +3340,12 @@ impl ShellCallbacks for WorkbenchController {
                 }
                 let action = self.apply_hit_target(region.target);
                 if self.active_drag.is_some() {
-                    let _ = self.apply_drag_position(x);
+                    let _ = self.apply_drag_position(x, y);
                 }
                 action
             }
-            ShellEvent::PointerMove { x, .. } => {
-                if self.apply_drag_position(x) {
+            ShellEvent::PointerMove { x, y, .. } => {
+                if self.apply_drag_position(x, y) {
                     ShellAction::Redraw
                 } else {
                     ShellAction::None
@@ -3073,11 +3372,95 @@ impl ShellCallbacks for WorkbenchController {
                 ShellAction::Redraw
             }
             ShellEvent::KeyDown { vk: 0x1B, .. } => {
-                if self.import_modal.is_some() {
+                if self.quick_find.is_some() {
+                    self.close_quick_find();
+                    ShellAction::Redraw
+                } else if self.import_modal.is_some() {
                     self.import_modal = None;
+                    ShellAction::Redraw
+                } else if !matches!(self.route, Route::Home) {
+                    self.navigate(Route::Home);
                     ShellAction::Redraw
                 } else {
                     ShellAction::HidePopover
+                }
+            }
+            ShellEvent::KeyDown { vk, ctrl } => {
+                if ctrl && (vk == u32::from(b'K') || vk == u32::from(b'k')) {
+                    if self.quick_find.is_some() {
+                        self.close_quick_find();
+                    } else {
+                        self.open_quick_find();
+                    }
+                    return ShellAction::Redraw;
+                }
+                if ctrl && (vk == u32::from(b'B') || vk == u32::from(b'b')) {
+                    self.rail_expanded = !self.rail_expanded;
+                    return ShellAction::Redraw;
+                }
+                if ctrl && vk == 0xBC {
+                    self.navigate(Route::Settings);
+                    return ShellAction::Redraw;
+                }
+                if let Some(qf) = &mut self.quick_find {
+                    match vk {
+                        0x26 => {
+                            qf.move_selection(-1);
+                            ShellAction::Redraw
+                        }
+                        0x28 => {
+                            qf.move_selection(1);
+                            ShellAction::Redraw
+                        }
+                        0x08 => {
+                            qf.pop_char();
+                            ShellAction::Redraw
+                        }
+                        0x0D => {
+                            let idx = qf.selected_index;
+                            self.execute_quick_find_at(idx);
+                            ShellAction::Redraw
+                        }
+                        _ => ShellAction::None,
+                    }
+                } else if matches!(self.route, Route::Home) && !self.devices.is_empty() {
+                    match vk {
+                        0x25 => {
+                            let len = self.devices.len();
+                            self.hero_device_index = (self.hero_device_index + len - 1) % len;
+                            ShellAction::Redraw
+                        }
+                        0x27 => {
+                            let len = self.devices.len();
+                            self.hero_device_index = (self.hero_device_index + 1) % len;
+                            ShellAction::Redraw
+                        }
+                        0x0D => {
+                            let idx = self.hero_device_index.min(self.devices.len() - 1);
+                            let dev = &self.devices[idx];
+                            let route =
+                                Route::device_studio_for(dev.summary.id.clone(), dev.summary.kind);
+                            self.navigate(route);
+                            ShellAction::Redraw
+                        }
+                        _ => ShellAction::None,
+                    }
+                } else {
+                    ShellAction::None
+                }
+            }
+            ShellEvent::TextInput { ch } => {
+                if let Some(qf) = &mut self.quick_find {
+                    if !ch.is_control() {
+                        qf.push_char(ch);
+                        return ShellAction::Redraw;
+                    }
+                    ShellAction::None
+                } else if ch == '/' && self.import_modal.is_none() {
+                    self.open_quick_find();
+                    ShellAction::Redraw
+                } else {
+                    ShellAction::None
                 }
             }
             ShellEvent::Resize { .. } => ShellAction::Redraw,
@@ -3090,6 +3473,14 @@ impl ShellCallbacks for WorkbenchController {
             ShellEvent::TrayMenuQuit => ShellAction::Quit,
             ShellEvent::WindowClose => ShellAction::Quit,
             ShellEvent::TimerTick => {
+                let mut redraw = false;
+                if self.toast_ticks_remaining > 0 {
+                    self.toast_ticks_remaining -= 1;
+                    if self.toast_ticks_remaining == 0 {
+                        self.saved_toast = None;
+                        redraw = true;
+                    }
+                }
                 let has_anim = self.active_device().is_some_and(|d| {
                     matches!(
                         d.panel.lighting.first().map(|z| z.effect),
@@ -3098,6 +3489,9 @@ impl ShellCallbacks for WorkbenchController {
                 });
                 if has_anim {
                     self.animation_phase = (self.animation_phase + 0.02) % 1.0;
+                    redraw = true;
+                }
+                if redraw {
                     ShellAction::Redraw
                 } else {
                     ShellAction::None
@@ -3129,9 +3523,7 @@ impl ShellCallbacks for WorkbenchController {
             ShellEvent::Wheel {
                 window: WindowKind::TrayPopover,
                 ..
-            }
-            | ShellEvent::KeyDown { .. }
-            | ShellEvent::TextInput { .. } => ShellAction::None,
+            } => ShellAction::None,
         }
     }
 
@@ -3211,16 +3603,7 @@ impl ShellCallbacks for WorkbenchController {
     }
 
     fn desired_popover_height(&self) -> u32 {
-        let base = 98u32;
-        let mut rows_h = 0u32;
-        for dev in &self.devices {
-            rows_h += match dev.summary.kind {
-                DeviceKind::Mouse => 102,
-                DeviceKind::Keyboard => 66,
-                DeviceKind::Headset => 48,
-            };
-        }
-        (base + rows_h).clamp(160, 520)
+        renderer::desired_tray_height(self)
     }
 }
 
@@ -3405,7 +3788,7 @@ fn build_mock_import_report(source_path: &str) -> ImportReport {
             0,
             "Memory 1 · Cyan Solid",
             LightingEffect::Static {
-                color: RgbColor::new(56, 189, 248),
+                color: RgbColor::new(127, 212, 255),
             },
             65,
         ),
