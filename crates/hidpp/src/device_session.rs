@@ -253,21 +253,7 @@ impl<T: HidTransport> DeviceSession<T> {
             .map(DeviceHardwareIdentity::supported_connections)
             .filter(|modes| !modes.is_empty())
             .unwrap_or_else(|| base.supported_connections.clone());
-        let connection_mode = if (0x01..=0x06).contains(&dev_idx) {
-            ConnectionMode::Lightspeed
-        } else if hw
-            .as_ref()
-            .is_some_and(DeviceHardwareIdentity::supports_usb)
-        {
-            ConnectionMode::WiredUsb
-        } else if hw
-            .as_ref()
-            .is_some_and(|h| h.supports_bluetooth() && !h.supports_equad())
-        {
-            ConnectionMode::Bluetooth
-        } else {
-            base.connection_mode
-        };
+        let connection_mode = classify_active_connection_mode(dev_idx, &base, hw.as_ref());
         if !supported_connections.contains(&connection_mode) {
             supported_connections.push(connection_mode);
         }
@@ -1484,6 +1470,29 @@ fn derive_capabilities(features: &FeatureTable) -> Vec<DeviceCapability> {
         push_unique(DeviceCapability::FnInversion);
     }
     caps
+}
+
+fn classify_active_connection_mode(
+    dev_idx: u8,
+    base: &DeviceInfo,
+    hw: Option<&DeviceHardwareIdentity>,
+) -> ConnectionMode {
+    if (0x01..=0x06).contains(&dev_idx) || device_info::is_headset_wireless_dongle(base.usb_id) {
+        return ConnectionMode::Lightspeed;
+    }
+    if dev_idx == 0xFF
+        && base.connection_mode == ConnectionMode::WiredUsb
+        && !DeviceCatalog::is_shared_receiver_pid(base.usb_id)
+    {
+        return ConnectionMode::WiredUsb;
+    }
+    if hw.is_some_and(DeviceHardwareIdentity::supports_usb) {
+        ConnectionMode::WiredUsb
+    } else if hw.is_some_and(|h| h.supports_bluetooth() && !h.supports_equad()) {
+        ConnectionMode::Bluetooth
+    } else {
+        base.connection_mode
+    }
 }
 
 fn match_catalog_identity(

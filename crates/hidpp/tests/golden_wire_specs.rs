@@ -11,8 +11,8 @@ use domain::{
     GAME_MODE_WINDOWS,
 };
 use hidpp::codec::device_info::{
-    decode_get_device_info, encode_get_device_info, TRANSPORT_BLE, TRANSPORT_BLUETOOTH,
-    TRANSPORT_EQUAD, TRANSPORT_USB,
+    decode_get_device_info, encode_get_device_info, ephemeral_dedup_fingerprint,
+    is_headset_wireless_dongle, TRANSPORT_BLE, TRANSPORT_BLUETOOTH, TRANSPORT_EQUAD, TRANSPORT_USB,
 };
 use hidpp::codec::device_name::{
     decode_device_type, decode_name_chunk, encode_get_count, encode_get_device_type,
@@ -1797,7 +1797,9 @@ fn pro_x_wired_usb_stays_wired_usb_even_without_usb_flag_or_with_bt_flag() {
             ConnectionMode::WiredUsb,
             "046D:0AAA at 0xFF with transport_flags=0x{flags:04X} must remain WiredUsb"
         );
-        assert!(info.supported_connections.contains(&ConnectionMode::WiredUsb));
+        assert!(info
+            .supported_connections
+            .contains(&ConnectionMode::WiredUsb));
         let debug_info = format!("{info:?}");
         assert!(!debug_info.to_ascii_uppercase().contains("A1B2C3D4"));
         assert!(!debug_info.to_ascii_lowercase().contains("a1b2c3d4"));
@@ -1819,4 +1821,38 @@ fn wireless_headset_dongle_at_ff_reports_lightspeed_and_hides_unit_id() {
     let display_mode = format!("{}", info.connection_mode);
     assert!(!debug_info.to_ascii_uppercase().contains("FEEDFACE"));
     assert!(!display_mode.to_ascii_uppercase().contains("FEEDFACE"));
+    assert!(is_headset_wireless_dongle(UsbId::logitech(0x0ABA)));
+    assert!(!is_headset_wireless_dongle(UsbId::logitech(0x0AAA)));
+    assert!(!is_headset_wireless_dongle(UsbId::new(0x1234, 0x0ABA)));
+}
+
+#[test]
+fn ephemeral_dedup_fingerprint_distinguishes_unit_model_and_name_without_exposing_unit_id() {
+    let make_info = |unit: [u8; 4], model: [u8; 6], ext: u8| {
+        let mut p = [0u8; 14];
+        p[0] = 2;
+        p[1..5].copy_from_slice(&unit);
+        p[5..7].copy_from_slice(&[0x00, 0x0C]);
+        p[7..13].copy_from_slice(&model);
+        p[13] = ext;
+        HidppPacket::new(ReportId::Long, 0x01, 0x04, 0x00, 0x0A, &p).expect("pkt")
+    };
+
+    let salt = std::collections::hash_map::RandomState::new();
+    let a = make_info([0xDE, 0xAD, 0xBE, 0xEF], [0x40, 0x93, 0, 0, 0, 0], 0);
+    let b_same = make_info([0xDE, 0xAD, 0xBE, 0xEF], [0x40, 0x93, 0, 0, 0, 0], 0);
+    let c_diff_unit = make_info([0x11, 0x22, 0x33, 0x44], [0x40, 0x93, 0, 0, 0, 0], 0);
+    let d_diff_model = make_info([0xDE, 0xAD, 0xBE, 0xEF], [0x40, 0xB6, 0, 0, 0, 0], 0);
+
+    let fp_a = ephemeral_dedup_fingerprint(&a, Some("PRO X"), &salt).expect("fp a");
+    let fp_b = ephemeral_dedup_fingerprint(&b_same, Some(" PRO X "), &salt).expect("fp b");
+    let fp_c = ephemeral_dedup_fingerprint(&c_diff_unit, Some("PRO X"), &salt).expect("fp c");
+    let fp_d = ephemeral_dedup_fingerprint(&d_diff_model, Some("PRO X"), &salt).expect("fp d");
+    let fp_e = ephemeral_dedup_fingerprint(&a, Some("PRO X 2"), &salt).expect("fp e");
+
+    assert_eq!(fp_a, fp_b);
+    assert_ne!(fp_a, fp_c);
+    assert_ne!(fp_a, fp_d);
+    assert_ne!(fp_a, fp_e);
+    assert_ne!(fp_a, u64::from(0xDEADBEEFu32));
 }

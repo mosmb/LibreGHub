@@ -3,10 +3,34 @@
 //! **Privacy invariant:** Bytes `p[1..5]` contain the unique per-device `unitId`.
 //! This codec discards those bytes immediately and never stores, returns, or formats them.
 
-use domain::{ConnectionMode, DomainError};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+
+use domain::{ConnectionMode, DomainError, UsbId};
 
 use crate::packet::DEFAULT_SOFTWARE_ID;
 use crate::{HidppPacket, ReportId};
+
+/// Dedicated Logitech wireless headset dongle PIDs that answer primarily on direct index `0xFF`.
+pub const HEADSET_WIRELESS_DONGLE_PIDS: [u16; 8] = [
+    0x0ABA, 0x0AB5, 0x0AFE, 0x0B1F, 0x0AC4, 0x0A87, 0x0AF7, 0x0AFB,
+];
+
+/// Returns `true` when `usb_id` is a dedicated Logitech single-headset wireless dongle PID.
+#[must_use]
+pub const fn is_headset_wireless_dongle(usb_id: UsbId) -> bool {
+    if !usb_id.is_logitech() {
+        return false;
+    }
+    let mut i = 0;
+    while i < HEADSET_WIRELESS_DONGLE_PIDS.len() {
+        if HEADSET_WIRELESS_DONGLE_PIDS[i] == usb_id.pid {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 
 /// Transport bitmask bit: Bluetooth Classic (`0x0001`).
 pub const TRANSPORT_BLUETOOTH: u16 = 0x0001;
@@ -103,6 +127,33 @@ pub fn decode_get_device_info(packet: &HidppPacket) -> Result<DeviceHardwareIden
         model_id_hex,
         extended_model_id,
     })
+}
+
+/// Computes an ephemeral, salted in-memory fingerprint over `unitId` (`p[1..5]`), model ID
+/// (`p[7..13]`), extended model ID (`p[13]`), and optional device name for per-probe
+/// deduplication.
+///
+/// Raw `unitId` bytes are hashed in place and never copied, stored, returned, or formatted.
+pub fn ephemeral_dedup_fingerprint(
+    packet: &HidppPacket,
+    device_name: Option<&str>,
+    salt: &RandomState,
+) -> Result<u64, DomainError> {
+    packet.check_error()?;
+    let p = packet.payload();
+    if p.len() < 14 {
+        return Err(DomainError::InvalidPacket(
+            "short 0x0003 getDeviceInfo response".into(),
+        ));
+    }
+    let mut hasher = salt.build_hasher();
+    hasher.write(&p[1..5]);
+    hasher.write(&p[7..13]);
+    hasher.write_u8(p[13]);
+    if let Some(name) = device_name {
+        hasher.write(name.trim().as_bytes());
+    }
+    Ok(hasher.finish())
 }
 
 fn format_upper_hex(bytes: &[u8]) -> String {

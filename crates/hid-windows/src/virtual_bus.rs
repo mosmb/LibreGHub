@@ -5,7 +5,6 @@
 //! through the production [`frame_codec`] and [`collection_filter`] pipelines.
 
 use domain::{DeviceInfo, DomainError, UsbId};
-use hidpp::codec::root;
 use hidpp::{HidTransport, HidppPacket, ProtocolVersion};
 
 use crate::collection_filter::{
@@ -13,13 +12,11 @@ use crate::collection_filter::{
     is_shared_receiver_usb_id, HidCollectionInfo, HidReportCaps, USAGE_PAGE_GENERIC_DESKTOP,
     USAGE_PAGE_HIDPP_SHORT_LONG,
 };
-use crate::device_probe::{candidate_device_indices, probe_responsive_indices};
+use crate::device_probe::probe_and_deduplicate_with;
 use crate::frame_codec::{
     decode_input_report, encode_padded_output_report, exchange_with_retry_policy,
     is_busy_hidpp_error, is_matching_response, is_retryable_hidpp_error, RETRY_BACKOFF_MS,
 };
-
-const PROBE_PING_TOKEN: u8 = 0x5A;
 
 /// Logical Windows HID collection handle delivering an input frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,15 +250,14 @@ impl<R: VirtualHidResponder> VirtualHidTransport<R> {
     }
 
     /// Probes candidate device indices on this interface using the production probe policy
-    /// (`is_busy_hidpp_error`) and recording every raw TX/RX frame and backoff sleep.
+    /// (`is_busy_hidpp_error`), ephemeral hardware deduplication, and recording every raw TX/RX
+    /// frame and backoff sleep.
     pub fn probe_device_indices(&mut self) -> Result<Vec<(u8, ProtocolVersion)>, DomainError> {
-        let candidates = candidate_device_indices(self.device_info.usb_id);
+        let usb_id = self.device_info.usb_id;
         let original_index = self.device_index;
-        let found = probe_responsive_indices(&candidates, |dev_idx| {
+        let found = probe_and_deduplicate_with(usb_id, |dev_idx, req| {
             self.device_index = dev_idx;
-            let req = root::encode_ping(dev_idx, PROBE_PING_TOKEN)?;
-            let resp = self.exchange_with_policy(&req, is_busy_hidpp_error)?;
-            root::decode_ping(&resp, PROBE_PING_TOKEN)
+            self.exchange_with_policy(req, is_busy_hidpp_error)
         });
         self.device_index = original_index;
         Ok(found)

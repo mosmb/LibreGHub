@@ -8,9 +8,6 @@ use hidpp::{HidTransport, HidppPacket, ProtocolVersion};
 use std::time::{Duration, Instant};
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-use hidpp::codec::root;
-
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use crate::device_probe;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use crate::frame_codec;
@@ -171,22 +168,19 @@ impl NativeHidTransport {
         }
     }
 
-    /// Probes candidate HID++ device indices (`0xFF` direct + `0x01..=0x06` receiver slots)
-    /// on an enumerated interface using read-only `IRoot` ping requests.
+    /// Probes candidate HID++ device indices on an enumerated interface using read-only `IRoot`
+    /// pings and ephemeral per-probe hardware deduplication when multiple slots respond.
     pub fn probe_device_indices(
         collection: &HidCollectionInfo,
     ) -> Result<Vec<(u8, ProtocolVersion)>, DomainError> {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
-            let candidates = device_probe::candidate_device_indices(collection.usb_id);
             let mut transport = Self::open_with_timeout(collection, 0xFF, 250)?;
-            let ping_token = 0x5A;
-            let found = device_probe::probe_responsive_indices(&candidates, |dev_idx| {
-                transport.device_index = dev_idx;
-                let req = root::encode_ping(dev_idx, ping_token)?;
-                let resp = transport.exchange_for_probe(&req)?;
-                root::decode_ping(&resp, ping_token)
-            });
+            let found =
+                device_probe::probe_and_deduplicate_with(collection.usb_id, |dev_idx, req| {
+                    transport.device_index = dev_idx;
+                    transport.exchange_for_probe(req)
+                });
             Ok(found)
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

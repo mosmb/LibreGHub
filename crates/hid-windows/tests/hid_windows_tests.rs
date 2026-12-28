@@ -4,14 +4,15 @@
 use domain::{ConnectionMode, DeviceKind, DomainError, UsbId};
 use hid_windows::{
     candidate_device_indices, classify_usb_device, collection_matches_hidpp, decode_input_report,
-    deduplicate_hidpp_collections, encode_padded_output_report, exchange_with_retries,
-    exchange_with_retry_policy, filter_hidpp_collections, is_busy_hidpp_error, is_hidpp_report_len,
-    is_hidpp_usage_page, is_matching_response, is_receiver_usb_id, is_retryable_hidpp_error,
-    is_shared_receiver_usb_id, is_verified_shared_receiver_usb_id, physical_interface_group_key,
-    preferred_report_id_for_caps, probe_responsive_indices, redact_sensitive_text,
+    deduplicate_hidpp_collections, deduplicate_responsive_indices, encode_padded_output_report,
+    exchange_with_retries, exchange_with_retry_policy, filter_hidpp_collections,
+    is_busy_hidpp_error, is_hidpp_report_len, is_hidpp_usage_page, is_matching_response,
+    is_receiver_usb_id, is_retryable_hidpp_error, is_shared_receiver_usb_id,
+    is_verified_shared_receiver_usb_id, physical_interface_group_key, preferred_report_id_for_caps,
+    probe_responsive_indices, probe_responsive_indices_for_usb_id, redact_sensitive_text,
     sanitize_device_label, sanitize_interface_label, HidCollectionInfo, HidReportCaps,
-    WindowsHidTransport, DIRECT_DEVICE_INDEX, RETRY_BACKOFF_MS, USAGE_PAGE_GENERIC_DESKTOP,
-    USAGE_PAGE_HIDPP_SHORT_LONG, USAGE_PAGE_HIDPP_VENDOR,
+    ProbeStrategy, WindowsHidTransport, DIRECT_DEVICE_INDEX, RETRY_BACKOFF_MS,
+    USAGE_PAGE_GENERIC_DESKTOP, USAGE_PAGE_HIDPP_SHORT_LONG, USAGE_PAGE_HIDPP_VENDOR,
 };
 use hidpp::packet::{DEFAULT_SOFTWARE_ID, HIDPP10_ERROR_INDEX, HIDPP_ERROR_INDEX};
 use hidpp::{HidppPacket, ProtocolVersion, ReportId};
@@ -725,8 +726,69 @@ fn probes_direct_receiver_and_headset_dongle_indices_without_aborting() {
     assert!(!is_receiver_usb_id(UsbId::logitech(0x0AFC)));
 
     let direct_order = candidate_device_indices(direct_headset);
-    assert_eq!(direct_order[0], DIRECT_DEVICE_INDEX);
-    assert_eq!(direct_order.len(), 7);
+    assert_eq!(direct_order, vec![DIRECT_DEVICE_INDEX, 0x01]);
+    assert_eq!(
+        ProbeStrategy::for_usb_id(direct_headset),
+        ProbeStrategy::DirectUsb
+    );
+    assert_eq!(
+        ProbeStrategy::for_usb_id(UsbId::logitech(0x0ABA)),
+        ProbeStrategy::HeadsetDongle
+    );
+    assert_eq!(
+        ProbeStrategy::for_usb_id(lightspeed_receiver),
+        ProbeStrategy::SharedReceiver
+    );
+
+    let mut direct_pings = Vec::new();
+    let direct_found = probe_responsive_indices_for_usb_id(direct_headset, |idx| {
+        direct_pings.push(idx);
+        Ok(ProtocolVersion::new(4, 5))
+    });
+    assert_eq!(direct_found, vec![(0xFF, ProtocolVersion::new(4, 5))]);
+    assert_eq!(direct_pings, vec![0xFF]);
+
+    let mut direct_fallback_pings = Vec::new();
+    let direct_fallback = probe_responsive_indices_for_usb_id(direct_headset, |idx| {
+        direct_fallback_pings.push(idx);
+        if idx == 0x01 {
+            Ok(ProtocolVersion::new(4, 5))
+        } else {
+            Err(DomainError::Transport("timeout".into()))
+        }
+    });
+    assert_eq!(direct_fallback, vec![(0x01, ProtocolVersion::new(4, 5))]);
+    assert_eq!(direct_fallback_pings, vec![0xFF, 0x01]);
+
+    let mut single_fp_calls = 0usize;
+    let single = deduplicate_responsive_indices(vec![(0x01, ProtocolVersion::new(4, 5))], |_| {
+        single_fp_calls += 1;
+        Some(42)
+    });
+    assert_eq!(single.len(), 1);
+    assert_eq!(single_fp_calls, 0);
+
+    let deduped = deduplicate_responsive_indices(
+        vec![
+            (0x01, ProtocolVersion::new(4, 5)),
+            (0x02, ProtocolVersion::new(4, 5)),
+            (0x03, ProtocolVersion::new(4, 5)),
+            (0x04, ProtocolVersion::new(4, 5)),
+        ],
+        |idx| match idx {
+            0x01 | 0x02 => Some(100),
+            0x03 => Some(200),
+            _ => None,
+        },
+    );
+    assert_eq!(
+        deduped,
+        vec![
+            (0x01, ProtocolVersion::new(4, 5)),
+            (0x03, ProtocolVersion::new(4, 5)),
+            (0x04, ProtocolVersion::new(4, 5)),
+        ]
+    );
 
     let responsive = probe_responsive_indices(&recv_order, |idx| match idx {
         0x01 => Ok(ProtocolVersion::new(4, 5)),

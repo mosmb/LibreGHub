@@ -310,10 +310,7 @@ impl VirtualHidResponder for IdentityResponder {
             (0x00, 0x01) => {
                 let ping_byte = output_bytes[6];
                 Ok(vec![long_ping_reply(
-                    dev_idx,
-                    slot.major,
-                    slot.minor,
-                    ping_byte,
+                    dev_idx, slot.major, slot.minor, ping_byte,
                 )])
             }
             (0x00, 0x00) => {
@@ -423,7 +420,8 @@ fn headset_wireless_dongle_stops_at_first_responsive_index() {
         extended_model_id: 0,
         name: "PRO X Wireless",
     };
-    let responder = IdentityResponder::new([0xFF, 0x01, 0x02].into_iter().map(|i| (i, ident.clone())));
+    let responder =
+        IdentityResponder::new([0xFF, 0x01, 0x02].into_iter().map(|i| (i, ident.clone())));
     let mut transport = VirtualHidTransport::open(iface, 0xFF, responder).expect("open");
     let found = transport.probe_device_indices().expect("probe");
     assert_eq!(found, vec![(0xFF, hidpp::ProtocolVersion::new(4, 2))]);

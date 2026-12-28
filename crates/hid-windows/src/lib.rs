@@ -24,8 +24,9 @@ pub use collection_filter::{
     USAGE_PAGE_GENERIC_DESKTOP, USAGE_PAGE_HIDPP_SHORT_LONG, USAGE_PAGE_HIDPP_VENDOR,
 };
 pub use device_probe::{
-    candidate_device_indices, is_receiver_usb_id, probe_responsive_indices,
-    CANDIDATE_DEVICE_INDICES,
+    candidate_device_indices, deduplicate_responsive_indices, is_receiver_usb_id,
+    probe_and_deduplicate_with, probe_responsive_indices, probe_responsive_indices_for_usb_id,
+    ProbeStrategy, CANDIDATE_DEVICE_INDICES,
 };
 pub use frame_codec::{
     decode_input_report, encode_padded_output_report, exchange_with_retries,
