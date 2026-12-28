@@ -1781,3 +1781,42 @@ fn disable_keys_4521_4522_and_fn_inversion_40a0_40a2_40a3_exact_frames() {
     assert_eq!(mh_set.function_id(), 0x01);
     assert_eq!(&mh_set.payload()[..2], &[0x01, 0x00]);
 }
+
+#[test]
+fn pro_x_wired_usb_stays_wired_usb_even_without_usb_flag_or_with_bt_flag() {
+    for flags in [0x0000, TRANSPORT_BLUETOOTH, TRANSPORT_BLE, TRANSPORT_EQUAD] {
+        let mut mock = MockTransport::g_pro_x_headset();
+        mock.state_mut().device_index = 0xFF;
+        mock.state_mut().hw_transport_flags = flags;
+        mock.state_mut().hw_unit_id = [0xA1, 0xB2, 0xC3, 0xD4];
+        let mut session = DeviceSession::new(mock);
+        session.discover().expect("discover");
+        let info = session.identify_device();
+        assert_eq!(
+            info.connection_mode,
+            ConnectionMode::WiredUsb,
+            "046D:0AAA at 0xFF with transport_flags=0x{flags:04X} must remain WiredUsb"
+        );
+        assert!(info.supported_connections.contains(&ConnectionMode::WiredUsb));
+        let debug_info = format!("{info:?}");
+        assert!(!debug_info.to_ascii_uppercase().contains("A1B2C3D4"));
+        assert!(!debug_info.to_ascii_lowercase().contains("a1b2c3d4"));
+    }
+}
+
+#[test]
+fn wireless_headset_dongle_at_ff_reports_lightspeed_and_hides_unit_id() {
+    let mut mock = MockTransport::g_pro_x_headset();
+    mock.state_mut().info.usb_id = UsbId::logitech(0x0ABA);
+    mock.state_mut().device_index = 0xFF;
+    mock.state_mut().hw_transport_flags = TRANSPORT_USB | TRANSPORT_EQUAD;
+    mock.state_mut().hw_unit_id = [0xFE, 0xED, 0xFA, 0xCE];
+    let mut session = DeviceSession::new(mock);
+    session.discover().expect("discover");
+    let info = session.identify_device();
+    assert_eq!(info.connection_mode, ConnectionMode::Lightspeed);
+    let debug_info = format!("{info:?}");
+    let display_mode = format!("{}", info.connection_mode);
+    assert!(!debug_info.to_ascii_uppercase().contains("FEEDFACE"));
+    assert!(!display_mode.to_ascii_uppercase().contains("FEEDFACE"));
+}
