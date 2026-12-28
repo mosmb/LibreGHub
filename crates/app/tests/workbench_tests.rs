@@ -2160,3 +2160,273 @@ fn workbench_check_updates_is_manual_only_and_preserves_read_only_banner() {
         .iter()
         .any(|t| t.text.contains("Update v99.0.0 available")));
 }
+
+fn conservative_windows_text_width(text: &str, size_px: f32, monospace: bool) -> f32 {
+    if monospace {
+        return text.chars().count() as f32 * size_px * 0.60;
+    }
+    text.chars()
+        .map(|ch| {
+            if ch.is_ascii_uppercase() || ch == '%' || ch == '+' {
+                0.70
+            } else if matches!(ch, 'm' | 'w' | 'M' | 'W' | '→' | '←' | '●') {
+                0.80
+            } else if matches!(ch, ' ' | 'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '·') {
+                0.32
+            } else if ch.is_ascii_digit() {
+                0.58
+            } else {
+                0.56
+            }
+        })
+        .sum::<f32>()
+        * size_px
+}
+
+#[test]
+fn titlebar_header_and_buttons_fit_windows_font_widths_across_dpi_scales() {
+    for scale in [1.0f32, 1.5, 2.0] {
+        let w = (1040.0 * scale).round() as u32;
+        let h = (1460.0 * scale).round() as u32;
+        let metrics = HostMetrics {
+            memory_mb: Some(11.4),
+            reduced_motion: true,
+            dpi_scale: scale,
+        };
+
+        let mut controller = WorkbenchController::new_mock();
+        controller.draw_caption_buttons = true;
+        let (frame, _) = app::workbench::renderer::render_main_window(&controller, w, h, metrics);
+
+        for label in [
+            "HID++ 2.0 verified",
+            "Import G HUB",
+            "Tray",
+            "Check updates",
+        ] {
+            if let Some(cmd) = frame.texts.iter().find(|t| t.text == label) {
+                let needed =
+                    conservative_windows_text_width(&cmd.text, cmd.size_px, cmd.monospace)
+                        + 6.0 * scale;
+                assert!(
+                    cmd.rect.w >= needed,
+                    "scale={scale} label={label:?} rect.w={:.1} < needed={:.1}",
+                    cmd.rect.w,
+                    needed
+                );
+            } else if label != "HID++ 2.0 verified" && label != "Import G HUB" {
+                panic!("scale={scale} missing expected button/pill label {label:?}");
+            }
+        }
+
+        let mut hs = WorkbenchController::new_mock();
+        hs.select_device("g-pro-x-headset");
+        let (hs_frame, _) = app::workbench::renderer::render_main_window(&hs, w, h, metrics);
+        for label in ["Flat", "Bass", "FPS", "Voice", "Off", "10%", "15%", "20%"] {
+            let cmd = hs_frame
+                .texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("scale={scale} missing label {label:?}"));
+            let needed =
+                conservative_windows_text_width(&cmd.text, cmd.size_px, cmd.monospace)
+                    + 4.0 * scale;
+            assert!(
+                cmd.rect.w >= needed,
+                "scale={scale} label={label:?} rect.w={:.1} < needed={:.1}",
+                cmd.rect.w,
+                needed
+            );
+        }
+    }
+}
+
+#[test]
+fn headset_schematic_header_labels_do_not_overlap() {
+    for scale in [1.0f32, 1.5, 2.0] {
+        let w = (1040.0 * scale).round() as u32;
+        let h = (680.0 * scale).round() as u32;
+        let metrics = HostMetrics {
+            memory_mb: Some(11.4),
+            reduced_motion: true,
+            dpi_scale: scale,
+        };
+        let mut hs = WorkbenchController::new_mock();
+        hs.select_device("g-pro-x-headset");
+        let (frame, _) = app::workbench::renderer::render_main_window(&hs, w, h, metrics);
+        let left = frame
+            .texts
+            .iter()
+            .find(|t| t.text.contains("Acoustic monitor"))
+            .expect("headset schematic left header");
+        let right = frame
+            .texts
+            .iter()
+            .find(|t| t.text.contains("sidetone") && t.text.contains('%'))
+            .expect("headset schematic right status");
+
+        assert!(
+            left.rect.right() <= right.rect.x,
+            "scale={scale} bounding boxes overlap: left={:?} right={:?}",
+            left.rect,
+            right.rect
+        );
+        let left_needed =
+            conservative_windows_text_width(&left.text, left.size_px, left.monospace);
+        let right_needed =
+            conservative_windows_text_width(&right.text, right.size_px, right.monospace);
+        assert!(
+            left.rect.w >= left_needed && right.rect.w >= right_needed,
+            "scale={scale} header text overflows: left_w={:.1}/{:.1} right_w={:.1}/{:.1}",
+            left.rect.w,
+            left_needed,
+            right.rect.w,
+            right_needed
+        );
+    }
+}
+
+#[test]
+fn fluent_minimum_font_scale_and_sans_status_copy() {
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let mut hs = WorkbenchController::new_mock();
+    hs.select_device("g-pro-x-headset");
+    let (frame, _) = app::workbench::renderer::render_main_window(&hs, 1040, 1280, metrics);
+
+    for cmd in &frame.texts {
+        if cmd.text.contains("Live sidetone")
+            || cmd.text.contains("Memory:")
+            || cmd.text.contains("Charging")
+            || cmd.text.contains("Full")
+            || cmd.text.ends_with('%')
+                && cmd.text.len() <= 4
+                && cmd.rect.w > 40.0
+                && cmd.rect.x < 240.0
+        {
+            assert!(
+                !cmd.monospace,
+                "UI status copy {:?} must use sans font, not monospace",
+                cmd.text
+            );
+        }
+        assert!(
+            cmd.size_px >= 12.0,
+            "text {:?} uses tiny font size {} < 12.0",
+            cmd.text,
+            cmd.size_px
+        );
+    }
+
+    assert!(frame.texts.iter().any(|t| t.text == "Hardware EQ"));
+    assert!(frame.texts.iter().any(|t| t.text == "Automation & Startup"));
+    assert!(frame.texts.iter().any(|t| t.text == "Check updates"));
+}
+
+#[test]
+fn rail_with_twelve_devices_pins_footer_and_clips_hits() {
+    let mut controller = WorkbenchController::new_mock();
+    for i in 3..12 {
+        let mut transport = MockTransport::g_pro_x_lightspeed();
+        transport.state_mut().info.name = format!("Logitech Test Device {i}");
+        controller.add_hydrated_mock_session(DeviceSession::new(transport));
+    }
+    assert!(app::workbench::layout::RAIL_WIDTH >= 244.0);
+
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, hits) =
+        app::workbench::renderer::render_main_window(&controller, 1040, 680, metrics);
+
+    let header = frame
+        .texts
+        .iter()
+        .find(|t| t.text == "Connected (12)")
+        .expect("rail header");
+    let footer = frame
+        .texts
+        .iter()
+        .find(|t| t.text == "Local-only · No account")
+        .expect("rail footer");
+    assert!(
+        footer.rect.bottom() <= 680.0,
+        "rail footer pushed off-screen: {:?}",
+        footer.rect
+    );
+    assert!(
+        footer.rect.y > header.rect.bottom(),
+        "rail footer collided with header"
+    );
+
+    for region in &hits {
+        if matches!(region.target, app::workbench::HitTarget::SelectDevice(_)) {
+            assert!(
+                region.rect.y >= header.rect.bottom() - 0.5,
+                "device tile hit leaked into header: {:?}",
+                region
+            );
+            assert!(
+                region.rect.bottom() <= footer.rect.y + 0.5,
+                "device tile hit leaked into footer: {:?}",
+                region
+            );
+        }
+    }
+}
+
+#[test]
+fn headset_eq_renders_readable_labels_and_zero_db_thumb() {
+    let mut hs = WorkbenchController::new_mock();
+    hs.select_device("g-pro-x-headset");
+    if let Some(dev) = hs.active_device_mut() {
+        let _ = dev.panel.apply_headset_eq_preset(domain::HeadsetEqPreset::Flat);
+    }
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, hits) = app::workbench::renderer::render_main_window(&hs, 1040, 680, metrics);
+    let freq_texts: Vec<_> = frame
+        .texts
+        .iter()
+        .filter(|t| t.text.ends_with("Hz"))
+        .collect();
+    assert!(
+        freq_texts.len() >= 5,
+        "expected >= 5 readable Hz/kHz EQ labels, got: {:?}",
+        freq_texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    for t in freq_texts {
+        assert!(t.size_px >= 12.0, "EQ label {:?} too small: {}", t.text, t.size_px);
+    }
+
+    let band0_up = hits
+        .iter()
+        .find(|r| {
+            matches!(
+                r.target,
+                app::workbench::HitTarget::AdjustHeadsetEqBand {
+                    band_index: 0,
+                    delta_db: 1
+                }
+            )
+        })
+        .expect("band 0 up hit");
+    let center_x = (band0_up.rect.x + band0_up.rect.w * 0.5).round() as u32;
+    let center_y = band0_up.rect.bottom().round() as u32;
+    let idx = ((center_y * frame.framebuffer.width + center_x) * 4) as usize;
+    let r = frame.framebuffer.pixels[idx];
+    let g = frame.framebuffer.pixels[idx + 1];
+    let b = frame.framebuffer.pixels[idx + 2];
+    assert!(
+        b > 180 && g > 140 && r < 100,
+        "expected bright cyan EQ thumb at 0 dB center ({center_x},{center_y}), got rgb({r},{g},{b})"
+    );
+}
