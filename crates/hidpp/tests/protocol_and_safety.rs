@@ -66,11 +66,11 @@ fn device_catalog_contains_priority_v1_devices_and_receivers() {
 }
 
 #[test]
-fn device_catalog_supports_all_26_verified_models_and_round_trip_lookups() {
+fn device_catalog_supports_all_43_verified_models_and_round_trip_lookups() {
     use std::collections::HashSet;
 
     let all = DeviceCatalog::all_supported_devices();
-    assert_eq!(all.len(), 26);
+    assert_eq!(all.len(), 43);
 
     let mut seen_ids = HashSet::new();
     for dev in &all {

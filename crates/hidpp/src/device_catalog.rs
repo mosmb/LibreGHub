@@ -32,6 +32,8 @@ impl CatalogSpec {
 
 const CENTURION_READ_ONLY_REASON: &str =
     "G PRO X 2 uses Centurion transport; staying read-only in V1 pending Centurion support";
+const ASTRO_READ_ONLY_REASON: &str =
+    "ASTRO A50 X uses Centurion-family transport; staying read-only pending protocol support";
 
 const SPEC_G_PRO_X_LIGHTSPEED: CatalogSpec = CatalogSpec {
     build: DeviceCatalog::g_pro_x_lightspeed,
@@ -74,6 +76,30 @@ const SPEC_G_PRO_X_HEADSET: CatalogSpec = CatalogSpec {
     kind_exact_names: &[],
     compound_all: &["prox", "headset"],
     compound_none: &["prox2", "superlight"],
+};
+
+const SPEC_G_PRO_X_SUPERLIGHT_2_DEX: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g_pro_x_superlight_2_dex,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &["40BE"],
+    name_patterns: &["gproxsuperlight2dex", "proxsuperlight2dex", "superlight2dex"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &["superlight2", "dex"],
+    compound_none: &[],
+};
+
+const SPEC_G_PRO_2_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g_pro_2_lightspeed,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &["40B8"],
+    name_patterns: &["gpro2lightspeed", "pro2lightspeed"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &["pro2", "lightspeed"],
+    compound_none: &["prox", "headset"],
 };
 
 const SPEC_G_PRO_X_SUPERLIGHT_2: CatalogSpec = CatalogSpec {
@@ -220,6 +246,66 @@ const SPEC_G203_LIGHTSYNC: CatalogSpec = CatalogSpec {
     compound_none: &[],
 };
 
+const SPEC_G309_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g309_lightspeed,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &["40AD"],
+    name_patterns: &["g309lightspeed", "g309"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G604_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g604_lightspeed,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &["4085"],
+    name_patterns: &["g604lightspeed", "g604"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G_PRO_HERO: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g_pro_hero,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["gprohero", "gprowiredmouse"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G502_PROTEUS_SPECTRUM: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g502_proteus_spectrum,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g502proteusspectrum", "g502proteus"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G402_HYPERION_FURY: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g402_hyperion_fury,
+    kind: DeviceKind::Mouse,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g402hyperionfury", "g402"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
 const SPEC_G403_HERO: CatalogSpec = CatalogSpec {
     build: DeviceCatalog::g403_hero,
     kind: DeviceKind::Mouse,
@@ -230,6 +316,18 @@ const SPEC_G403_HERO: CatalogSpec = CatalogSpec {
     kind_exact_names: &[],
     compound_all: &[],
     compound_none: &[],
+};
+
+const SPEC_G915_X_WIRED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g915_x_wired,
+    kind: DeviceKind::Keyboard,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g915xwired"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &["g915x", "wired"],
+    compound_none: &["tkl"],
 };
 
 const SPEC_G915_X_LIGHTSPEED: CatalogSpec = CatalogSpec {
@@ -292,6 +390,66 @@ const SPEC_G815_RGB: CatalogSpec = CatalogSpec {
     compound_none: &[],
 };
 
+const SPEC_G_PRO_X_TKL: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g_pro_x_tkl,
+    kind: DeviceKind::Keyboard,
+    alias_pids: &[],
+    model_ids: &["40B1"],
+    name_patterns: &["gproxtkllightspeed", "gproxtkl", "proxtkl"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &["prox", "tkl"],
+    compound_none: &["g915", "superlight"],
+};
+
+const SPEC_G_PRO_X_60: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g_pro_x_60,
+    kind: DeviceKind::Keyboard,
+    alias_pids: &[],
+    model_ids: &["40B2"],
+    name_patterns: &["gprox60lightspeed", "gprox60", "prox60"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &["prox", "60"],
+    compound_none: &["superlight"],
+};
+
+const SPEC_G513_CARBON: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g513_carbon,
+    kind: DeviceKind::Keyboard,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g513carbon", "g513"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G413_CARBON: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g413_carbon,
+    kind: DeviceKind::Keyboard,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g413carbon", "g413"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G213_PRODIGY: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g213_prodigy,
+    kind: DeviceKind::Keyboard,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g213prodigy", "g213"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
 const SPEC_G_PRO_KEYBOARD: CatalogSpec = CatalogSpec {
     build: DeviceCatalog::g_pro_keyboard,
     kind: DeviceKind::Keyboard,
@@ -340,6 +498,54 @@ const SPEC_G935_WIRELESS: CatalogSpec = CatalogSpec {
     compound_none: &[],
 };
 
+const SPEC_G735_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g735_lightspeed,
+    kind: DeviceKind::Headset,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g735lightspeed", "g735"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G435_LIGHTSPEED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g435_lightspeed,
+    kind: DeviceKind::Headset,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g435lightspeed", "g435"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_G432_WIRED: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::g432_wired,
+    kind: DeviceKind::Headset,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["g432"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
+const SPEC_ASTRO_A50_X: CatalogSpec = CatalogSpec {
+    build: DeviceCatalog::astro_a50_x,
+    kind: DeviceKind::Headset,
+    alias_pids: &[],
+    model_ids: &[],
+    name_patterns: &["astroa50x", "a50x"],
+    exact_names: &[],
+    kind_exact_names: &[],
+    compound_all: &[],
+    compound_none: &[],
+};
+
 const SPEC_G_PRO_X_2_LIGHTSPEED: CatalogSpec = CatalogSpec {
     build: DeviceCatalog::g_pro_x_2_lightspeed,
     kind: DeviceKind::Headset,
@@ -356,58 +562,92 @@ const CATALOG_SPECS: &[&CatalogSpec] = &[
     &SPEC_G_PRO_X_LIGHTSPEED,
     &SPEC_G915_X_LIGHTSPEED_TKL,
     &SPEC_G_PRO_X_HEADSET,
+    &SPEC_G_PRO_X_SUPERLIGHT_2_DEX,
     &SPEC_G_PRO_X_SUPERLIGHT_2,
+    &SPEC_G_PRO_2_LIGHTSPEED,
     &SPEC_G_PRO_WIRELESS,
+    &SPEC_G_PRO_HERO,
     &SPEC_G502_X_PLUS,
     &SPEC_G502_X_LIGHTSPEED,
     &SPEC_G502_X,
     &SPEC_G502_LIGHTSPEED,
     &SPEC_G502_HERO,
+    &SPEC_G502_PROTEUS_SPECTRUM,
+    &SPEC_G309_LIGHTSPEED,
     &SPEC_G305_LIGHTSPEED,
     &SPEC_G303_SHROUD_EDITION,
+    &SPEC_G604_LIGHTSPEED,
     &SPEC_G703_HERO,
     &SPEC_G903_HERO,
     &SPEC_G203_LIGHTSYNC,
     &SPEC_G403_HERO,
+    &SPEC_G402_HYPERION_FURY,
+    &SPEC_G915_X_WIRED,
     &SPEC_G915_X_LIGHTSPEED,
     &SPEC_G915_TKL,
     &SPEC_G915_LIGHTSPEED,
+    &SPEC_G_PRO_X_TKL,
+    &SPEC_G_PRO_X_60,
     &SPEC_G515_LIGHTSPEED_TKL,
     &SPEC_G815_RGB,
+    &SPEC_G513_CARBON,
+    &SPEC_G413_CARBON,
+    &SPEC_G213_PRODIGY,
     &SPEC_G_PRO_KEYBOARD,
+    &SPEC_G735_LIGHTSPEED,
     &SPEC_G733_LIGHTSPEED,
     &SPEC_G535_LIGHTSPEED,
+    &SPEC_G435_LIGHTSPEED,
+    &SPEC_G432_WIRED,
     &SPEC_G935_WIRELESS,
     &SPEC_G_PRO_X_2_LIGHTSPEED,
+    &SPEC_ASTRO_A50_X,
 ];
 
 const NAME_LOOKUP_SPECS: &[&CatalogSpec] = &[
+    &SPEC_G_PRO_X_SUPERLIGHT_2_DEX,
     &SPEC_G_PRO_X_SUPERLIGHT_2,
+    &SPEC_G_PRO_X_TKL,
+    &SPEC_G_PRO_X_60,
     &SPEC_G_PRO_X_2_LIGHTSPEED,
+    &SPEC_G_PRO_2_LIGHTSPEED,
     &SPEC_G_PRO_X_HEADSET,
     &SPEC_G_PRO_X_LIGHTSPEED,
+    &SPEC_G_PRO_HERO,
     &SPEC_G_PRO_WIRELESS,
     &SPEC_G502_X_PLUS,
     &SPEC_G502_X_LIGHTSPEED,
     &SPEC_G502_X,
     &SPEC_G502_LIGHTSPEED,
     &SPEC_G502_HERO,
+    &SPEC_G502_PROTEUS_SPECTRUM,
+    &SPEC_G309_LIGHTSPEED,
     &SPEC_G305_LIGHTSPEED,
     &SPEC_G303_SHROUD_EDITION,
+    &SPEC_G604_LIGHTSPEED,
     &SPEC_G703_HERO,
     &SPEC_G903_HERO,
     &SPEC_G203_LIGHTSYNC,
     &SPEC_G403_HERO,
+    &SPEC_G402_HYPERION_FURY,
     &SPEC_G915_X_LIGHTSPEED_TKL,
+    &SPEC_G915_X_WIRED,
     &SPEC_G915_X_LIGHTSPEED,
     &SPEC_G915_TKL,
     &SPEC_G915_LIGHTSPEED,
     &SPEC_G515_LIGHTSPEED_TKL,
     &SPEC_G815_RGB,
+    &SPEC_G513_CARBON,
+    &SPEC_G413_CARBON,
+    &SPEC_G213_PRODIGY,
     &SPEC_G_PRO_KEYBOARD,
+    &SPEC_G735_LIGHTSPEED,
     &SPEC_G733_LIGHTSPEED,
     &SPEC_G535_LIGHTSPEED,
+    &SPEC_G435_LIGHTSPEED,
+    &SPEC_G432_WIRED,
     &SPEC_G935_WIRELESS,
+    &SPEC_ASTRO_A50_X,
 ];
 
 /// Built-in metadata catalog for recognized Logitech G devices.
@@ -424,7 +664,7 @@ impl DeviceCatalog {
         ]
     }
 
-    /// Returns all 26 verified Logitech G peripherals (with the 3 priority V1 devices first).
+    /// Returns all 43 verified Logitech G peripherals (with the 3 priority V1 devices first).
     #[must_use]
     pub fn all_supported_devices() -> Vec<DeviceInfo> {
         CATALOG_SPECS.iter().map(|spec| (spec.build)()).collect()
@@ -950,6 +1190,290 @@ impl DeviceCatalog {
             supported_connections: vec![ConnectionMode::Lightspeed],
             capabilities: vec![DeviceCapability::BatteryStatus],
             read_only_reason: Some(CENTURION_READ_ONLY_REASON.to_string()),
+        }
+    }
+
+    /// Logitech G PRO X SUPERLIGHT 2 DEX ergonomic wireless gaming mouse.
+    #[must_use]
+    pub fn g_pro_x_superlight_2_dex() -> DeviceInfo {
+        DeviceInfo {
+            id: "g-pro-x-superlight-2-dex".to_string(),
+            name: "Logitech G PRO X SUPERLIGHT 2 DEX".to_string(),
+            kind: DeviceKind::Mouse,
+            usb_id: UsbId::logitech(0xC0A4),
+            receiver_ids: vec![UsbId::logitech(0xC54D), UsbId::logitech(0xC547)],
+            connection_mode: ConnectionMode::Lightspeed,
+            supported_connections: vec![ConnectionMode::WiredUsb, ConnectionMode::Lightspeed],
+            capabilities: mouse_extended_wireless_caps(),
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G PRO 2 LIGHTSPEED ambidextrous wireless gaming mouse.
+    #[must_use]
+    pub fn g_pro_2_lightspeed() -> DeviceInfo {
+        DeviceInfo {
+            id: "g-pro-2-lightspeed".to_string(),
+            name: "Logitech G PRO 2 LIGHTSPEED".to_string(),
+            kind: DeviceKind::Mouse,
+            usb_id: UsbId::logitech(0xC0A2),
+            receiver_ids: vec![UsbId::logitech(0xC547), UsbId::logitech(0xC54D)],
+            connection_mode: ConnectionMode::Lightspeed,
+            supported_connections: vec![ConnectionMode::WiredUsb, ConnectionMode::Lightspeed],
+            capabilities: mouse_extended_wireless_caps(),
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G309 LIGHTSPEED dual-wireless gaming mouse.
+    #[must_use]
+    pub fn g309_lightspeed() -> DeviceInfo {
+        DeviceInfo {
+            id: "g309-lightspeed".to_string(),
+            name: "Logitech G309 LIGHTSPEED".to_string(),
+            kind: DeviceKind::Mouse,
+            usb_id: UsbId::logitech(0xC0A1),
+            receiver_ids: vec![UsbId::logitech(0xC547)],
+            connection_mode: ConnectionMode::Lightspeed,
+            supported_connections: vec![ConnectionMode::Lightspeed, ConnectionMode::Bluetooth],
+            capabilities: mouse_wireless_caps(),
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G604 LIGHTSPEED wireless gaming mouse.
+    #[must_use]
+    pub fn g604_lightspeed() -> DeviceInfo {
+        DeviceInfo {
+            id: "g604-lightspeed".to_string(),
+            name: "Logitech G604 LIGHTSPEED".to_string(),
+            kind: DeviceKind::Mouse,
+            usb_id: UsbId::logitech(0xC09E),
+            receiver_ids: vec![UsbId::logitech(0xC539), UsbId::logitech(0xC53A)],
+            connection_mode: ConnectionMode::Lightspeed,
+            supported_connections: vec![ConnectionMode::Lightspeed, ConnectionMode::Bluetooth],
+            capabilities: mouse_wireless_caps(),
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G PRO HERO wired gaming mouse.
+    #[must_use]
+    pub fn g_pro_hero() -> DeviceInfo {
+        DeviceInfo {
+            id: "g-pro-hero".to_string(),
+            name: "Logitech G PRO HERO".to_string(),
+            kind: DeviceKind::Mouse,
+            usb_id: UsbId::logitech(0xC08C),
+            receiver_ids: Vec::new(),
+            connection_mode: ConnectionMode::WiredUsb,
+            supported_connections: vec![ConnectionMode::WiredUsb],
+            capabilities: mouse_rgb_wired_caps(),
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G502 Proteus Spectrum wired gaming mouse.
+    #[must_use]
+    pub fn g502_proteus_spectrum() -> DeviceInfo {
+        DeviceInfo {
+            id: "g502-proteus-spectrum".to_string(),
+            name: "Logitech G502 Proteus Spectrum".to_string(),
+            kind: DeviceKind::Mouse,
+            usb_id: UsbId::logitech(0xC332),
+            receiver_ids: Vec::new(),
+            connection_mode: ConnectionMode::WiredUsb,
+            supported_connections: vec![ConnectionMode::WiredUsb],
+            capabilities: mouse_rgb_wired_caps(),
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G402 Hyperion Fury wired gaming mouse.
+    #[must_use]
+    pub fn g402_hyperion_fury() -> DeviceInfo {
+        DeviceInfo {
+            id: "g402-hyperion-fury".to_string(),
+            name: "Logitech G402 Hyperion Fury".to_string(),
+            kind: DeviceKind::Mouse,
+            usb_id: UsbId::logitech(0xC07E),
+            receiver_ids: Vec::new(),
+            connection_mode: ConnectionMode::WiredUsb,
+            supported_connections: vec![ConnectionMode::WiredUsb],
+            capabilities: mouse_wired_caps(),
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G PRO X TKL LIGHTSPEED wireless gaming keyboard.
+    #[must_use]
+    pub fn g_pro_x_tkl() -> DeviceInfo {
+        DeviceInfo {
+            id: "g-pro-x-tkl".to_string(),
+            name: "Logitech G PRO X TKL LIGHTSPEED".to_string(),
+            kind: DeviceKind::Keyboard,
+            usb_id: UsbId::logitech(0xC352),
+            receiver_ids: vec![UsbId::logitech(0xC547)],
+            connection_mode: ConnectionMode::Lightspeed,
+            supported_connections: keyboard_tri_mode(),
+            capabilities: keyboard_wireless_caps(),
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G PRO X 60 LIGHTSPEED compact wireless gaming keyboard.
+    #[must_use]
+    pub fn g_pro_x_60() -> DeviceInfo {
+        DeviceInfo {
+            id: "g-pro-x-60".to_string(),
+            name: "Logitech G PRO X 60 LIGHTSPEED".to_string(),
+            kind: DeviceKind::Keyboard,
+            usb_id: UsbId::logitech(0xC353),
+            receiver_ids: vec![UsbId::logitech(0xC547)],
+            connection_mode: ConnectionMode::Lightspeed,
+            supported_connections: keyboard_tri_mode(),
+            capabilities: keyboard_wireless_caps(),
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G915 X wired low-profile mechanical keyboard.
+    #[must_use]
+    pub fn g915_x_wired() -> DeviceInfo {
+        DeviceInfo {
+            id: "g915-x-wired".to_string(),
+            name: "Logitech G915 X Wired".to_string(),
+            kind: DeviceKind::Keyboard,
+            usb_id: UsbId::logitech(0xC358),
+            receiver_ids: Vec::new(),
+            connection_mode: ConnectionMode::WiredUsb,
+            supported_connections: vec![ConnectionMode::WiredUsb],
+            capabilities: keyboard_wired_caps(),
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G513 Carbon wired RGB mechanical keyboard.
+    #[must_use]
+    pub fn g513_carbon() -> DeviceInfo {
+        DeviceInfo {
+            id: "g513-carbon".to_string(),
+            name: "Logitech G513 Carbon".to_string(),
+            kind: DeviceKind::Keyboard,
+            usb_id: UsbId::logitech(0xC33C),
+            receiver_ids: Vec::new(),
+            connection_mode: ConnectionMode::WiredUsb,
+            supported_connections: vec![ConnectionMode::WiredUsb],
+            capabilities: keyboard_wired_caps(),
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G413 Carbon wired backlit mechanical keyboard.
+    #[must_use]
+    pub fn g413_carbon() -> DeviceInfo {
+        DeviceInfo {
+            id: "g413-carbon".to_string(),
+            name: "Logitech G413 Carbon".to_string(),
+            kind: DeviceKind::Keyboard,
+            usb_id: UsbId::logitech(0xC33A),
+            receiver_ids: Vec::new(),
+            connection_mode: ConnectionMode::WiredUsb,
+            supported_connections: vec![ConnectionMode::WiredUsb],
+            capabilities: vec![DeviceCapability::ProgrammableControls],
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G213 Prodigy wired RGB gaming keyboard.
+    #[must_use]
+    pub fn g213_prodigy() -> DeviceInfo {
+        DeviceInfo {
+            id: "g213-prodigy".to_string(),
+            name: "Logitech G213 Prodigy".to_string(),
+            kind: DeviceKind::Keyboard,
+            usb_id: UsbId::logitech(0xC336),
+            receiver_ids: Vec::new(),
+            connection_mode: ConnectionMode::WiredUsb,
+            supported_connections: vec![ConnectionMode::WiredUsb],
+            capabilities: vec![
+                DeviceCapability::RgbLighting,
+                DeviceCapability::GameMode,
+            ],
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G735 LIGHTSPEED wireless RGB gaming headset.
+    #[must_use]
+    pub fn g735_lightspeed() -> DeviceInfo {
+        DeviceInfo {
+            id: "g735-lightspeed".to_string(),
+            name: "Logitech G735 LIGHTSPEED".to_string(),
+            kind: DeviceKind::Headset,
+            usb_id: UsbId::logitech(0x0AD5),
+            receiver_ids: vec![UsbId::logitech(0x0AD5)],
+            connection_mode: ConnectionMode::Lightspeed,
+            supported_connections: vec![ConnectionMode::Lightspeed, ConnectionMode::Bluetooth],
+            capabilities: vec![
+                DeviceCapability::BatteryStatus,
+                DeviceCapability::HeadsetSidetone,
+                DeviceCapability::HeadsetEqualizer,
+                DeviceCapability::HeadsetAutoPowerOff,
+                DeviceCapability::RgbLighting,
+            ],
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G435 LIGHTSPEED wireless gaming headset.
+    #[must_use]
+    pub fn g435_lightspeed() -> DeviceInfo {
+        DeviceInfo {
+            id: "g435-lightspeed".to_string(),
+            name: "Logitech G435 LIGHTSPEED".to_string(),
+            kind: DeviceKind::Headset,
+            usb_id: UsbId::logitech(0x0ACD),
+            receiver_ids: vec![UsbId::logitech(0x0ACD)],
+            connection_mode: ConnectionMode::Lightspeed,
+            supported_connections: vec![ConnectionMode::Lightspeed, ConnectionMode::Bluetooth],
+            capabilities: vec![DeviceCapability::BatteryStatus],
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G432 wired surround gaming headset.
+    #[must_use]
+    pub fn g432_wired() -> DeviceInfo {
+        DeviceInfo {
+            id: "g432-wired".to_string(),
+            name: "Logitech G432".to_string(),
+            kind: DeviceKind::Headset,
+            usb_id: UsbId::logitech(0x0A9C),
+            receiver_ids: Vec::new(),
+            connection_mode: ConnectionMode::WiredUsb,
+            supported_connections: vec![ConnectionMode::WiredUsb],
+            capabilities: vec![
+                DeviceCapability::HeadsetSidetone,
+                DeviceCapability::HeadsetEqualizer,
+            ],
+            read_only_reason: None,
+        }
+    }
+
+    /// Logitech G ASTRO A50 X wireless gaming headset (read-only pending protocol support).
+    #[must_use]
+    pub fn astro_a50_x() -> DeviceInfo {
+        DeviceInfo {
+            id: "astro-a50-x".to_string(),
+            name: "Logitech G ASTRO A50 X".to_string(),
+            kind: DeviceKind::Headset,
+            usb_id: UsbId::logitech(0x0B08),
+            receiver_ids: vec![UsbId::logitech(0x0B08)],
+            connection_mode: ConnectionMode::Lightspeed,
+            supported_connections: vec![ConnectionMode::Lightspeed, ConnectionMode::Bluetooth],
+            capabilities: vec![DeviceCapability::BatteryStatus],
+            read_only_reason: Some(ASTRO_READ_ONLY_REASON.to_string()),
         }
     }
 }
