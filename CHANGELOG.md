@@ -4,7 +4,28 @@ All notable changes to LibreGHub will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Pre-V1 releases are published on GitHub Releases (`v0.1.0` through `v0.7.0`).
+Releases are published on GitHub Releases (`v0.1.0` through `v1.0.0`).
+
+## [1.0.0] - 2026-12-29
+
+### Added
+
+- **Full safe Logitech G HUB feature parity in Nocturne UI (`Inline Strip`):**
+  - Top-bar single-location battery hours-remaining badge (`● 87% · ~61 h` / charging / USB status).
+  - Studio Header `Inline Strip` directly beneath Studio tabs with local unlimited Software Profile dropdown & popover (`+ New`, `Duplicate`, `★ Persistent Default`, `Delete`), `Host Mode | Onboard Mode` segmented toggle, `Sync to Onboard` CTA with auto-backup timestamp badge, and `Zero-Brick Guard` amber banner on fail-closed raw-flash devices (keeping `Host Mode` 100% writable with zero flash writes).
+  - Mouse Studio: multi-stage DPI editor (`1..=5` stages, `+ Add Stage`, `− Remove`, `Default` and `DPI Shift` markers), collapsible `Advanced Sensor & Scroll` (`Angle Snapping`, `SmartShift` `Ratchet | Free-Spin` + threshold slider, Independent X/Y DPI, LOD), `Primary Layer | G-Shift Layer` assignment switch with `System` category, and `4-Mode Macro Builder` (`No Repeat`, `While Held`, `Toggle`, and 3-lane `Sequence`).
+  - Keyboard Studio: extended 9-effect LIGHTSYNC selector (`Static`, `Breathing`, `Cycle`, `Wave` + direction, `Starlight` + star color, `Ripple`, `Screen Sampler`, `Audio Visualizer`, `Off`), Per-Zone Target selector, Inactivity Dim timer, synced `ANSI | ISO | AZERTY | QWERTZ` TKL legends, `M1 | M2 | M3` macro banks, and visual `Custom Game Mode Picker` with removable amber blocklist chips and `Enable All`.
+  - Headset Studio: collapsible `Mic & Voice DSP` card with 5 presets (`Broadcaster`, `Studio Warm`, `Radio`, `FPS Footsteps`, `Flat`), 5 validated sliders (`Mic Gain`, `High-Pass Filter`, `Noise Gate`, `Compressor Ratio`, `De-Esser`), OS `AudioBridgeTarget` selector, and 1-click atomic export to Equalizer APO / PipeWire / CoreAudio (zero kernel audio drivers).
+  - Automation & Expanded G HUB Import: `On-Screen Switch Notification (OSD)` toggle, `+ Add Rule` and inline expandable full-payload rule editor (Software Profile, Per-Key RGB theme, Headset EQ, Game Mode), and expanded 5-category G HUB `settings.db` Import modal (`Profiles`, `Macros`, `Per-Key RGB`, `Headset EQ`, `App Rules`) with category filter pills.
+  - Added vector glyph strokes in the headless preview renderer for `~`, `−`, `▾`, `▴`, `★`/`☆`, `◎`, and `↵`, eliminated top-bar subtitle monospace mismatch, and tightened vertical rhythm across Keyboard and Headset Studios so controls fit comfortably at `1280×800`.
+  - Updated lossless `docs/screenshots/*.png` including new `mouse-assignments.png` and `ghub-import.png` showcases.
+- **Version `1.0.0` release prep:**
+  - Bumped workspace, `Cargo.lock`, `scripts/pr-check.sh`, `packaging/` manifests/installers, `SECURITY.md`, `CONTRIBUTING.md`, `AGENTS.md`, and `README.md` to `v1.0.0`.
+  - Verified `34/34` raw-wire HID++ 2.0 virtual bus self-test scenarios and fresh `v1.0.0` benchmarks.
+
+### Removed
+
+- Removed dead legacy Mouse/Keyboard renderer functions from `studio_renderer.rs` and unused mock report helper from `controller.rs` (~2,200 lines deleted).
 
 ## [0.7.0] - 2026-12-28
 

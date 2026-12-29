@@ -38,8 +38,21 @@ pub fn render_automation(
     y += 28.0 * scale;
 
     let master_h = 74.0 * scale;
+    let osd_h = 68.0 * scale;
+    let rule_header_h = 46.0 * scale;
     let row_h = 68.0 * scale;
-    let card_h = master_h + view.rules.len() as f32 * row_h;
+    let editor_h = 122.0 * scale;
+    let editing_id = ctrl.editing_rule.as_ref().map(|e| e.rule_id.as_str());
+    let has_open_editor = editing_id.is_some_and(|id| view.rules.iter().any(|r| r.id == id));
+    let card_h = master_h
+        + osd_h
+        + rule_header_h
+        + view.rules.len() as f32 * row_h
+        + if has_open_editor {
+            editor_h + 12.0 * scale
+        } else {
+            0.0
+        };
     let card = ShellRect::new(content.x, y, content.w, card_h);
     draw_settings_card(canvas, card, scale, theme);
 
@@ -89,7 +102,7 @@ pub fn render_automation(
             master_text_w,
             20.0 * scale,
         ),
-        "Switch mouse and keyboard profiles when you launch a game or app",
+        "Switch full Software Profiles (DPI, G-Shift, RGB, EQ & Game Mode) when an app focuses",
         f32::from(theme.typography.body.size_px) * scale,
         500,
         false,
@@ -109,7 +122,95 @@ pub fn render_automation(
         hits,
     );
 
-    let mut ry = card.y + master_h;
+    let osd_y = card.y + master_h;
+    canvas.draw_hline(
+        card.x + pad_x,
+        osd_y,
+        card.w - pad_x * 2.0,
+        to_shell_color(theme.colors.border),
+    );
+    canvas.draw_text_no_ellipsis(
+        ShellRect::new(
+            card.x + pad_x,
+            osd_y + 14.0 * scale,
+            master_text_w + tile_s,
+            20.0 * scale,
+        ),
+        "On-Screen Switch Notification (OSD)",
+        f32::from(theme.typography.title.size_px) * scale,
+        700,
+        false,
+        to_shell_color(theme.colors.text_primary),
+        TextAlign::Left,
+    );
+    canvas.draw_text_no_ellipsis(
+        ShellRect::new(
+            card.x + pad_x,
+            osd_y + 36.0 * scale,
+            master_text_w + tile_s,
+            20.0 * scale,
+        ),
+        "Show a brief corner banner whenever a profile or DPI stage changes",
+        f32::from(theme.typography.body.size_px) * scale,
+        500,
+        false,
+        to_shell_color(theme.colors.text_secondary),
+        TextAlign::Left,
+    );
+    draw_toggle(
+        canvas,
+        master_toggle_x,
+        osd_y + osd_h * 0.5,
+        scale,
+        theme,
+        ctrl.osd_notifications_enabled,
+        true,
+        false,
+        Some(HitTarget::ToggleOsdNotification),
+        hits,
+    );
+
+    let rh_y = osd_y + osd_h;
+    canvas.draw_hline(
+        card.x + pad_x,
+        rh_y,
+        card.w - pad_x * 2.0,
+        to_shell_color(theme.colors.border),
+    );
+    let add_w =
+        measure_pill_width("+ Add Rule", 12.0 * scale, 13.0 * scale, false).max(98.0 * scale);
+    canvas.draw_text_no_ellipsis(
+        ShellRect::new(
+            card.x + pad_x,
+            rh_y,
+            card.w - pad_x * 2.0 - add_w - 16.0 * scale,
+            rule_header_h,
+        ),
+        format!("AUTO-SWITCH RULES ({})", view.rules.len()),
+        12.0 * scale,
+        700,
+        false,
+        to_shell_color(theme.colors.text_tertiary),
+        TextAlign::Left,
+    );
+    draw_secondary_pill(
+        canvas,
+        ShellRect::new(
+            card.right() - pad_x - add_w,
+            rh_y + (rule_header_h - 30.0 * scale) * 0.5,
+            add_w,
+            30.0 * scale,
+        ),
+        "+ Add Rule",
+        scale,
+        theme,
+        true,
+        true,
+        Some(HitTarget::AddAutoSwitchRule),
+        hits,
+    );
+
+    let mut ry = rh_y + rule_header_h;
     for rule in &view.rules {
         canvas.draw_hline(
             card.x + pad_x,
@@ -141,11 +242,54 @@ pub fn render_automation(
             TextAlign::Center,
         );
 
+        let is_editing = editing_id == Some(rule.id.as_str());
+        let domain_rule = ctrl
+            .auto_switch_config
+            .rules
+            .iter()
+            .find(|r| r.id == rule.id);
+        let payload_lbl = domain_rule.map_or_else(
+            || rule.summary_label.clone(),
+            |dr| {
+                let pname = dr
+                    .target_software_profile_id
+                    .as_deref()
+                    .and_then(|id| ctrl.resolve_profile_name(id));
+                let fp = ui::full_payload_rule_summary(dr, pname.as_deref());
+                if fp == "Keep current" {
+                    rule.summary_label.clone()
+                } else {
+                    fp
+                }
+            },
+        );
         let toggle_x = card.right() - pad_x - 52.0 * scale;
-        let sum_w = measure_pill_width(&rule.summary_label, 12.0 * scale, 12.0 * scale, true)
-            + if rule.is_active { 14.0 * scale } else { 0.0 };
+        let edit_lbl = if is_editing { "Close" } else { "Edit" };
+        let edit_w =
+            measure_pill_width(edit_lbl, 12.0 * scale, 13.0 * scale, false).max(62.0 * scale);
+        let edit_rect = ShellRect::new(
+            toggle_x - 10.0 * scale - edit_w,
+            ry + (row_h - 30.0 * scale) * 0.5,
+            edit_w,
+            30.0 * scale,
+        );
+        draw_secondary_pill(
+            canvas,
+            edit_rect,
+            edit_lbl,
+            scale,
+            theme,
+            is_editing,
+            true,
+            Some(HitTarget::EditAutoSwitchRule(rule.id.clone())),
+            hits,
+        );
+
+        let sum_w = (measure_pill_width(&payload_lbl, 12.0 * scale, 12.0 * scale, false)
+            + if rule.is_active { 14.0 * scale } else { 0.0 })
+        .min((edit_rect.x - mono_rect.right() - 180.0 * scale).max(110.0 * scale));
         let sum_rect = ShellRect::new(
-            toggle_x - 16.0 * scale - sum_w,
+            edit_rect.x - 10.0 * scale - sum_w,
             ry + (row_h - 28.0 * scale) * 0.5,
             sum_w,
             28.0 * scale,
@@ -153,13 +297,25 @@ pub fn render_automation(
         draw_badge_pill(
             canvas,
             sum_rect,
-            &rule.summary_label,
+            &payload_lbl,
             scale,
             12.0 * scale,
-            true,
-            ShellColor::rgba(0, 0, 0, (96.0 * alpha) as u8),
-            to_shell_color(theme.colors.border_strong).with_alpha((33.0 * alpha) as u8),
-            to_shell_color(theme.colors.text_primary).with_alpha((255.0 * alpha) as u8),
+            false,
+            if rule.is_active {
+                to_shell_color(theme.colors.success_bg)
+            } else {
+                ShellColor::rgba(0, 0, 0, (96.0 * alpha) as u8)
+            },
+            if rule.is_active {
+                to_shell_color(theme.colors.success_border)
+            } else {
+                to_shell_color(theme.colors.border_strong).with_alpha((33.0 * alpha) as u8)
+            },
+            if rule.is_active {
+                to_shell_color(theme.colors.success)
+            } else {
+                to_shell_color(theme.colors.text_primary).with_alpha((255.0 * alpha) as u8)
+            },
             if rule.is_active {
                 Some(to_shell_color(theme.colors.success).with_alpha((255.0 * alpha) as u8))
             } else {
@@ -167,7 +323,7 @@ pub fn render_automation(
             },
         );
 
-        let text_w = (sum_rect.x - mono_rect.right() - 24.0 * scale).max(80.0 * scale);
+        let text_w = (sum_rect.x - mono_rect.right() - 20.0 * scale).max(80.0 * scale);
         canvas.draw_text_no_ellipsis(
             ShellRect::new(
                 mono_rect.right() + 14.0 * scale,
@@ -210,6 +366,156 @@ pub fn render_automation(
             hits,
         );
         ry += row_h;
+
+        if is_editing {
+            if let Some(editor) = &ctrl.editing_rule {
+                let well = ShellRect::new(
+                    card.x + pad_x,
+                    ry + 2.0 * scale,
+                    card.w - pad_x * 2.0,
+                    editor_h,
+                );
+                canvas.fill_rounded_rect(
+                    well,
+                    12.0 * scale,
+                    to_shell_color(theme.colors.input_well),
+                );
+                canvas.stroke_rounded_rect(
+                    well,
+                    12.0 * scale,
+                    (1.1 * scale).max(0.9),
+                    to_shell_color(theme.colors.accent_border),
+                );
+
+                let col_gap = 12.0 * scale;
+                let col_w = (well.w - 32.0 * scale - col_gap * 2.0) / 3.0;
+                let prof_lbl = editor
+                    .target_software_profile_id
+                    .as_deref()
+                    .and_then(|id| ctrl.resolve_profile_name(id))
+                    .unwrap_or_else(|| "Keep Current".to_string());
+                let theme_lbl = editor
+                    .target_per_key_theme
+                    .clone()
+                    .unwrap_or_else(|| "Keep Current".to_string());
+                let eq_lbl = match editor.target_eq_preset {
+                    Some(domain::HeadsetEqPreset::FpsFootsteps) => "FPS".to_string(),
+                    Some(domain::HeadsetEqPreset::VoiceClarity) => "Voice".to_string(),
+                    Some(domain::HeadsetEqPreset::BassBoost) => "Bass".to_string(),
+                    Some(domain::HeadsetEqPreset::Flat) => "Flat".to_string(),
+                    None => "Keep Current".to_string(),
+                };
+                let cols = [
+                    (
+                        "TARGET SOFTWARE PROFILE",
+                        prof_lbl,
+                        HitTarget::CycleRuleProfile,
+                    ),
+                    (
+                        "PER-KEY LIGHTING THEME",
+                        theme_lbl,
+                        HitTarget::CycleRuleTheme,
+                    ),
+                    ("HEADSET EQ PRESET", eq_lbl, HitTarget::CycleRuleEq),
+                ];
+                for (ci, (kicker, val, target)) in cols.into_iter().enumerate() {
+                    let cx = well.x + 16.0 * scale + ci as f32 * (col_w + col_gap);
+                    canvas.draw_text_no_ellipsis(
+                        ShellRect::new(cx, well.y + 12.0 * scale, col_w, 16.0 * scale),
+                        kicker,
+                        12.0 * scale,
+                        700,
+                        false,
+                        to_shell_color(theme.colors.text_tertiary),
+                        TextAlign::Left,
+                    );
+                    let box_r = ShellRect::new(cx, well.y + 32.0 * scale, col_w, 34.0 * scale);
+                    canvas.fill_rounded_rect(
+                        box_r,
+                        9.0 * scale,
+                        to_shell_color(theme.colors.surface_muted),
+                    );
+                    canvas.stroke_rounded_rect(
+                        box_r,
+                        9.0 * scale,
+                        1.0 * scale,
+                        to_shell_color(theme.colors.border_strong),
+                    );
+                    canvas.draw_text_no_ellipsis(
+                        ShellRect::new(
+                            box_r.x + 12.0 * scale,
+                            box_r.y,
+                            box_r.w - 24.0 * scale,
+                            box_r.h,
+                        ),
+                        val,
+                        12.5 * scale,
+                        700,
+                        false,
+                        to_shell_color(theme.colors.text_primary),
+                        TextAlign::Left,
+                    );
+                    hits.push(HitRegion::new(box_r, target, true));
+                }
+
+                let foot_y = well.y + 78.0 * scale;
+                let gm_lbl = if editor.target_game_mode {
+                    "✓ Enable Custom Game Mode blocklist on launch"
+                } else {
+                    "Enable Custom Game Mode blocklist on launch"
+                };
+                let gm_w = measure_pill_width(gm_lbl, 12.0 * scale, 12.0 * scale, false);
+                draw_secondary_pill(
+                    canvas,
+                    ShellRect::new(well.x + 16.0 * scale, foot_y, gm_w, 32.0 * scale),
+                    gm_lbl,
+                    scale,
+                    theme,
+                    editor.target_game_mode,
+                    true,
+                    Some(HitTarget::ToggleRuleGameMode),
+                    hits,
+                );
+                let save_w = measure_pill_width("Save Rule", 12.5 * scale, 16.0 * scale, false)
+                    .max(104.0 * scale);
+                let del_w = measure_pill_width("Delete Rule", 12.0 * scale, 14.0 * scale, false)
+                    .max(98.0 * scale);
+                draw_primary_cta(
+                    canvas,
+                    ShellRect::new(
+                        well.right() - 16.0 * scale - save_w,
+                        foot_y,
+                        save_w,
+                        32.0 * scale,
+                    ),
+                    "Save Rule",
+                    scale,
+                    theme,
+                    true,
+                    false,
+                    None,
+                    Some(HitTarget::SaveAutoSwitchRule(rule.id.clone())),
+                    hits,
+                );
+                draw_secondary_pill(
+                    canvas,
+                    ShellRect::new(
+                        well.right() - 16.0 * scale - save_w - 8.0 * scale - del_w,
+                        foot_y,
+                        del_w,
+                        32.0 * scale,
+                    ),
+                    "Delete Rule",
+                    scale,
+                    theme,
+                    false,
+                    true,
+                    Some(HitTarget::DeleteAutoSwitchRule(rule.id.clone())),
+                    hits,
+                );
+                ry += editor_h + 12.0 * scale;
+            }
+        }
     }
 
     y += card_h + 24.0 * scale;

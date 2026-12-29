@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "v0.7.0",
+    [string]$Version = "v1.0.0",
     [string]$LocalDir = "",
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "LibreGHub"),
     [switch]$CreateShortcut,

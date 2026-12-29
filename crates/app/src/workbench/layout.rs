@@ -1,10 +1,15 @@
 //! Workbench layout constants, interactive hit targets, and hardware schematic maps.
 
 use domain::{
-    AutoPowerOffTimeout, ButtonAction, HeadsetEqPreset, LiftOffDistance, MacroStep, PerKeyPreset,
-    PollingRate,
+    AssignmentAction, AutoPowerOffTimeout, ButtonAction, HeadsetEqPreset, KeyboardLayout,
+    LiftOffDistance, MacroStep, PerKeyPreset, PollingRate, SmartShiftMode, WaveDirection,
 };
-use ui::{ActionCategory, Route, StudioTab};
+use ui::{
+    ActionCategory, AssignmentLayer, AudioBridgeTarget, ExtendedLightingEffectChoice,
+    ImportAssetCategory, InactivityDimTimeout, KeyboardInteractionMode, KeyboardMBank,
+    LightingZoneTarget, MacroPlaybackModeKind, MacroSequenceLane, MicDspPreset, OperatingMode,
+    Route, StudioTab,
+};
 use win32_shell::ShellRect;
 
 /// Rich preset actions assignable from the Workbench button/key editor.
@@ -32,6 +37,8 @@ pub enum ButtonActionPreset {
     DpiCycle,
     /// Hold-to-shift DPI stage.
     DpiShift,
+    /// Hold to activate the secondary G-Shift assignment layer.
+    GShift,
     /// Next DPI stage.
     DpiUp,
     /// Previous DPI stage.
@@ -42,8 +49,18 @@ pub enum ButtonActionPreset {
     CtrlC,
     /// `Ctrl+V` shortcut.
     CtrlV,
-    /// `Alt+Tab` shortcut.
+    /// `Alt+Tab` switcher.
     AltTab,
+    /// OS screenshot capture command.
+    Screenshot,
+    /// OS screen lock command.
+    LockScreen,
+    /// OS task manager command.
+    TaskManager,
+    /// Launch a configured local application.
+    LaunchApp,
+    /// Type a configured text snippet.
+    TextSnippet,
     /// `F13` extra function key.
     F13,
     /// `F14` extra function key.
@@ -63,6 +80,7 @@ impl ButtonActionPreset {
             Self::MouseButton(_)
             | Self::DpiCycle
             | Self::DpiShift
+            | Self::GShift
             | Self::DpiUp
             | Self::DpiDown
             | Self::ProfileCycle => ActionCategory::Mouse,
@@ -72,7 +90,13 @@ impl ButtonActionPreset {
             | Self::MediaVolDown
             | Self::MediaNext
             | Self::MediaPrev => ActionCategory::Media,
-            Self::CtrlC | Self::CtrlV | Self::AltTab | Self::F13 | Self::F14 | Self::PushToTalk => {
+            Self::AltTab
+            | Self::Screenshot
+            | Self::LockScreen
+            | Self::TaskManager
+            | Self::LaunchApp
+            | Self::TextSnippet => ActionCategory::System,
+            Self::CtrlC | Self::CtrlV | Self::F13 | Self::F14 | Self::PushToTalk => {
                 ActionCategory::Shortcuts
             }
             Self::MacroSlot1 => ActionCategory::Macros,
@@ -88,10 +112,9 @@ impl ButtonActionPreset {
                 Self::MouseButton(1),
                 Self::MouseButton(2),
                 Self::MouseButton(3),
-                Self::MouseButton(4),
-                Self::MouseButton(5),
                 Self::DpiCycle,
                 Self::DpiShift,
+                Self::GShift,
                 Self::DpiUp,
                 Self::DpiDown,
                 Self::ProfileCycle,
@@ -104,10 +127,17 @@ impl ButtonActionPreset {
                 Self::MediaVolDown,
                 Self::MediaMute,
             ],
+            ActionCategory::System => &[
+                Self::AltTab,
+                Self::Screenshot,
+                Self::LockScreen,
+                Self::TaskManager,
+                Self::LaunchApp,
+                Self::TextSnippet,
+            ],
             ActionCategory::Shortcuts => &[
                 Self::CtrlC,
                 Self::CtrlV,
-                Self::AltTab,
                 Self::F13,
                 Self::F14,
                 Self::PushToTalk,
@@ -121,7 +151,7 @@ impl ButtonActionPreset {
     pub fn key_presets_for(category: ActionCategory) -> &'static [Self] {
         match category {
             ActionCategory::Standard => &[Self::Default, Self::Disabled],
-            ActionCategory::Mouse => &[Self::DpiCycle, Self::ProfileCycle],
+            ActionCategory::Mouse => &[Self::DpiCycle, Self::GShift, Self::ProfileCycle],
             ActionCategory::Media => &[
                 Self::MediaPlayPause,
                 Self::MediaNext,
@@ -130,10 +160,17 @@ impl ButtonActionPreset {
                 Self::MediaVolDown,
                 Self::MediaMute,
             ],
+            ActionCategory::System => &[
+                Self::AltTab,
+                Self::Screenshot,
+                Self::LockScreen,
+                Self::TaskManager,
+                Self::LaunchApp,
+                Self::TextSnippet,
+            ],
             ActionCategory::Shortcuts => &[
                 Self::CtrlC,
                 Self::CtrlV,
-                Self::AltTab,
                 Self::F13,
                 Self::F14,
                 Self::PushToTalk,
@@ -162,12 +199,18 @@ impl ButtonActionPreset {
             Self::MediaPrev => "Previous Track",
             Self::DpiCycle => "DPI Cycle",
             Self::DpiShift => "DPI Shift",
+            Self::GShift => "G-Shift",
             Self::DpiUp => "DPI Up",
             Self::DpiDown => "DPI Down",
             Self::ProfileCycle => "Profile Cycle",
             Self::CtrlC => "Copy (Ctrl+C)",
             Self::CtrlV => "Paste (Ctrl+V)",
             Self::AltTab => "Switch App (Alt+Tab)",
+            Self::Screenshot => "Screenshot",
+            Self::LockScreen => "Lock Screen",
+            Self::TaskManager => "Task Manager",
+            Self::LaunchApp => "Launch App",
+            Self::TextSnippet => "Text Snippet",
             Self::F13 => "F13",
             Self::F14 => "F14",
             Self::PushToTalk => "Push-to-Talk",
@@ -175,11 +218,13 @@ impl ButtonActionPreset {
         }
     }
 
-    /// Converts this preset into its typed domain [`ButtonAction`].
+    /// Converts this preset into its typed domain [`ButtonAction`] (onboard-safe fallback).
     #[must_use]
     pub fn to_action(self) -> ButtonAction {
         match self {
-            Self::Default => ButtonAction::Default,
+            Self::Default | Self::GShift | Self::LaunchApp | Self::TextSnippet => {
+                ButtonAction::Default
+            }
             Self::Disabled => ButtonAction::Disabled,
             Self::MouseButton(n) => ButtonAction::MouseButton(n),
             Self::MediaPlayPause => ButtonAction::ConsumerControl(0x00CD),
@@ -205,6 +250,18 @@ impl ButtonActionPreset {
                 modifiers: 0x04,
                 usage: 0x2B,
             },
+            Self::Screenshot => ButtonAction::KeyCombo {
+                modifiers: 0x0A,
+                usage: 0x16,
+            },
+            Self::LockScreen => ButtonAction::KeyCombo {
+                modifiers: 0x08,
+                usage: 0x0F,
+            },
+            Self::TaskManager => ButtonAction::KeyCombo {
+                modifiers: 0x03,
+                usage: 0x29,
+            },
             Self::F13 => ButtonAction::KeyCombo {
                 modifiers: 0x00,
                 usage: 0x68,
@@ -218,6 +275,61 @@ impl ButtonActionPreset {
                 usage: 0x10,
             },
             Self::MacroSlot1 => ButtonAction::MacroRef("page6:off0".to_string()),
+        }
+    }
+
+    /// Converts this preset into its full software-layer [`AssignmentAction`].
+    #[must_use]
+    pub fn to_assignment_action(self) -> AssignmentAction {
+        match self {
+            Self::Default | Self::DpiCycle | Self::DpiUp | Self::DpiDown | Self::ProfileCycle => {
+                AssignmentAction::SystemCommand(
+                    self.display_label().to_lowercase().replace(' ', "_"),
+                )
+            }
+            Self::Disabled => AssignmentAction::Disabled,
+            Self::MouseButton(n) => AssignmentAction::MouseButton(n),
+            Self::DpiShift => AssignmentAction::DpiShift,
+            Self::GShift => AssignmentAction::GShift,
+            Self::MediaPlayPause => AssignmentAction::MediaControl(0x00CD),
+            Self::MediaMute => AssignmentAction::MediaControl(0x00E2),
+            Self::MediaVolUp => AssignmentAction::MediaControl(0x00E9),
+            Self::MediaVolDown => AssignmentAction::MediaControl(0x00EA),
+            Self::MediaNext => AssignmentAction::MediaControl(0x00B5),
+            Self::MediaPrev => AssignmentAction::MediaControl(0x00B6),
+            Self::Screenshot => AssignmentAction::SystemCommand("screenshot".to_string()),
+            Self::LockScreen => AssignmentAction::SystemCommand("lock_screen".to_string()),
+            Self::TaskManager => AssignmentAction::SystemCommand("task_manager".to_string()),
+            Self::LaunchApp => AssignmentAction::LaunchApp {
+                path: "app".to_string(),
+                args: Vec::new(),
+            },
+            Self::TextSnippet => AssignmentAction::TextSnippet("GG!".to_string()),
+            Self::AltTab => AssignmentAction::Keystroke {
+                modifiers: 0x04,
+                usage: 0x2B,
+            },
+            Self::CtrlC => AssignmentAction::Keystroke {
+                modifiers: 0x01,
+                usage: 0x06,
+            },
+            Self::CtrlV => AssignmentAction::Keystroke {
+                modifiers: 0x01,
+                usage: 0x19,
+            },
+            Self::F13 => AssignmentAction::Keystroke {
+                modifiers: 0x00,
+                usage: 0x68,
+            },
+            Self::F14 => AssignmentAction::Keystroke {
+                modifiers: 0x00,
+                usage: 0x69,
+            },
+            Self::PushToTalk => AssignmentAction::Keystroke {
+                modifiers: 0x03,
+                usage: 0x10,
+            },
+            Self::MacroSlot1 => AssignmentAction::MacroRef("rapid-ping".to_string()),
         }
     }
 }
@@ -296,7 +408,7 @@ pub fn measure_native_text_width(text: &str, size_px: f32, monospace: bool) -> f
 /// Logical System Tray popover width.
 pub const TRAY_POPOVER_WIDTH: f32 = 356.0;
 /// Logical import modal maximum width.
-pub const IMPORT_MODAL_MAX_WIDTH: f32 = 640.0;
+pub const IMPORT_MODAL_MAX_WIDTH: f32 = 780.0;
 /// Upper DPI slider ceiling matching HERO 25K / HERO 2 sensors in 50 DPI increments.
 pub const DPI_SLIDER_MAX: u16 = 25_600;
 
@@ -523,6 +635,116 @@ pub enum HitTarget {
     SelectBatteryAlertThreshold(Option<u8>),
     /// Manual opt-in update check button (`Check Now`).
     CheckForUpdates,
+    /// Open or close the Studio Inline Strip profile popover.
+    ToggleProfilePopover,
+    /// Switch active local `SoftwareProfile` from the Inline Strip popover.
+    SelectSoftwareProfile(String),
+    /// Create a new local `SoftwareProfile`.
+    CreateSoftwareProfile,
+    /// Duplicate the active local `SoftwareProfile`.
+    DuplicateSoftwareProfile,
+    /// Pin or unpin the active profile as persistent default.
+    TogglePersistentDefaultProfile,
+    /// Delete the active local `SoftwareProfile` when more than one exists.
+    DeleteSoftwareProfile,
+    /// Switch Studio operating mode between `Host Mode` and `Onboard Mode`.
+    SetOperatingMode(OperatingMode),
+    /// Backup and sync the active `SoftwareProfile` to hardware onboard memory.
+    SyncProfileToOnboard,
+    /// Add a DPI stage (`1..=5`).
+    AddDpiStage,
+    /// Remove the selected DPI stage (`1..=5`).
+    RemoveDpiStage,
+    /// Mark the selected DPI stage as Default.
+    MarkDefaultDpiStage,
+    /// Mark the selected DPI stage as DPI Shift sniper stage.
+    MarkDpiShiftStage,
+    /// Toggle mouse `Angle Snapping` (`0x2230`).
+    ToggleAngleSnapping,
+    /// Switch SmartShift scroll wheel mode (`Ratchet` | `Free-Spin`).
+    SelectSmartShiftMode(SmartShiftMode),
+    /// Interactive SmartShift auto-disengage threshold slider (`1..=255`).
+    SmartShiftThresholdSlider {
+        /// Horizontal slider track bounds.
+        track: ShellRect,
+    },
+    /// Switch active button/key assignment layer (`Primary` | `G-Shift`).
+    SelectAssignmentLayer(AssignmentLayer),
+    /// Select active 4-mode macro playback mode.
+    SelectMacroPlaybackMode(MacroPlaybackModeKind),
+    /// Select active lane in `Sequence` macro mode.
+    SelectMacroSequenceLane(MacroSequenceLane),
+    /// Persist the active 4-mode macro into the active `SoftwareProfile` (or onboard slot).
+    SaveSoftwareMacro,
+    /// Select one of the 9 extended LIGHTSYNC effects.
+    SelectExtendedLightingEffect(ExtendedLightingEffectChoice),
+    /// Select directional Wave movement.
+    SelectWaveDirection(WaveDirection),
+    /// Select secondary Starlight sparkle color swatch.
+    SelectStarlightSwatch(usize),
+    /// Target lighting zone inside Keyboard Studio.
+    SelectLightingZone(LightingZoneTarget),
+    /// Keyboard inactivity LED dim timeout.
+    SelectInactivityDim(InactivityDimTimeout),
+    /// Physical keycap legend map (`ANSI`/`ISO`/`AZERTY`/`QWERTZ`).
+    SelectKeyboardLayout(KeyboardLayout),
+    /// Hardware keyboard macro bank (`M1`/`M2`/`M3`).
+    SelectKeyboardMBank(KeyboardMBank),
+    /// Direct TKL click interaction mode (`Remap Keys` | `Custom Game Mode Picker`).
+    SelectKeyboardInteractionMode(KeyboardInteractionMode),
+    /// Expand or collapse Headset Studio `Mic & Voice DSP` card.
+    ToggleMicDspCard,
+    /// Apply one of the 5 Mic & Voice DSP presets.
+    SelectMicDspPreset(MicDspPreset),
+    /// Interactive Mic Gain slider (`-12..=+12 dB`).
+    MicDspGainSlider {
+        /// Horizontal slider track bounds.
+        track: ShellRect,
+    },
+    /// Interactive High-Pass Filter slider (`0..=250 Hz`).
+    MicDspHighPassSlider {
+        /// Horizontal slider track bounds.
+        track: ShellRect,
+    },
+    /// Interactive Noise Gate slider (`-80..=0 dB`).
+    MicDspNoiseGateSlider {
+        /// Horizontal slider track bounds.
+        track: ShellRect,
+    },
+    /// Interactive Compressor Ratio slider (`1:1..=10:1`).
+    MicDspCompressorSlider {
+        /// Horizontal slider track bounds.
+        track: ShellRect,
+    },
+    /// Interactive De-Esser slider (`0..=100%`).
+    MicDspDeEsserSlider {
+        /// Horizontal slider track bounds.
+        track: ShellRect,
+    },
+    /// Select OS Open Audio Bridge format target.
+    SelectAudioBridgeTarget(AudioBridgeTarget),
+    /// Export the current Mic DSP config atomically (`0` kernel drivers).
+    ExportAudioBridgeConfig,
+    /// Toggle Automation `On-Screen Switch Notification (OSD)`.
+    ToggleOsdNotification,
+    /// Create a new full-payload auto-switch rule and open its inline editor.
+    AddAutoSwitchRule,
+    /// Open or close the inline editor for `rule_id`.
+    EditAutoSwitchRule(String),
+    /// Save the inline full-payload auto-switch rule editor.
+    SaveAutoSwitchRule(String),
+    /// Delete an auto-switch rule from the inline editor.
+    DeleteAutoSwitchRule(String),
+    /// Cycle the inline rule editor's target software profile.
+    CycleRuleProfile,
+    /// Cycle the inline rule editor's per-key RGB theme.
+    CycleRuleTheme,
+    /// Cycle the inline rule editor's headset EQ preset.
+    CycleRuleEq,
+    /// Toggle Custom Game Mode activation inside the inline rule editor.
+    ToggleRuleGameMode,
+    /// Filter rows in the expanded G HUB import modal by category.
+    SelectImportCategory(ImportAssetCategory),
 }
 
 /// Clickable region emitted by the renderer for pointer hit-testing.

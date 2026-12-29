@@ -9,23 +9,23 @@ use data::{
     default_auto_switch_path, default_backups_dir, default_ghub_settings_db_path,
     default_libreghub_data_dir, default_per_key_themes_path, default_preferences_path,
     default_profiles_export_dir, export_profile_to_file, import_profile_from_file,
-    import_settings_db, import_settings_json, validate_backup_for_restore, AppPreferences,
-    FileAutoSwitchStore, FileBackupStore, FilePerKeyThemeStore, FilePreferencesStore,
-    InMemoryAutoSwitchStore, InMemoryBackupStore,
+    validate_backup_for_restore, AppPreferences, FileAutoSwitchStore, FileBackupStore,
+    FilePerKeyThemeStore, FilePreferencesStore, InMemoryAutoSwitchStore, InMemoryBackupStore,
 };
 use domain::{
     normalize_process_name, AppProfileRule, AutoPowerOffTimeout, AutoSwitchConfig, AutoSwitchStore,
     BatteryAlertConfig, BatteryAlertEvent, BatteryAlertTracker, BatteryStatus, ButtonAction,
     ButtonMapping, ChargingState, CustomPerKeyTheme, DeviceCapability, DeviceKind, DomainError,
     DpiConfig, DpiStage, GameModeConfig, HeadsetEqConfig, HeadsetEqPreset, ImportReport,
-    ImportWarning, LiftOffDistance, LightingConfig, LightingEffect, LightingSyncDeviceResult,
-    LightingSyncReport, MacroStep, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame,
-    PerKeyPreset, PollingRate, ProfileBackup, RgbColor, SidetoneLevel, UpdateStatus,
+    LiftOffDistance, LightingConfig, LightingEffect, LightingSyncDeviceResult, LightingSyncReport,
+    MacroStep, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame, PerKeyPreset, PollingRate,
+    ProfileBackup, RgbColor, SidetoneLevel, SmartShiftConfig, UpdateStatus,
 };
 use hid_windows::{NativeHidTransport, VirtualHidTransport};
 use hidpp::{
     codec::{
         dpi::{ExtendedDpiCapabilities, ExtendedDpiState},
+        gkey::MkeyBank,
         onboard_profiles::{self, OnboardMode, OnboardProfilesDescription},
     },
     DeviceSession, FeatureId, HidTransport, MockTransport,
@@ -51,10 +51,12 @@ use crate::update_check::{
     current_package_version, CurlUpdateChecker, MockUpdateChecker, UpdateChecker,
 };
 use crate::workbench::canvas::to_shell_color;
+use crate::workbench::controller_parity::build_mock_full_import_report;
 use crate::workbench::layout::{
     default_tkl_key_index, hit_test, tkl_control_to_hid_usage, HitRegion, HitTarget, MouseZone,
     ScrollBounds, DPI_SLIDER_MAX, TKL_KEYS,
 };
+use crate::workbench::parity_state::DeviceParityState;
 use crate::workbench::renderer;
 
 /// Concrete transport backing one discovered peripheral entry.
@@ -288,6 +290,65 @@ impl DeviceBackend {
         }
     }
 
+    fn set_onboard_mode(&mut self, mode: OnboardMode) -> Result<(), DomainError> {
+        match self {
+            Self::Mock(s) => s.set_onboard_mode(mode),
+            Self::Live(s) => s.set_onboard_mode(mode),
+            Self::Virtual(s) => s.set_onboard_mode(mode),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn read_angle_snapping(&mut self) -> Result<bool, DomainError> {
+        match self {
+            Self::Mock(s) => s.read_angle_snapping(),
+            Self::Live(s) => s.read_angle_snapping(),
+            Self::Virtual(s) => s.read_angle_snapping(),
+        }
+    }
+
+    fn set_angle_snapping(&mut self, enabled: bool) -> Result<(), DomainError> {
+        match self {
+            Self::Mock(s) => s.set_angle_snapping(enabled),
+            Self::Live(s) => s.set_angle_snapping(enabled),
+            Self::Virtual(s) => s.set_angle_snapping(enabled),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn read_smart_shift(&mut self) -> Result<SmartShiftConfig, DomainError> {
+        match self {
+            Self::Mock(s) => s.read_smart_shift(),
+            Self::Live(s) => s.read_smart_shift(),
+            Self::Virtual(s) => s.read_smart_shift(),
+        }
+    }
+
+    fn set_smart_shift(&mut self, config: SmartShiftConfig) -> Result<(), DomainError> {
+        match self {
+            Self::Mock(s) => s.set_smart_shift(config),
+            Self::Live(s) => s.set_smart_shift(config),
+            Self::Virtual(s) => s.set_smart_shift(config),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn read_mkey_count(&mut self) -> Result<u8, DomainError> {
+        match self {
+            Self::Mock(s) => s.read_mkey_count(),
+            Self::Live(s) => s.read_mkey_count(),
+            Self::Virtual(s) => s.read_mkey_count(),
+        }
+    }
+
+    fn set_mkey_leds(&mut self, bank: MkeyBank) -> Result<(), DomainError> {
+        match self {
+            Self::Mock(s) => s.set_mkey_leds(bank),
+            Self::Live(s) => s.set_mkey_leds(bank),
+            Self::Virtual(s) => s.set_mkey_leds(bank),
+        }
+    }
+
     fn has_feature(&self, id: FeatureId) -> bool {
         match self {
             Self::Mock(s) => s.features().index_of(id).is_some(),
@@ -345,7 +406,37 @@ pub struct ManagedDevice {
     pub protocol_guard_label: String,
     /// Hardware identity pill displayed in the workspace header.
     pub identity_pill: String,
+    /// Cohesive Nocturne v1.0 parity presentation and software-profile state.
+    pub parity: DeviceParityState,
     backend: DeviceBackend,
+}
+
+impl ManagedDevice {
+    pub(crate) fn backend_has_feature(&self, id: FeatureId) -> bool {
+        self.backend.has_feature(id)
+    }
+
+    pub(crate) fn backend_set_angle_snapping(&mut self, enabled: bool) -> Result<(), DomainError> {
+        self.backend.set_angle_snapping(enabled)
+    }
+
+    pub(crate) fn backend_set_smart_shift(
+        &mut self,
+        config: SmartShiftConfig,
+    ) -> Result<(), DomainError> {
+        self.backend.set_smart_shift(config)
+    }
+
+    pub(crate) fn backend_set_onboard_mode(
+        &mut self,
+        mode: OnboardMode,
+    ) -> Result<(), DomainError> {
+        self.backend.set_onboard_mode(mode)
+    }
+
+    pub(crate) fn backend_set_mkey_leds(&mut self, bank: MkeyBank) -> Result<(), DomainError> {
+        self.backend.set_mkey_leds(bank)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -359,11 +450,17 @@ struct AutoSwitchBaseline {
 
 /// Drag state for continuous sliders (horizontal DPI/brightness/sidetone, vertical EQ).
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum ActiveDrag {
+pub(crate) enum ActiveDrag {
     Dpi { x: f32, w: f32 },
     DpiY { x: f32, w: f32 },
     Brightness { x: f32, w: f32 },
     Sidetone { x: f32, w: f32 },
+    SmartShiftThreshold { x: f32, w: f32 },
+    MicDspGain { x: f32, w: f32 },
+    MicDspHighPass { x: f32, w: f32 },
+    MicDspNoiseGate { x: f32, w: f32 },
+    MicDspCompressor { x: f32, w: f32 },
+    MicDspDeEsser { x: f32, w: f32 },
     HeadsetEqBand { band_index: usize, y: f32, h: f32 },
 }
 
@@ -392,7 +489,7 @@ pub struct WorkbenchController {
     pub selected_action_category: ActionCategory,
     /// Transient bottom-right confirmation toast shown after a successful device save.
     pub saved_toast: Option<String>,
-    toast_ticks_remaining: u8,
+    pub(crate) toast_ticks_remaining: u8,
     /// Currently selected device ID.
     pub selected_device_id: Option<String>,
     /// Selected zone on the mouse blueprint schematic.
@@ -401,8 +498,20 @@ pub struct WorkbenchController {
     pub selected_key_index: usize,
     /// Open G HUB `settings.db` import modal state, if visible.
     pub import_modal: Option<ImportModalState>,
+    /// Expanded 5-category G HUB import modal state, if visible.
+    pub expanded_import_modal: Option<ui::ExpandedImportModalState>,
     /// Last parsed G HUB import report backing the active modal.
     pub import_report: Option<ImportReport>,
+    /// Last parsed full 5-category G HUB import report.
+    pub full_import_report: Option<domain::FullImportReport>,
+    /// Whether corner OSD switch notifications are enabled on Automation.
+    pub osd_notifications_enabled: bool,
+    /// Inline full-payload auto-switch rule currently being edited, if any.
+    pub editing_rule: Option<ui::FullPayloadRuleEditorState>,
+    /// Directory receiving Open Audio Bridge filter exports (`0` kernel drivers).
+    pub audio_bridge_export_dir: PathBuf,
+    /// Sequence counter for newly added auto-switch rules.
+    pub(crate) next_rule_seq: u32,
     /// Default path inspected when opening the Import modal.
     pub default_import_path: String,
     /// Scroll offset (logical pixels) for the left device rail.
@@ -466,7 +575,7 @@ pub struct WorkbenchController {
     /// Last rendered hit regions for the tray popover.
     popover_hits: Vec<HitRegion>,
     /// Active pointer slider drag, if any.
-    active_drag: Option<ActiveDrag>,
+    pub(crate) active_drag: Option<ActiveDrag>,
 }
 
 impl WorkbenchController {
@@ -492,7 +601,13 @@ impl WorkbenchController {
             selected_mouse_zone: MouseZone::G5,
             selected_key_index: default_tkl_key_index(),
             import_modal: None,
+            expanded_import_modal: None,
             import_report: None,
+            full_import_report: None,
+            osd_notifications_enabled: true,
+            editing_rule: None,
+            audio_bridge_export_dir: default_libreghub_data_dir().join("audio-bridge"),
+            next_rule_seq: 1,
             default_import_path: r"%LOCALAPPDATA%\LGHUB\settings.db".to_string(),
             rail_scroll_y: 0.0,
             controls_scroll_y: 0.0,
@@ -562,7 +677,13 @@ impl WorkbenchController {
             selected_mouse_zone: MouseZone::G5,
             selected_key_index: default_tkl_key_index(),
             import_modal: None,
+            expanded_import_modal: None,
             import_report: None,
+            full_import_report: None,
+            osd_notifications_enabled: true,
+            editing_rule: None,
+            audio_bridge_export_dir: default_libreghub_data_dir().join("audio-bridge"),
+            next_rule_seq: 1,
             default_import_path: default_import,
             rail_scroll_y: 0.0,
             controls_scroll_y: 0.0,
@@ -662,12 +783,23 @@ impl WorkbenchController {
             mouse_session.is_read_only(),
             &self.theme,
         );
+        let mouse_parity = DeviceParityState::for_device(
+            &mouse_info.id,
+            mouse_info.kind,
+            mouse_panel.dpi.as_ref(),
+            mouse_panel.supports_lod,
+            mouse_panel.lod,
+            mouse_session.is_read_only(),
+            mouse_session.read_only_reason().map(str::to_string),
+            true,
+        );
         self.devices.push(ManagedDevice {
             summary: mouse_summary,
             panel: mouse_panel,
             battery: mouse_battery,
             protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
             identity_pill: format_identity_pill(&mouse_info.usb_id.to_string(), 0xFF),
+            parity: mouse_parity,
             backend: DeviceBackend::Mock(Box::new(mouse_session)),
         });
 
@@ -735,12 +867,23 @@ impl WorkbenchController {
             kb_session.is_read_only(),
             &self.theme,
         );
+        let kb_parity = DeviceParityState::for_device(
+            &kb_info.id,
+            kb_info.kind,
+            None,
+            false,
+            None,
+            kb_session.is_read_only(),
+            kb_session.read_only_reason().map(str::to_string),
+            true,
+        );
         self.devices.push(ManagedDevice {
             summary: kb_summary,
             panel: kb_panel,
             battery: kb_battery,
             protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
             identity_pill: format_identity_pill(&kb_info.usb_id.to_string(), 0xFF),
+            parity: kb_parity,
             backend: DeviceBackend::Mock(Box::new(kb_session)),
         });
 
@@ -773,12 +916,23 @@ impl WorkbenchController {
             &self.theme,
         )
         .with_sidetone(hs_sidetone);
+        let hs_parity = DeviceParityState::for_device(
+            &hs_info.id,
+            hs_info.kind,
+            None,
+            false,
+            None,
+            hs_session.is_read_only(),
+            hs_session.read_only_reason().map(str::to_string),
+            true,
+        );
         self.devices.push(ManagedDevice {
             summary: hs_summary,
             panel: hs_panel,
             battery: hs_battery,
             protocol_guard_label: "HID++ 2.0 packet length checked".to_string(),
             identity_pill: format_identity_pill(&hs_info.usb_id.to_string(), 0xFF),
+            parity: hs_parity,
             backend: DeviceBackend::Mock(Box::new(hs_session)),
         });
 
@@ -851,6 +1005,14 @@ impl WorkbenchController {
             };
             dev.panel.save_current_custom_theme(name)?
         };
+        self.upsert_custom_per_key_theme(theme.clone())?;
+        Ok(theme)
+    }
+
+    pub(crate) fn upsert_custom_per_key_theme(
+        &mut self,
+        theme: CustomPerKeyTheme,
+    ) -> Result<(), DomainError> {
         if let Some(store) = &mut self.per_key_theme_store {
             store.upsert_theme(theme.clone())?;
         }
@@ -859,9 +1021,9 @@ impl WorkbenchController {
             .iter_mut()
             .find(|item| item.name().eq_ignore_ascii_case(theme.name()))
         {
-            *existing = theme.clone();
+            *existing = theme;
         } else {
-            self.custom_per_key_themes.push(theme.clone());
+            self.custom_per_key_themes.push(theme);
         }
         let synced = self.custom_per_key_themes.clone();
         for dev in &mut self.devices {
@@ -869,7 +1031,7 @@ impl WorkbenchController {
                 dev.panel.set_custom_themes(synced.clone());
             }
         }
-        Ok(theme)
+        Ok(())
     }
 
     /// Applies a saved custom per-key RGB theme to the active keyboard (RAM-only `0x8081`).
@@ -1608,6 +1770,9 @@ impl WorkbenchController {
             dev.summary.metric_label = "Read-only".to_string();
             dev.summary.status_color = theme.colors.read_only;
             dev.protocol_guard_label = format_fail_closed_guard(&reason);
+            dev.parity
+                .profile_bar
+                .set_flash_read_only(true, Some(reason));
         }
     }
 
@@ -1872,14 +2037,20 @@ impl WorkbenchController {
             .iter()
             .find_map(|d| d.panel.read_only_reason.clone());
         if self.is_mock {
-            let report = build_mock_import_report(&self.default_import_path);
+            let full = build_mock_full_import_report(&self.default_import_path);
+            self.expanded_import_modal = Some(ui::ExpandedImportModalState::from_full_report(
+                &full,
+                ro,
+                ro_reason.clone(),
+            ));
             self.import_modal = Some(ImportModalState::from_report(
-                &report,
+                &full.report,
                 &self.theme,
                 ro,
                 ro_reason,
             ));
-            self.import_report = Some(report);
+            self.import_report = Some(full.report.clone());
+            self.full_import_report = Some(full);
             return;
         }
         if let Some(path) = default_ghub_settings_db_path() {
@@ -1904,30 +2075,15 @@ impl WorkbenchController {
             .devices
             .iter()
             .find_map(|d| d.panel.read_only_reason.clone());
-        let is_json = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-        let result = if is_json {
-            match std::fs::read_to_string(path) {
-                Ok(raw) => import_settings_json(&raw),
-                Err(err) => Err(DomainError::Storage(format!(
-                    "failed to read {}: {err}",
-                    path.display()
-                ))),
-            }
-        } else {
-            import_settings_db(path)
-        };
-        match result {
-            Ok(report) => {
+        match self.load_expanded_import_path(path) {
+            Ok(full) => {
                 self.import_modal = Some(ImportModalState::from_report(
-                    &report,
+                    &full.report,
                     &self.theme,
                     ro,
                     ro_reason,
                 ));
-                self.import_report = Some(report);
+                self.import_report = Some(full.report);
             }
             Err(err) => {
                 self.import_report = None;
@@ -2038,24 +2194,42 @@ impl WorkbenchController {
 
     /// Commits pending edits for the active device, enforcing pre-write backup before any write frame.
     pub fn commit_active_onboard(&mut self) {
+        let _ = self.commit_active_onboard_checked();
+    }
+
+    pub(crate) fn commit_active_onboard_checked(&mut self) -> Result<(), DomainError> {
         let theme = self.theme;
         let ts = now_epoch_secs();
         let Some(selected_id) = self.selected_device_id.as_deref() else {
-            return;
+            return Err(DomainError::Validation(
+                "no active device selected".to_string(),
+            ));
         };
         let Some(dev) = self
             .devices
             .iter_mut()
             .find(|d| d.summary.id == selected_id)
         else {
-            return;
+            return Err(DomainError::Validation(
+                "active device not found".to_string(),
+            ));
         };
         let Some(profile) = dev.panel.active_profile().cloned() else {
-            return;
+            return Err(DomainError::UnsupportedFeature(
+                "device has no active onboard profile slot".to_string(),
+            ));
         };
         let prev_profile = dev.panel.committed_active_profile().cloned();
-        if dev.panel.begin_write().is_err() {
-            return;
+        if let Err(err) = dev.panel.begin_write() {
+            if !dev.panel.is_read_only {
+                dev.panel.safety_banner = Some(SafetyBanner {
+                    severity: BannerSeverity::Error,
+                    title: "Onboard sync failed".to_string(),
+                    detail: err.to_string(),
+                    accent_color: theme.colors.danger,
+                });
+            }
+            return Err(err);
         }
 
         let dpi_changed = match prev_profile.as_ref() {
@@ -2117,7 +2291,7 @@ impl WorkbenchController {
                                     };
                                     if let Err(err) = res {
                                         dev.panel.fail_write(&err, &theme);
-                                        return;
+                                        return Err(err);
                                     }
                                 }
                             }
@@ -2126,7 +2300,7 @@ impl WorkbenchController {
                                     if !rate.is_high_speed() {
                                         if let Err(err) = dev.backend.set_polling_rate(rate) {
                                             dev.panel.fail_write(&err, &theme);
-                                            return;
+                                            return Err(err);
                                         }
                                     }
                                 }
@@ -2142,14 +2316,14 @@ impl WorkbenchController {
                                     if let Err(err) = dev.backend.set_current_profile_sector(sector)
                                     {
                                         dev.panel.fail_write(&err, &theme);
-                                        return;
+                                        return Err(err);
                                     }
                                     if let Some(dpi) = &profile.dpi {
                                         match dev.backend.set_current_dpi_index(dpi.active_stage) {
                                             Ok(()) | Err(DomainError::UnsupportedFeature(_)) => {}
                                             Err(err) => {
                                                 dev.panel.fail_write(&err, &theme);
-                                                return;
+                                                return Err(err);
                                             }
                                         }
                                     }
@@ -2163,7 +2337,7 @@ impl WorkbenchController {
                         for cfg in &profile.lighting {
                             if let Err(err) = dev.backend.set_lighting(cfg) {
                                 dev.panel.fail_write(&err, &theme);
-                                return;
+                                return Err(err);
                             }
                         }
                     }
@@ -2183,12 +2357,13 @@ impl WorkbenchController {
                     }
                     self.saved_toast = Some(format!("Saved to {short_name} · Backup created"));
                     self.toast_ticks_remaining = 45;
+                    return Ok(());
                 }
                 Err(err) => {
                     dev.panel.fail_write(&err, &theme);
+                    return Err(err);
                 }
             }
-            return;
         }
 
         let raw_payload_hex = if dev.backend.has_feature(FeatureId::ONBOARD_PROFILES) {
@@ -2209,7 +2384,7 @@ impl WorkbenchController {
         };
         if let Err(err) = self.backup_store.save_backup(&backup) {
             dev.panel.fail_write(&err, &theme);
-            return;
+            return Err(err);
         }
         let label = format!("slot-{}-ts-{ts}.json", backup.slot);
         dev.panel.last_backup_label = Some(label.clone());
@@ -2223,7 +2398,7 @@ impl WorkbenchController {
                 };
                 if let Err(err) = res {
                     dev.panel.fail_write(&err, &theme);
-                    return;
+                    return Err(err);
                 }
             }
         }
@@ -2232,7 +2407,7 @@ impl WorkbenchController {
             if let Some(rate) = profile.polling_rate {
                 if let Err(err) = dev.backend.set_polling_rate(rate) {
                     dev.panel.fail_write(&err, &theme);
-                    return;
+                    return Err(err);
                 }
             }
         }
@@ -2241,7 +2416,7 @@ impl WorkbenchController {
             for cfg in &profile.lighting {
                 if let Err(err) = dev.backend.set_lighting(cfg) {
                     dev.panel.fail_write(&err, &theme);
-                    return;
+                    return Err(err);
                 }
             }
         }
@@ -2266,7 +2441,7 @@ impl WorkbenchController {
                             _ => err,
                         };
                         dev.panel.fail_write(&surfaced, &theme);
-                        return;
+                        return Err(surfaced);
                     }
                 }
             }
@@ -2287,6 +2462,7 @@ impl WorkbenchController {
         }
         self.saved_toast = Some(format!("Saved to {short_name} · Backup created"));
         self.toast_ticks_remaining = 45;
+        Ok(())
     }
 
     /// Restores the latest validated backup for the active device via `write_onboard_profile`.
@@ -2572,11 +2748,17 @@ impl WorkbenchController {
             HitTarget::SelectDpiStage(stage_idx) => {
                 if let Some(dev) = self.active_device_mut() {
                     let _ = dev.panel.set_active_dpi_stage(stage_idx);
+                    if let Some(ed) = dev.parity.dpi_editor.as_mut() {
+                        let _ = ed.select_stage(stage_idx);
+                    }
                 }
                 ShellAction::Redraw
             }
             HitTarget::SetActiveDpiPreset(preset_dpi) => {
                 if let Some(dev) = self.active_device_mut() {
+                    if let Some(ed) = dev.parity.dpi_editor.as_mut() {
+                        let _ = ed.set_selected_stage_dpi(preset_dpi, None);
+                    }
                     if !dev.panel.is_read_only {
                         let independent = dev.panel.independent_xy_enabled;
                         if let Some(mut dpi) = dev.panel.dpi.clone() {
@@ -2619,31 +2801,35 @@ impl WorkbenchController {
                 if let Some(dev) = self.active_device_mut() {
                     let was_dirty = dev.panel.is_dirty;
                     let prev_lod = dev.panel.lod;
-                    if dev.panel.set_lod(lod).is_ok()
-                        && dev.backend.has_feature(FeatureId::EXTENDED_ADJUSTABLE_DPI)
-                    {
-                        if let Some(stage) = dev.panel.dpi.as_ref().and_then(DpiConfig::current) {
-                            match dev.backend.set_dpi_with_lod(stage, Some(lod)) {
-                                Ok(()) => {
-                                    if !dev.panel.is_read_only {
-                                        dev.panel.safety_banner = None;
+                    if dev.panel.set_lod(lod).is_ok() {
+                        dev.parity.advanced_sensor.lod = Some(lod);
+                        if dev.backend.has_feature(FeatureId::EXTENDED_ADJUSTABLE_DPI) {
+                            if let Some(stage) = dev.panel.dpi.as_ref().and_then(DpiConfig::current)
+                            {
+                                match dev.backend.set_dpi_with_lod(stage, Some(lod)) {
+                                    Ok(()) => {
+                                        if !dev.panel.is_read_only {
+                                            dev.panel.safety_banner = None;
+                                        }
+                                        if !was_dirty {
+                                            dev.panel.sync_committed_snapshot();
+                                        }
                                     }
-                                    if !was_dirty {
-                                        dev.panel.sync_committed_snapshot();
+                                    Err(err) => {
+                                        if was_dirty {
+                                            dev.panel.lod = prev_lod;
+                                            dev.parity.advanced_sensor.lod = prev_lod;
+                                        } else {
+                                            dev.panel.revert();
+                                            dev.parity.advanced_sensor.lod = dev.panel.lod;
+                                        }
+                                        dev.panel.safety_banner = Some(SafetyBanner {
+                                            severity: BannerSeverity::Error,
+                                            title: "LOD update failed".to_string(),
+                                            detail: err.to_string(),
+                                            accent_color: theme.colors.danger,
+                                        });
                                     }
-                                }
-                                Err(err) => {
-                                    if was_dirty {
-                                        dev.panel.lod = prev_lod;
-                                    } else {
-                                        dev.panel.revert();
-                                    }
-                                    dev.panel.safety_banner = Some(SafetyBanner {
-                                        severity: BannerSeverity::Error,
-                                        title: "LOD update failed".to_string(),
-                                        detail: err.to_string(),
-                                        accent_color: theme.colors.danger,
-                                    });
                                 }
                             }
                         }
@@ -2743,24 +2929,29 @@ impl WorkbenchController {
                 ShellAction::Redraw
             }
             HitTarget::SelectMouseActionPreset(preset) => {
+                self.apply_mouse_action_preset_v1(preset);
                 let control_id = self.selected_mouse_zone.control_id();
                 if let Some(dev) = self.active_device_mut() {
-                    let _ = dev.panel.set_button_mapping(ButtonMapping {
-                        control_id,
-                        action: preset.to_action(),
-                        diverted: false,
-                    });
+                    if dev.parity.assignment_layer == ui::AssignmentLayer::Primary {
+                        let _ = dev.panel.set_button_mapping(ButtonMapping {
+                            control_id,
+                            action: preset.to_action(),
+                            diverted: false,
+                        });
+                    }
                 }
                 ShellAction::Redraw
             }
             HitTarget::AddMacroStep(step) => {
                 if let Some(dev) = self.active_device_mut() {
+                    let _ = dev.parity.macro_builder.add_step(step);
                     let _ = dev.panel.add_macro_step(step);
                 }
                 ShellAction::Redraw
             }
             HitTarget::ClearMacroSteps => {
                 if let Some(dev) = self.active_device_mut() {
+                    dev.parity.macro_builder.clear_active_steps();
                     let _ = dev.panel.clear_macro_steps();
                 }
                 ShellAction::Redraw
@@ -2770,6 +2961,9 @@ impl WorkbenchController {
                 ShellAction::Redraw
             }
             HitTarget::SelectTklKey(idx) => {
+                if self.handle_tkl_click_parity(idx) {
+                    return ShellAction::Redraw;
+                }
                 if idx < TKL_KEYS.len() {
                     self.selected_key_index = idx;
                     let on_lighting_tab = matches!(
@@ -2945,6 +3139,7 @@ impl WorkbenchController {
             HitTarget::ToggleGameModeKey(usage) => {
                 let theme = self.theme;
                 if let Some(dev) = self.active_device_mut() {
+                    let _ = dev.parity.keyboard.toggle_game_mode_key(usage);
                     let prev = dev.panel.game_mode.clone();
                     if let Ok(next) = dev.panel.toggle_game_mode_usage(usage) {
                         if dev.backend.has_feature(FeatureId::DISABLE_KEYS_BY_USAGE)
@@ -2969,6 +3164,7 @@ impl WorkbenchController {
             HitTarget::EnableAllGameModeKeys => {
                 let theme = self.theme;
                 if let Some(dev) = self.active_device_mut() {
+                    dev.parity.keyboard.enable_all_game_mode_keys();
                     let prev = dev.panel.game_mode.clone();
                     let next = GameModeConfig::off();
                     if dev.panel.set_game_mode(next.clone()).is_ok()
@@ -3019,6 +3215,7 @@ impl WorkbenchController {
                 if let Some(&token) = swatches.get(idx) {
                     let color = RgbColor::new(token.r, token.g, token.b);
                     if let Some(dev) = self.active_device_mut() {
+                        dev.parity.keyboard.color = color;
                         if dev.panel.per_key_paint_mode && dev.panel.supports_per_key_rgb {
                             let _ = dev.panel.set_per_key_paint_color(color);
                         } else {
@@ -3087,17 +3284,25 @@ impl WorkbenchController {
             }
             HitTarget::CloseImportModal => {
                 self.import_modal = None;
+                self.expanded_import_modal = None;
                 self.import_scroll_offset = 0;
                 ShellAction::Redraw
             }
             HitTarget::BrowseImportFile => ShellAction::OpenFilePicker,
             HitTarget::ToggleImportRow(idx) => {
+                if let Some(modal) = self.expanded_import_modal.as_mut() {
+                    let _ = modal.toggle_item(idx);
+                }
                 if let Some(modal) = self.import_modal.as_mut() {
                     let _ = modal.toggle_row(idx);
                 }
                 ShellAction::Redraw
             }
             HitTarget::ExecuteImport => {
+                if self.expanded_import_modal.is_some() {
+                    self.execute_expanded_import();
+                    return ShellAction::Redraw;
+                }
                 if matches!(
                     self.import_modal.as_ref().map(|m| &m.phase),
                     Some(ImportModalPhase::NoFileFound { .. } | ImportModalPhase::Error { .. })
@@ -3193,6 +3398,7 @@ impl WorkbenchController {
                 let _ = self.check_for_updates();
                 ShellAction::Redraw
             }
+            other => self.apply_parity_hit_target(other),
         }
     }
 
@@ -3249,20 +3455,47 @@ impl WorkbenchController {
             ActiveDrag::Dpi { x, w }
             | ActiveDrag::DpiY { x, w }
             | ActiveDrag::Brightness { x, w }
-            | ActiveDrag::Sidetone { x, w } => (x, w),
+            | ActiveDrag::Sidetone { x, w }
+            | ActiveDrag::SmartShiftThreshold { x, w }
+            | ActiveDrag::MicDspGain { x, w }
+            | ActiveDrag::MicDspHighPass { x, w }
+            | ActiveDrag::MicDspNoiseGate { x, w }
+            | ActiveDrag::MicDspCompressor { x, w }
+            | ActiveDrag::MicDspDeEsser { x, w } => (x, w),
             ActiveDrag::HeadsetEqBand { .. } => return false,
         };
         let ratio = ((px - x) / w.max(1.0)).clamp(0.0, 1.0);
         match drag {
             ActiveDrag::Dpi { .. } => {
-                let min = f32::from(DpiStage::MIN_DPI);
-                let max = f32::from(DPI_SLIDER_MAX);
-                let raw = min + ratio * (max - min);
-                let stepped =
-                    ((raw / 50.0).round() as u16 * 50).clamp(DpiStage::MIN_DPI, DPI_SLIDER_MAX);
                 if let Some(dev) = self.active_device_mut() {
+                    let max_dpi = dev
+                        .parity
+                        .dpi_editor
+                        .as_ref()
+                        .map_or(DPI_SLIDER_MAX, |ed| ed.max_dpi);
+                    let min = f32::from(DpiStage::MIN_DPI);
+                    let max = f32::from(max_dpi);
+                    let raw = min + ratio * (max - min);
+                    let stepped =
+                        ((raw / 50.0).round() as u16 * 50).clamp(DpiStage::MIN_DPI, max_dpi);
                     let independent = dev.panel.independent_xy_enabled;
-                    if let Some(mut dpi) = dev.panel.dpi.clone() {
+                    if let Some(ed) = dev.parity.dpi_editor.as_mut() {
+                        let target_y = if independent {
+                            ed.current_stage().map_or(stepped, |s| s.y)
+                        } else {
+                            stepped
+                        };
+                        if ed.set_selected_stage_dpi(stepped, Some(target_y)).is_ok() {
+                            ed.config.active_stage = ed.selected_stage;
+                            let updated = ed.config.clone();
+                            if let Some(sp) = dev.parity.active_software_profile_mut() {
+                                sp.dpi = Some(updated.clone());
+                            }
+                            if !dev.panel.is_read_only {
+                                let _ = dev.panel.set_dpi(updated);
+                            }
+                        }
+                    } else if let Some(mut dpi) = dev.panel.dpi.clone() {
                         let active = dpi.active_stage;
                         if let Some(stage) = dpi.stages.iter_mut().find(|s| s.index == active) {
                             stage.x = stepped;
@@ -3270,21 +3503,44 @@ impl WorkbenchController {
                                 stage.y = stepped;
                             }
                         }
+                        if let Some(sp) = dev.parity.active_software_profile_mut() {
+                            sp.dpi = Some(dpi.clone());
+                        }
                         let _ = dev.panel.set_dpi(dpi);
                     }
                 }
             }
             ActiveDrag::DpiY { .. } => {
-                let min = f32::from(DpiStage::MIN_DPI);
-                let max = f32::from(DPI_SLIDER_MAX);
-                let raw = min + ratio * (max - min);
-                let stepped =
-                    ((raw / 50.0).round() as u16 * 50).clamp(DpiStage::MIN_DPI, DPI_SLIDER_MAX);
                 if let Some(dev) = self.active_device_mut() {
-                    if let Some(mut dpi) = dev.panel.dpi.clone() {
+                    let max_dpi = dev
+                        .parity
+                        .dpi_editor
+                        .as_ref()
+                        .map_or(DPI_SLIDER_MAX, |ed| ed.max_dpi);
+                    let min = f32::from(DpiStage::MIN_DPI);
+                    let max = f32::from(max_dpi);
+                    let raw = min + ratio * (max - min);
+                    let stepped =
+                        ((raw / 50.0).round() as u16 * 50).clamp(DpiStage::MIN_DPI, max_dpi);
+                    if let Some(ed) = dev.parity.dpi_editor.as_mut() {
+                        let current_x = ed.current_stage().map_or(stepped, |s| s.x);
+                        if ed.set_selected_stage_dpi(current_x, Some(stepped)).is_ok() {
+                            ed.config.active_stage = ed.selected_stage;
+                            let updated = ed.config.clone();
+                            if let Some(sp) = dev.parity.active_software_profile_mut() {
+                                sp.dpi = Some(updated.clone());
+                            }
+                            if !dev.panel.is_read_only {
+                                let _ = dev.panel.set_dpi(updated);
+                            }
+                        }
+                    } else if let Some(mut dpi) = dev.panel.dpi.clone() {
                         let active = dpi.active_stage;
                         if let Some(stage) = dpi.stages.iter_mut().find(|s| s.index == active) {
                             stage.y = stepped;
+                        }
+                        if let Some(sp) = dev.parity.active_software_profile_mut() {
+                            sp.dpi = Some(dpi.clone());
                         }
                         let _ = dev.panel.set_dpi(dpi);
                     }
@@ -3293,6 +3549,7 @@ impl WorkbenchController {
             ActiveDrag::Brightness { .. } => {
                 let pct = ((ratio * 20.0).round() as u8 * 5).min(100);
                 if let Some(dev) = self.active_device_mut() {
+                    dev.parity.keyboard.set_brightness(pct);
                     let prev = dev.panel.lighting.first().copied();
                     let zone_id = prev.map_or(0, |z| z.zone_id);
                     let effect = prev
@@ -3338,6 +3595,14 @@ impl WorkbenchController {
                         }
                     }
                 }
+            }
+            ActiveDrag::SmartShiftThreshold { .. }
+            | ActiveDrag::MicDspGain { .. }
+            | ActiveDrag::MicDspHighPass { .. }
+            | ActiveDrag::MicDspNoiseGate { .. }
+            | ActiveDrag::MicDspCompressor { .. }
+            | ActiveDrag::MicDspDeEsser { .. } => {
+                return self.apply_parity_drag(drag, ratio);
             }
             ActiveDrag::HeadsetEqBand { .. } => return false,
         }
@@ -3825,49 +4090,6 @@ fn build_mock_keyboard_slot(
     profile
 }
 
-fn build_mock_import_report(source_path: &str) -> ImportReport {
-    let mut report = ImportReport {
-        source_label: source_path.to_string(),
-        profiles: Vec::new(),
-        warnings: Vec::new(),
-        skipped_count: 0,
-        wal_detected: true,
-        source_bytes: 148_992,
-    };
-    report
-        .warnings
-        .push(ImportWarning::wal_sidecar(source_path.to_string()));
-    report.profiles.push(domain::ImportedProfile {
-        device_id: "g-pro-x-lightspeed".to_string(),
-        device_name: "G PRO X LIGHTSPEED".to_string(),
-        device_kind: Some(DeviceKind::Mouse),
-        source_model_id: Some("046D:C094".to_string()),
-        profile: build_mock_mouse_slot(0, "Desktop / Ranked FPS", 800, PollingRate::Hz1000),
-    });
-    report.profiles.push(domain::ImportedProfile {
-        device_id: "g-pro-x-lightspeed".to_string(),
-        device_name: "G PRO X LIGHTSPEED".to_string(),
-        device_kind: Some(DeviceKind::Mouse),
-        source_model_id: Some("046D:C094".to_string()),
-        profile: build_mock_mouse_slot(1, "Precision Sniper", 400, PollingRate::Hz2000),
-    });
-    report.profiles.push(domain::ImportedProfile {
-        device_id: "g915-x-lightspeed-tkl".to_string(),
-        device_name: "G915 X LIGHTSPEED TKL".to_string(),
-        device_kind: Some(DeviceKind::Keyboard),
-        source_model_id: Some("046D:C343".to_string()),
-        profile: build_mock_keyboard_slot(
-            0,
-            "Memory 1 · Cyan Solid",
-            LightingEffect::Static {
-                color: RgbColor::new(127, 212, 255),
-            },
-            65,
-        ),
-    });
-    report
-}
-
 fn sync_selected_slot(dev: &mut ManagedDevice, slot: u8, theme: &DesignTheme) -> bool {
     if dev.panel.is_read_only {
         return false;
@@ -4098,7 +4320,7 @@ fn build_managed_device_from_session<T: HidTransport>(
     let ro_reason = session
         .read_only_reason()
         .map(str::to_string)
-        .or_else(|| discover_err.map(|e| e.to_string()));
+        .or_else(|| discover_err.as_ref().map(ToString::to_string));
     let protocol_guard_label = if let Some(reason) = &ro_reason {
         format_fail_closed_guard(reason)
     } else if let Some(ver) = session.protocol_version() {
@@ -4169,6 +4391,69 @@ fn build_managed_device_from_session<T: HidTransport>(
     }
     let summary =
         DeviceSummaryView::from_device(&info, battery, is_read_only, theme).with_sidetone(sidetone);
+    let angle_snapping = if discover_err.is_none()
+        && session
+            .features()
+            .index_of(FeatureId::ANGLE_SNAPPING)
+            .is_some()
+    {
+        session.read_angle_snapping().ok()
+    } else {
+        None
+    };
+    let smart_shift = if discover_err.is_none()
+        && (session
+            .features()
+            .index_of(FeatureId::SMART_SHIFT_ENHANCED)
+            .is_some()
+            || session
+                .features()
+                .index_of(FeatureId::SMART_SHIFT)
+                .is_some())
+    {
+        session.read_smart_shift().ok()
+    } else {
+        None
+    };
+    let supports_m_keys = discover_err.is_none()
+        && session.features().index_of(FeatureId::MKEYS).is_some()
+        && session.read_mkey_count().map_or(true, |count| count > 0);
+    let initial_onboard_mode = if discover_err.is_none()
+        && !is_read_only
+        && session
+            .features()
+            .index_of(FeatureId::ONBOARD_PROFILES)
+            .is_some()
+    {
+        session.get_onboard_mode().ok()
+    } else {
+        None
+    };
+    let mut parity = DeviceParityState::for_device(
+        &info.id,
+        info.kind,
+        panel.dpi.as_ref(),
+        panel.supports_lod,
+        panel.lod,
+        is_read_only,
+        panel.read_only_reason.clone(),
+        false,
+    );
+    parity.advanced_sensor.angle_snapping = angle_snapping;
+    parity.advanced_sensor.smart_shift = smart_shift;
+    parity.keyboard.supports_m_keys = supports_m_keys;
+    if let Some(first) = parity.software_profiles.first_mut() {
+        first.angle_snapping = angle_snapping;
+        first.smart_shift = smart_shift;
+    }
+    if let Some(mode) = initial_onboard_mode {
+        let ui_mode = match mode {
+            OnboardMode::Host => ui::OperatingMode::Host,
+            OnboardMode::Onboard => ui::OperatingMode::Onboard,
+        };
+        let _ = parity.profile_bar.set_operating_mode(ui_mode);
+        parity.macro_builder.host_mode = ui_mode == ui::OperatingMode::Host;
+    }
 
     ManagedDevice {
         summary,
@@ -4176,6 +4461,7 @@ fn build_managed_device_from_session<T: HidTransport>(
         battery,
         protocol_guard_label,
         identity_pill,
+        parity,
         backend: wrap_backend(session),
     }
 }
@@ -4227,7 +4513,7 @@ fn extract_feature_hex(reason: &str) -> Option<&str> {
 
 fn seed_mock_auto_switch_config() -> AutoSwitchConfig {
     let mut config = AutoSwitchConfig::default();
-    if let Ok(cs2) = AppProfileRule::new(
+    if let Ok(mut cs2) = AppProfileRule::new(
         "cs2",
         "cs2.exe",
         "Counter-Strike 2",
@@ -4238,9 +4524,29 @@ fn seed_mock_auto_switch_config() -> AutoSwitchConfig {
         None,
         true,
     ) {
+        cs2.target_software_profile_id = Some("fps-competitive".to_string());
+        cs2.target_per_key_theme = Some("WASD Mint".to_string());
+        cs2.target_eq_preset = Some(HeadsetEqPreset::FpsFootsteps);
+        cs2.target_game_mode = Some(true);
         let _ = config.upsert_rule(cs2);
     }
-    if let Ok(vscode) = AppProfileRule::new(
+    if let Ok(mut obs) = AppProfileRule::new(
+        "obs",
+        "obs64.exe",
+        "OBS Studio",
+        "g-pro-x-lightspeed",
+        Some(0),
+        DpiStage::symmetric(1, 800).ok(),
+        Some(PollingRate::Hz1000),
+        None,
+        true,
+    ) {
+        obs.target_software_profile_id = Some("streaming-studio".to_string());
+        obs.target_per_key_theme = Some("Stream Amber".to_string());
+        obs.target_eq_preset = Some(HeadsetEqPreset::VoiceClarity);
+        let _ = config.upsert_rule(obs);
+    }
+    if let Ok(mut vscode) = AppProfileRule::new(
         "vscode",
         "code.exe",
         "VS Code",
@@ -4251,6 +4557,7 @@ fn seed_mock_auto_switch_config() -> AutoSwitchConfig {
         None,
         true,
     ) {
+        vscode.target_software_profile_id = Some("desktop-quiet".to_string());
         let _ = config.upsert_rule(vscode);
     }
     config
@@ -4430,10 +4737,17 @@ fn restore_device_baseline(
     }
 }
 
-fn now_epoch_secs() -> u64 {
+pub(crate) fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+pub(crate) fn format_utc_hhmm(epoch_secs: u64) -> String {
+    let day_secs = epoch_secs % 86_400;
+    let hour = day_secs / 3_600;
+    let minute = (day_secs % 3_600) / 60;
+    format!("{hour:02}:{minute:02}")
 }
 
 #[cfg(test)]
