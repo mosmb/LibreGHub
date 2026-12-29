@@ -81,7 +81,7 @@ All screenshots below were rendered directly from LibreGHub `v0.7.0` (Nocturne U
 - **Mice.** Onboard memory profiles (1-click backup restore and portable JSON export/import), DPI stages, independent X/Y DPI and lift-off distance (`0x2202`), polling rates up to 8 kHz (`0x8060`/`0x8061`), button remapping (`0x1B04`), and inline macro steps written to `macro_format_id == 1` sectors (`0x8100`) with pre-write backups.
 - **Keyboards.** LIGHTSYNC zones (`0x8070`/`0x8071`), RAM-only per-key RGB (`0x8081`) with interactive TKL Paint Keys mode and saved custom themes (`per_key_themes.json`), Game Mode key blocking (`0x4521`/`0x4522`), and Fn-key inversion (`0x40A0`/`0x40A2`/`0x40A3`).
 - **Headsets.** Hardware EQ (`0x8310`) with dynamic 5-band and 10-band sliders and Flat, Bass, FPS, and Voice presets, sidetone (`0x8300`), and auto-power-off (`0x1F20` v2+ with fail-closed zero-TX protection on v1).
-- **Nocturne desktop UI and system tray.** Collapsible icon rail, Quick Find (`/` or `Ctrl+K`), per-app auto-switch rules, multi-device Sync All Lighting, low-battery alerts (`OFF`, `10%`, `15%`, `20%`), collapsed Hardware Diagnostics drawer with anonymized bug report export, optional manual update check (`Check Now`), Start at Login, USB hot-plug rescan, and a System Tray popover.
+- **Nocturne desktop UI and system tray.** Collapsible icon rail, Quick Find (`/` or `Ctrl+K`), per-app auto-switch rules, multi-device Sync All Lighting, low-battery alerts (`Off`, `10%`, `15%`, `20%`), collapsed Hardware Diagnostics drawer with anonymized bug report export, optional manual update check (`Check Now`), Start at Login, USB hot-plug rescan, and a System Tray popover.
 - **Read-only G HUB migration.** Local SQLite B-tree parser that imports compatible profiles from Logitech G HUB `settings.db` without modifying the original database.
 - **Scriptable CLI and headless daemon.** `libreghub-cli` covers 24 commands with `--json` output and `--mock` mode. `libreghub --daemon` runs auto-switch, debounced USB hot-plug polling, and battery alerts without a GUI window, and exports a systemd user unit on Linux.
 
@@ -288,7 +288,7 @@ Captured with [`scripts/bench-windows.ps1`](scripts/bench-windows.ps1) (`-BinDir
 Logitech G HUB memory sums all running `lghub*` and `logi_lamparray*` processes (4 processes), so the same total appears against both LibreGHub idle rows.
 
 <details>
-<summary>macOS ARM64, Linux aarch64, release binary sizes, and reproduction commands (`v0.6.0`)</summary>
+<summary>macOS ARM64, Linux aarch64, release binary sizes, and reproduction commands (v0.6.0)</summary>
 
 Captured with [`scripts/bench.sh`](scripts/bench.sh) (`--runs 5 --idle-secs 1`, `--mock` mode, `0` errors) on `v0.6.0` release binaries.
 
