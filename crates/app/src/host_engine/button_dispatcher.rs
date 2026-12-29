@@ -114,7 +114,7 @@ impl ButtonDispatcher {
 
     /// Switches the active [`SoftwareProfile`], cleanly releasing any held controls or shifts.
     pub fn set_profile(&mut self, profile: Option<SoftwareProfile>) -> Vec<DispatchEvent> {
-        let mut events = self.release_all();
+        let events = self.release_all();
         self.active_dpi_stage = profile
             .as_ref()
             .and_then(|p| p.dpi.as_ref())
@@ -123,7 +123,6 @@ impl ButtonDispatcher {
         self.profile = profile;
         self.last_diverted_buttons.clear();
         self.last_gkey_mask = 0;
-        let _ = &mut events;
         events
     }
 
@@ -157,8 +156,7 @@ impl ButtonDispatcher {
         let action = self
             .resolve_action(control_id)
             .unwrap_or(AssignmentAction::Default);
-        self.active_press_actions
-            .insert(control_id, action.clone());
+        self.active_press_actions.insert(control_id, action.clone());
         self.apply_press(control_id, action)
     }
 

@@ -7,9 +7,8 @@ use app::{
 };
 use domain::{
     AppProfileRule, AssignmentAction, AssignmentBinding, AutoSwitchConfig, DpiConfig, DpiStage,
-    ExtendedLightingEffect, MacroPlaybackMode, MacroStep, PollingRate, RgbColor,
-    SmartShiftConfig, SmartShiftMode, SoftwareMacro, SoftwareProfile, WaveDirection,
-    ZoneLightingConfig,
+    ExtendedLightingEffect, MacroPlaybackMode, MacroStep, PollingRate, RgbColor, SmartShiftConfig,
+    SmartShiftMode, SoftwareMacro, SoftwareProfile, WaveDirection, ZoneLightingConfig,
 };
 use hidpp::{DeviceSession, HidppPacket, MockTransport, ReportId};
 
@@ -31,16 +30,24 @@ fn mouse_profile_with_layers() -> SoftwareProfile {
     profile.smart_shift = Some(SmartShiftConfig::new(SmartShiftMode::FreeSpin, 22).unwrap());
     profile.polling_rate = Some(PollingRate::Hz2000);
     profile.primary_assignments = vec![
-        AssignmentBinding::new(0x0053, AssignmentAction::Keystroke { modifiers: 0, usage: 0x04 }).unwrap(),
+        AssignmentBinding::new(
+            0x0053,
+            AssignmentAction::Keystroke {
+                modifiers: 0,
+                usage: 0x04,
+            },
+        )
+        .unwrap(),
         AssignmentBinding::new(0x0056, AssignmentAction::GShift).unwrap(),
         AssignmentBinding::new(0x00FD, AssignmentAction::DpiShift).unwrap(),
-        AssignmentBinding::new(GKEY_VIRTUAL_CID_BASE | 1, AssignmentAction::MacroRef("m1".into())).unwrap(),
+        AssignmentBinding::new(
+            GKEY_VIRTUAL_CID_BASE | 1,
+            AssignmentAction::MacroRef("m1".into()),
+        )
+        .unwrap(),
     ];
-    profile.gshift_assignments = vec![AssignmentBinding::new(
-        0x0053,
-        AssignmentAction::MediaControl(0x00E9),
-    )
-    .unwrap()];
+    profile.gshift_assignments =
+        vec![AssignmentBinding::new(0x0053, AssignmentAction::MediaControl(0x00E9)).unwrap()];
     profile
 }
 
@@ -50,8 +57,6 @@ fn button_dispatcher_gshift_and_dpi_shift_never_stick_keys() {
     dispatcher.set_profile(Some(mouse_profile_with_layers()));
     assert_eq!(dispatcher.active_dpi_stage(), Some(1));
 
-    // Hold G-Shift, press Back (resolves to MediaControl on G-Shift layer), release G-Shift FIRST,
-    // then release Back -> must emit MediaControl release (NOT Keystroke release!).
     assert_eq!(
         dispatcher.handle_control_event(0x0056, true),
         vec![DispatchEvent::LayerChanged {
@@ -79,7 +84,6 @@ fn button_dispatcher_gshift_and_dpi_shift_never_stick_keys() {
         }]
     );
 
-    // DPI Shift hold switches to stage 0, release restores stage 1.
     assert_eq!(
         dispatcher.handle_control_event(0x00FD, true),
         vec![DispatchEvent::DpiStageChange { stage_index: 0 }]
@@ -91,7 +95,6 @@ fn button_dispatcher_gshift_and_dpi_shift_never_stick_keys() {
     );
     assert_eq!(dispatcher.active_dpi_stage(), Some(1));
 
-    // Diverted 0x1B04 packet diff + 0x8010 G-key packet diff.
     let btn_pkt = HidppPacket::new(
         ReportId::Long,
         0x01,
@@ -123,7 +126,6 @@ fn button_dispatcher_gshift_and_dpi_shift_never_stick_keys() {
 fn macro_scheduler_supports_all_four_playback_modes_with_clean_cancel() {
     let mut sched = MacroScheduler::new();
 
-    // 1. NoRepeat
     let once = SoftwareMacro::new(
         "once",
         "Once",
@@ -141,7 +143,6 @@ fn macro_scheduler_supports_all_four_playback_modes_with_clean_cancel() {
     assert_eq!(sched.poll(20).len(), 1);
     assert_eq!(sched.active_count(), 0);
 
-    // 2. RepeatWhileHolding
     let hold = SoftwareMacro::new(
         "hold",
         "Hold",
@@ -156,7 +157,6 @@ fn macro_scheduler_supports_all_four_playback_modes_with_clean_cancel() {
     sched.trigger_release("hold", 160);
     assert!(sched.poll(300).is_empty());
 
-    // 3. Toggle
     let toggle = SoftwareMacro::new(
         "tog",
         "Toggle",
@@ -172,7 +172,6 @@ fn macro_scheduler_supports_all_four_playback_modes_with_clean_cancel() {
     assert!(sched.trigger_press(&toggle, 45));
     assert_eq!(sched.active_count(), 0);
 
-    // 4. Sequence { press, while_held, release }
     let seq = SoftwareMacro::new(
         "seq",
         "Sequence",
@@ -210,7 +209,10 @@ fn dynamic_lightsync_rate_limits_and_skips_unchanged_frames() {
         }
     }
     let zones = ScreenSampler::sample_zones(&rgba, 4, 2, 2);
-    assert_eq!(zones, vec![RgbColor::new(255, 0, 0), RgbColor::new(0, 0, 255)]);
+    assert_eq!(
+        zones,
+        vec![RgbColor::new(255, 0, 0), RgbColor::new(0, 0, 255)]
+    );
 
     let audio = AudioVisualizer::render_bands(
         &[0.0, f32::NAN, 1.5],
@@ -228,8 +230,12 @@ fn dynamic_lightsync_rate_limits_and_skips_unchanged_frames() {
 
     let mut limiter = FrameRateLimiter::default();
     assert!(limiter.filter_frame("kb", 0, zones.clone()).is_some());
-    assert!(limiter.filter_frame("kb", MIN_FRAME_INTERVAL_MS - 1, zones.clone()).is_none());
-    assert!(limiter.filter_frame("kb", MIN_FRAME_INTERVAL_MS + 10, zones).is_none());
+    assert!(limiter
+        .filter_frame("kb", MIN_FRAME_INTERVAL_MS - 1, zones.clone())
+        .is_none());
+    assert!(limiter
+        .filter_frame("kb", MIN_FRAME_INTERVAL_MS + 10, zones)
+        .is_none());
     assert!(limiter
         .filter_frame("kb", MIN_FRAME_INTERVAL_MS + 10, audio)
         .is_some());
@@ -267,9 +273,8 @@ fn software_profile_applier_and_auto_switcher_skip_read_only_with_zero_tx() {
     let mut default_mouse = SoftwareProfile::new("desk", "g-pro-x-lightspeed", "Desktop").unwrap();
     default_mouse.is_persistent_default = true;
     default_mouse.angle_snapping = Some(false);
-    default_mouse.dpi = Some(
-        DpiConfig::new(0, vec![DpiStage::symmetric(0, 1200).unwrap()]).unwrap(),
-    );
+    default_mouse.dpi =
+        Some(DpiConfig::new(0, vec![DpiStage::symmetric(0, 1200).unwrap()]).unwrap());
 
     let rule = AppProfileRule::for_software_profile(
         "r-cs2",
@@ -290,14 +295,18 @@ fn software_profile_applier_and_auto_switcher_skip_read_only_with_zero_tx() {
         Vec::new(),
     );
     let mut sessions = vec![("g-pro-x-lightspeed".to_string(), mouse)];
-    let entered = switcher.evaluate_and_apply(Some("cs2.exe"), &mut sessions).unwrap();
+    let entered = switcher
+        .evaluate_and_apply(Some("cs2.exe"), &mut sessions)
+        .unwrap();
     assert_eq!(entered.len(), 1);
     assert!(entered[0].1.dpi_applied);
     assert!(entered[0].1.angle_snapping_applied);
     assert!(entered[0].1.smart_shift_applied);
     assert!(sessions[0].1.read_angle_snapping().unwrap());
 
-    let exited = switcher.evaluate_and_apply(Some("notepad.exe"), &mut sessions).unwrap();
+    let exited = switcher
+        .evaluate_and_apply(Some("notepad.exe"), &mut sessions)
+        .unwrap();
     assert_eq!(exited.len(), 1);
     assert!(!sessions[0].1.read_angle_snapping().unwrap());
 }
