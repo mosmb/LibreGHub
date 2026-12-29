@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/language-Rust-orange.svg)](Cargo.toml)
 [![Platforms: Windows | macOS | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-0078D4.svg)](#installation)
-[![Release: v0.7.0](https://img.shields.io/badge/release-v0.7.0%20%28Pre--V1%29-yellow.svg)](https://github.com/mosmb/LibreGHub/releases)
+[![Release: v1.0.0](https://img.shields.io/badge/release-v1.0.0-brightgreen.svg)](https://github.com/mosmb/LibreGHub/releases)
 [![Telemetry: Zero](https://img.shields.io/badge/telemetry-zero-2ea44f.svg)](#hardware-safety)
 
 [Features](#features) · [Screenshots](#screenshots) · [Installation](#installation) · [CLI](#cli-and-daemon) · [Supported Hardware](#supported-hardware) · [Hardware Safety](#hardware-safety) · [Benchmarks](#benchmarks)
@@ -27,8 +27,8 @@ Logitech G users often want direct hardware control without running a multi-proc
 | Attribute | LibreGHub | Logitech G HUB |
 | --- | --- | --- |
 | Implementation | Native Rust, zero external crates | Web-based desktop suite |
-| Idle memory (`--mock`) | ~15 MiB GUI, ~1.5 to 8 MiB daemon | ~281 MiB across 4 processes |
-| Install size (Windows) | 13.4 MiB (3 binaries) | 648.14 MiB |
+| Idle memory (`--mock`) | ~1.97 MiB `phys_footprint` (`7.42 MiB` RSS) daemon | ~281 MiB across 4 processes |
+| Install size (Windows) | **4.65 MiB** (3 binaries, zero extra DLLs) | 648.14 MiB |
 | Account and cloud sync | None | Optional account, cloud sync included |
 | Telemetry | Zero by design | Included with opt-out settings |
 | Background services | Single app, optional tray, or headless `--daemon` | Multiple background services and updaters |
@@ -37,35 +37,47 @@ Logitech G users often want direct hardware control without running a multi-proc
 | G HUB profile import | Read-only `settings.db` import | Native |
 | License | MIT | Proprietary |
 
-See [Benchmarks](#benchmarks) for exact `v0.6.0` Windows 11, macOS, and Linux measurements and reproduction commands.
+See [Benchmarks](#benchmarks) for exact `v1.0.0` macOS ARM64 measurements, Windows release binary sizes, and reproduction commands.
 
 ## Screenshots
 
-All screenshots below were rendered directly from LibreGHub `v0.7.0` (Nocturne UI) via `libreghub --render-preview`.
+All screenshots below were rendered directly from LibreGHub `v1.0.0` (Nocturne UI · Inline Strip) via `libreghub --render-preview`.
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/mouse-sensitivity.png" alt="Mouse Studio showing onboard DPI stages, polling rate selector up to 8 kHz, collapsible Advanced Sensor controls, and the floating Save to Device bar" width="100%">
+      <img src="docs/screenshots/mouse-sensitivity.png" alt="Mouse Studio showing the Inline Strip profile and Host/Onboard mode bar, battery hours remaining, multi-stage DPI editor with Default and DPI Shift markers, polling rates up to 8 kHz, and collapsible Advanced Sensor & Scroll" width="100%">
       <br>
-      <strong>Mouse Studio.</strong> Onboard DPI stages, polling rates up to 8 kHz, collapsible Advanced Sensor (independent X/Y and lift-off distance), and a floating Save to Device bar with auto-backup.
+      <strong>Mouse Studio · Sensitivity.</strong> Profile &amp; Host/Onboard Inline Strip, battery hours remaining, 1–5 DPI stages with Default and DPI Shift tags, polling rates up to 8 kHz, and collapsible Advanced Sensor &amp; Scroll (Angle Snapping, SmartShift, Independent X/Y, LOD).
     </td>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/keyboard-lighting.png" alt="Keyboard Studio showing the interactive TKL per-key RGB layout, color swatches, brightness slider, and quick key zone presets" width="100%">
+      <img src="docs/screenshots/mouse-assignments.png" alt="Mouse Studio showing Primary and G-Shift layer switch, interactive mouse schematic, System action category, and 4-Mode Macro Builder with 3-lane Sequence editor" width="100%">
       <br>
-      <strong>Keyboard Studio.</strong> Interactive TKL per-key RGB preview, Paint Keys mode, human-readable color presets, brightness slider, quick key zones (FPS, MOBA, Arrows and Modifiers), and saved themes.
+      <strong>Mouse Studio · Assignments &amp; Macros.</strong> Primary / G-Shift layer switch, 6 action categories including System, and a 4-Mode Macro Builder (No Repeat, While Held, Toggle, and 3-lane Sequence).
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/headset-eq.png" alt="Headset Studio showing the Acoustic Monitor, sidetone slider, and 5-band hardware EQ sliders with Flat, Bass, FPS, and Voice presets" width="100%">
+      <img src="docs/screenshots/keyboard-lighting.png" alt="Keyboard Studio showing 9-effect LIGHTSYNC selector, Wave direction, ANSI/ISO/AZERTY/QWERTZ toggle, Per-Zone Target, Inactivity Dim Timer, and Quick Key Zones" width="100%">
       <br>
-      <strong>Headset Studio.</strong> Acoustic Monitor, sidetone slider, Auto Sleep status, and 5-band hardware EQ (dynamically adapts to 10-band headsets) with Flat, Bass, FPS, and Voice presets.
+      <strong>Keyboard Studio.</strong> 9-effect LIGHTSYNC preview, synced ANSI/ISO/AZERTY/QWERTZ keycap legends, Paint Keys mode, Per-Zone Target, Inactivity Dim timer, Quick Key Zones, and Custom Game Mode Picker with M1–M3 banks.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/automation.png" alt="Automation view showing Automatic Profile Switching rules for games and apps plus Sync All Lighting controls" width="100%">
+      <img src="docs/screenshots/headset-eq.png" alt="Headset Studio showing Acoustic Monitor, sidetone slider, 5-band hardware EQ, and collapsible Mic & Voice DSP with Open Audio Bridge export" width="100%">
       <br>
-      <strong>Automation.</strong> Per-game and per-app profile switching rules and one-click Sync All Lighting across every writable RGB peripheral.
+      <strong>Headset Studio.</strong> Acoustic Monitor, sidetone, dynamic 5/10-band hardware EQ, and collapsible Mic &amp; Voice DSP (5 presets, 5 sliders) with 1-click export to Equalizer APO, PipeWire, or CoreAudio (zero kernel drivers).
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/automation.png" alt="Automation view showing Automatic Profile Switching, OSD toggle, full-payload rules, and Sync All Lighting" width="100%">
+      <br>
+      <strong>Automation.</strong> Full-payload app-switching rules (Software Profile, Per-Key RGB theme, Headset EQ, Game Mode), inline rule editor, OSD switch notification toggle, and Sync All Lighting.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/ghub-import.png" alt="Expanded G HUB settings.db Import modal with 5 summary tiles, category filter pills, and selectable asset checklist" width="100%">
+      <br>
+      <strong>Expanded G HUB Import.</strong> Read-only local migration across 5 categories (Profiles, Macros, Per-Key RGB, Headset EQ, App Rules) with category filter pills and zero flash writes until you sync.
     </td>
   </tr>
 </table>
@@ -78,16 +90,17 @@ All screenshots below were rendered directly from LibreGHub `v0.7.0` (Nocturne U
 
 ## Features
 
-- **Mice.** Onboard memory profiles (1-click backup restore and portable JSON export/import), DPI stages, independent X/Y DPI and lift-off distance (`0x2202`), polling rates up to 8 kHz (`0x8060`/`0x8061`), button remapping (`0x1B04`), and inline macro steps written to `macro_format_id == 1` sectors (`0x8100`) with pre-write backups.
-- **Keyboards.** LIGHTSYNC zones (`0x8070`/`0x8071`), RAM-only per-key RGB (`0x8081`) with interactive TKL Paint Keys mode and saved custom themes (`per_key_themes.json`), Game Mode key blocking (`0x4521`/`0x4522`), and Fn-key inversion (`0x40A0`/`0x40A2`/`0x40A3`).
-- **Headsets.** Hardware EQ (`0x8310`) with dynamic 5-band and 10-band sliders and Flat, Bass, FPS, and Voice presets, sidetone (`0x8300`), and auto-power-off (`0x1F20` v2+ with fail-closed zero-TX protection on v1).
-- **Nocturne desktop UI and system tray.** Collapsible icon rail, Quick Find (`/` or `Ctrl+K`), per-app auto-switch rules, multi-device Sync All Lighting, low-battery alerts (`Off`, `10%`, `15%`, `20%`), collapsed Hardware Diagnostics drawer with anonymized bug report export, optional manual update check (`Check Now`), Start at Login, USB hot-plug rescan, and a System Tray popover.
-- **Read-only G HUB migration.** Local SQLite B-tree parser that imports compatible profiles from Logitech G HUB `settings.db` without modifying the original database.
+- **Nocturne `Inline Strip` profiles & modes.** Unlimited local Software Profiles (`+ New`, `Duplicate`, `★ Persistent Default`, `Delete`), 1-click `Host Mode | Onboard Mode` toggle, `Sync to Onboard` with verified pre-write backup & rollback, and `Zero-Brick Guard` amber read-only flash protection (keeping `Host Mode` 100% writable with zero flash writes).
+- **Mice.** Multi-stage DPI editor (`1..=5` stages, `Default` and `DPI Shift` markers), independent X/Y DPI and lift-off distance (`0x2202`), Angle Snapping (`0x2230`), SmartShift scroll (`0x2110`/`0x2111` Ratchet/Free-Spin + threshold `1..=255`), polling rates up to 8 kHz (`0x8060`/`0x8061`), `Primary | G-Shift` assignment layers with `System` category, and `4-Mode Macro Builder` (`No Repeat`, `While Held`, `Toggle`, 3-lane `Sequence`).
+- **Keyboards.** Extended 9-effect LIGHTSYNC (`Static`, `Breathing`, `Cycle`, `Wave` + direction, `Starlight`, `Ripple`, `Screen Sampler`, `Audio Visualizer`, `Off`), Per-Zone Target, Inactivity Dim timer, RAM-only per-key RGB (`0x8081`) with Paint Keys and saved custom themes, synced `ANSI | ISO | AZERTY | QWERTZ` TKL legends, `M1 | M2 | M3` macro banks (`0x8020`), visual `Custom Game Mode Picker` (`0x4521`/`0x4522`), and Fn-key inversion (`0x40A0`/`0x40A2`/`0x40A3`).
+- **Headsets.** Dynamic 5-band and 10-band hardware EQ (`0x8310`), sidetone (`0x8300`), auto-power-off (`0x1F20` v2+), and collapsible `Mic & Voice DSP` (5 presets, 5 validated sliders) with 1-click atomic export to Equalizer APO, PipeWire, or CoreAudio (zero kernel audio drivers).
+- **Automation, diagnostics & tray.** Full-payload app-switching rules with inline editor, OSD switch notification toggle, multi-device Sync All Lighting, Quick Find (`/` or `Ctrl+K`), low-battery hours-remaining badge & alerts, collapsed Hardware Diagnostics drawer with anonymized bug report export, manual opt-in update check, Start at Login, USB hot-plug rescan, and a System Tray popover.
+- **Expanded read-only G HUB migration.** Local SQLite B-tree parser importing Profiles, 4-mode Macros, Per-Key RGB layouts, Headset EQ / Mic DSP presets, and App Rules from Logitech G HUB `settings.db` without modifying the original database.
 - **Scriptable CLI and headless daemon.** `libreghub-cli` covers 24 commands with `--json` output and `--mock` mode. `libreghub --daemon` runs auto-switch, debounced USB hot-plug polling, and battery alerts without a GUI window, and exports a systemd user unit on Linux.
 
 ## Installation
 
-Download prebuilt `v0.7.0` binaries and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mosmb/LibreGHub/releases).
+Download prebuilt `v1.0.0` binaries and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mosmb/LibreGHub/releases).
 
 To try the UI or CLI immediately without attached Logitech G hardware, pass `--mock`:
 
@@ -108,7 +121,7 @@ Download the release `.exe` binaries (`libreghub.exe`, `libreghub-cli.exe`, `lib
 
 ### macOS (Apple Silicon)
 
-Assemble or download `LibreGHub-0.7.0-macos-arm64.dmg` from Releases, or install with the Homebrew formula at `packaging/homebrew/libreghub.rb`.
+Assemble or download `LibreGHub-1.0.0-macos-arm64.dmg` from Releases, or install with the Homebrew formula at `packaging/homebrew/libreghub.rb`.
 
 Grant **Input Monitoring** permission to LibreGHub (or your terminal when running `libreghub-cli` or `libreghub-probe`) under **System Settings > Privacy & Security > Input Monitoring** so `IOKit` can open HID++ vendor interfaces. **Start at Login** manages `~/Library/LaunchAgents/io.libreghub.app.plist`.
 
@@ -132,17 +145,17 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 <details>
 <summary>All packaging manifests and local packager scripts</summary>
 
-Manifests and installers under `packaging/` target `v0.7.0` and pin to `v0.7.0` release `SHA256SUMS.txt`.
+Manifests and installers under `packaging/` target `v1.0.0` and pin to `v1.0.0` release `SHA256SUMS.txt`.
 
 | Platform | Method | Command or artifact |
 | --- | --- | --- |
 | Windows | Winget manifest | `packaging/winget/mosmb.LibreGHub.yaml` (`portable`, x64) |
 | Windows | Scoop manifest | `packaging/scoop/libreghub.json` (`libreghub`, `libreghub-cli`, `libreghub-probe`) |
 | Windows | PowerShell (no admin) | `./packaging/windows/install.ps1` (`-LocalDir <dir>`, `-CreateShortcut`, `-Uninstall`) |
-| macOS | `.app` and `.dmg` | `./scripts/package-macos-app.sh <bin-dir> <out-dir> 0.7.0` |
+| macOS | `.app` and `.dmg` | `./scripts/package-macos-app.sh <bin-dir> <out-dir> 1.0.0` |
 | macOS / Linux | Homebrew formula | `packaging/homebrew/libreghub.rb` (macOS ARM64, Linux `x86_64` and `aarch64`) |
-| Linux | Debian `.deb` | `./scripts/package-linux-deb.sh <bin-dir> amd64 <out-dir> 0.7.0` (includes udev rules and `.desktop`) |
-| Linux | AppDir | `./scripts/package-linux-appdir.sh <bin-dir> <out-dir> 0.7.0` (ready for `appimagetool`) |
+| Linux | Debian `.deb` | `./scripts/package-linux-deb.sh <bin-dir> amd64 <out-dir> 1.0.0` (includes udev rules and `.desktop`) |
+| Linux | AppDir | `./scripts/package-linux-appdir.sh <bin-dir> <out-dir> 1.0.0` (ready for `appimagetool`) |
 | Linux | Shell script | `./packaging/linux/install.sh` (`--local-dir <dir>`, `--with-systemd`, `--uninstall`) |
 
 </details>
@@ -207,7 +220,7 @@ libreghub-cli check-update --mock --json
 
 LibreGHub catalogs **26 verified Logitech G models**: **14 mice**, **7 keyboards**, and **5 headsets**, plus **9 shared LIGHTSPEED receivers** (`0xC539`, `0xC53A`, `0xC53D`, `0xC53F`, `0xC541`, `0xC545`, `0xC547`, `0xC54B`, `0xC54D`). Uncataloged receivers such as Unifying (`0xC52B`) and Bolt (`0xC548`) stay fail-closed read-only.
 
-USB PIDs, receiver PIDs, and WPIDs match `libratbag`, `Solaar`, `OpenRGB`, and `HeadsetControl`. Protocol exchanges are validated against official HID++ 2.0 specifications and raw-wire virtual bus simulation (`21/21` scenarios); physical USB verification across OSes is ongoing.
+USB PIDs, receiver PIDs, and WPIDs match `libratbag`, `Solaar`, `OpenRGB`, and `HeadsetControl`. Protocol exchanges are validated against official HID++ 2.0 specifications and raw-wire virtual bus simulation (`34/34` scenarios); physical USB verification across OSes is ongoing.
 
 <details>
 <summary>View all 26 supported models (PIDs, WPIDs, and receivers)</summary>
@@ -288,31 +301,27 @@ Captured with [`scripts/bench-windows.ps1`](scripts/bench-windows.ps1) (`-BinDir
 Logitech G HUB memory sums all running `lghub*` and `logi_lamparray*` processes (4 processes), so the same total appears against both LibreGHub idle rows.
 
 <details>
-<summary>macOS ARM64, Linux aarch64, release binary sizes, and reproduction commands (v0.6.0)</summary>
+<summary>macOS ARM64 benchmarks, release binary sizes, and reproduction commands (v1.0.0)</summary>
 
-Captured with [`scripts/bench.sh`](scripts/bench.sh) (`--runs 5 --idle-secs 1`, `--mock` mode, `0` errors) on `v0.6.0` release binaries.
+Captured with [`scripts/bench.sh`](scripts/bench.sh) (`--runs 5 --idle-secs 1`, `--mock` mode, `0` errors) on `v1.0.0` release binaries (`Apple M1 Pro`, 10 cores, kernel `27.2.0`, load `[1.75, 1.93, 1.96]`).
 
-#### Runtime measurements (macOS ARM64 and Linux `aarch64`)
+#### Runtime measurements (macOS ARM64)
 
-| Metric | macOS `arm64` (`Apple M1 Pro`, Darwin `27.2.0`) | Linux `aarch64` (`musl` static, kernel `7.2.12`) | Notes |
-| --- | --- | --- | --- |
-| Idle `--daemon` memory (1 s) | **1.94 MiB `phys_footprint`** (`7.44 MiB` RSS) | **1.44 MiB `VmRSS`** (`1.44 MiB` `VmHWM`) | `1` thread, `0.0%` CPU |
-| CLI `list --json` latency | **5.73 ms** median (`5.47` to `5.85 ms`) | **0.44 ms** median (`0.41` to `1.03 ms`) | `5` runs, `0` errors, `3` devices, `1.92 MiB` macOS peak footprint |
-| `probe --self-test --json` | **9.46 ms** median (`9.21` to `11.42 ms`) | **4.25 ms** median (`4.18` to `4.82 ms`) | `5` runs, `0` errors, `21/21` scenarios, `1,513` frames, `315` checks |
-| `--render-preview` (7 PNGs) | **208.16 ms** median (`204.72` to `212.00 ms`) | **202.12 ms** median (`201.23` to `218.20 ms`) | `5` runs, `0` errors, `19.73 MiB` total output |
+| Metric | Value | Details |
+| --- | --- | --- |
+| Idle `--daemon` memory (1 s) | **1.97 MiB `phys_footprint`** (`7.42 MiB` RSS) | `1` thread, `0.6%` CPU (`~142x` lower than G HUB ~281 MiB) |
+| CLI `list --json` latency | **5.04 ms** median | min `5.01 ms`, max `5.10 ms` (`5` runs, `0` errors, `3` devices, `1.98 MiB` peak footprint) |
+| `probe --self-test` latency | **16.06 ms** median | min `12.14 ms`, max `209.71 ms` (`5` runs, `0` errors, `34/34` scenarios, `2,299` frames) |
+| `--render-preview` (15 PNGs) | **53.58 ms** median (**3.57 ms/frame**) | min `50.67 ms`, max `56.18 ms` (`5` runs, `0` errors, `63.24 MiB` total output) |
 
-macOS CLI and `self-test` medians sit about 5 ms higher than static Linux `musl` because of per-process dynamic loader (`dyld`) and code-signature startup cost. Subtracting that fixed spawn cost yields about 4 ms of protocol work on both platforms. On macOS, `phys_footprint` (`footprint` / Activity Monitor) excludes shared `dyld` cache pages included in `ps` RSS.
+#### Release binary sizes (`v1.0.0`)
 
-Run context: macOS host load average `[2.51, 3.47, 4.07]` (10 cores); Linux container load average `[0.14, 0.13, 0.12]` (10 cores). Physical USB hardware latencies (`--live`) have not been benchmarked yet.
+| Target | `libreghub` | `libreghub-cli` | `libreghub-probe` | Combined total | vs G HUB (`648.14 MiB`) |
+| --- | --- | --- | --- | --- | --- |
+| macOS `arm64` | `1.29 MiB` (`1,353,456` B) | `0.99 MiB` (`1,036,336` B) | `1.75 MiB` (`1,831,200` B) | **`4.03 MiB`** (`4,220,992` B) | **`161.0x` smaller** |
+| Windows `x86_64` (zero extra MinGW DLLs) | `1.50 MiB` (`1,570,816` B) | `1.12 MiB` (`1,169,920` B) | `2.03 MiB` (`2,130,432` B) | **`4.65 MiB`** (`4,871,168` B) | **`139.5x` smaller** |
 
-#### Release binary sizes (`v0.6.0`)
-
-| Target | `libreghub` | `libreghub-cli` | `libreghub-probe` | Combined total |
-| --- | --- | --- | --- | --- |
-| macOS `arm64` | `2.04 MiB` (`2,136,432` B) | `1.69 MiB` (`1,771,232` B) | `2.84 MiB` (`2,981,216` B) | `6.57 MiB` |
-| Linux `aarch64` (`musl` static) | `2.55 MiB` (`2,671,048` B) | `2.18 MiB` (`2,282,064` B) | `3.34 MiB` (`3,498,136` B) | `8.06 MiB` |
-| Linux `x86_64` (`musl` static) | `2.66 MiB` (`2,784,832` B) | `2.27 MiB` (`2,376,088` B) | `3.59 MiB` (`3,765,384` B) | `8.51 MiB` |
-| Windows `x86_64` (zero extra MinGW DLLs) | `4.29 MiB` (`4,499,527` B) | `4.67 MiB` (`4,900,734` B) | `4.44 MiB` (`4,651,473` B) | `13.40 MiB` |
+Physical USB hardware latencies (`--live`) have not been benchmarked yet.
 
 #### Reproduce benchmarks
 
@@ -380,7 +389,7 @@ LibreGHub uses no GitHub Actions or paid CI minutes. Run all checks locally with
 ./scripts/pr-check.sh
 ```
 
-`scripts/pr-check.sh` checks required files, confirms `.github/workflows` does not exist, validates issue templates, packaging manifests, and benchmark scripts, verifies internal markdown links, enforces crate boundaries, thin `lib.rs`/`mod.rs` roots, the 5-file `unsafe` allow-list, and DFU static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (host, Windows, and Linux `musl`), `cargo test --workspace`, `libreghub-probe --self-test` (`21/21` virtual HID bus scenarios), and `libreghub-cli` smoke checks.
+`scripts/pr-check.sh` checks required files, confirms `.github/workflows` does not exist, validates issue templates, packaging manifests, and benchmark scripts, verifies internal markdown links, enforces crate boundaries, thin `lib.rs`/`mod.rs` roots, the 5-file `unsafe` allow-list, and DFU static guards, and runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` (host, Windows, and Linux `musl`), `cargo test --workspace`, `libreghub-probe --self-test` (`34/34` virtual HID bus scenarios), and `libreghub-cli` smoke checks.
 
 To run the raw-wire self-test directly:
 
@@ -391,9 +400,9 @@ cargo run --quiet --bin libreghub-probe -- --self-test --json
 
 ## Project status and scope
 
-LibreGHub is Pre-V1 (`v0.7.0`) and under active development. Protocol codecs, CLI actions, and Nocturne UI flows are verified against raw-wire HID++ 2.0 virtual hardware tests (`21/21` scenarios); physical USB hardware verification across Windows, macOS, and Linux is ongoing.
+LibreGHub `v1.0.0` delivers full safe G HUB feature parity across mice, keyboards, headsets, automation, and read-only `settings.db` migration. Protocol codecs, CLI actions, and Nocturne UI flows are verified against raw-wire HID++ 2.0 virtual hardware tests (`34/34` scenarios); physical USB hardware validation across Windows, macOS, and Linux remains ongoing.
 
-- **Deferred to V2+.** Software APO mic FX and Blue VO!CE (requires a signed Windows APO driver or Equalizer APO bridge), and additional peripheral classes after V1 ships.
+- **Zero kernel audio drivers.** Mic & Voice DSP exports validated local configs for Equalizer APO (Windows), PipeWire (Linux), and CoreAudio AudioUnits (macOS) rather than shipping a signed kernel driver.
 - **Permanently out of scope.** Firmware updates and DFU flashing, cloud accounts and telemetry, proprietary DTS Headphone:X 2.0 codecs, and racing wheels (G29, G923 force feedback).
 
 ## Contributing

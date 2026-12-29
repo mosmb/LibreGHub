@@ -9,9 +9,9 @@
     <key>CFBundleIdentifier</key>
     <string>org.libreghub.LibreGHub</string>
     <key>CFBundleVersion</key>
-    <string>0.7.0</string>
+    <string>1.0.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.7.0</string>
+    <string>1.0.0</string>
     <key>CFBundleExecutable</key>
     <string>libreghub</string>
     <key>CFBundlePackageType</key>

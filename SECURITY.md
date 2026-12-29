@@ -4,13 +4,13 @@ LibreGHub interacts directly with USB HID hardware. Both software vulnerabilitie
 
 ## Supported versions
 
-LibreGHub is Pre-V1 (`v0.7.0`). Security and hardware-safety fixes target `main` and the latest Pre-V1 release.
+LibreGHub is `v1.0.0`. Security and hardware-safety fixes target `main` and the latest release.
 
 | Branch or version | Supported |
 | --- | --- |
-| `main` (Pre-V1 development) | Yes |
-| `v0.7.0` (latest Pre-V1 release) | Yes |
-| `< 0.7.0` | No |
+| `main` (development) | Yes |
+| `v1.0.0` (latest release) | Yes |
+| `< 1.0.0` | No |
 
 ## Reporting a vulnerability
 
