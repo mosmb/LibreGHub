@@ -521,7 +521,7 @@ pub enum HitTarget {
     SyncLightingAllDevices,
     /// Low-battery alert threshold pill (`None` = OFF, `Some(pct)` = enabled at `pct`).
     SelectBatteryAlertThreshold(Option<u8>),
-    /// Manual opt-in update check button (`CHECK UPDATES`).
+    /// Manual opt-in update check button (`Check Now`).
     CheckForUpdates,
 }
 

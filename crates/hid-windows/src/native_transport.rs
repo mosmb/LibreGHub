@@ -401,6 +401,21 @@ impl HidTransport for NativeHidTransport {
             Err(unsupported_platform_error())
         }
     }
+
+    fn exchange_non_idempotent(
+        &mut self,
+        request: &HidppPacket,
+    ) -> Result<HidppPacket, DomainError> {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        {
+            self.exchange_once(request)
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            let _ = request;
+            Err(unsupported_platform_error())
+        }
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

@@ -178,6 +178,46 @@ fn file_backup_store_preserves_both_backups_on_same_second_timestamp() {
 }
 
 #[test]
+fn file_backup_store_syncs_and_verifies_persisted_backup_readback() {
+    let root = unique_temp_dir("backup-durable");
+    let mut backup_store = FileBackupStore::new(&root);
+
+    let backup = ProfileBackup {
+        device_id: "g-pro-x-lightspeed".into(),
+        slot: 1,
+        captured_at_epoch_secs: 1_700_000_999,
+        profile: sample_profile(),
+        raw_payload_hex: "01020304aabbccdd".into(),
+    };
+    backup_store
+        .save_backup(&backup)
+        .expect("durable save + verify");
+
+    let stored = backup_store
+        .latest_backup("g-pro-x-lightspeed", 1)
+        .expect("read back")
+        .expect("backup present");
+    assert_eq!(stored.device_id, backup.device_id);
+    assert_eq!(stored.slot, backup.slot);
+    assert_eq!(stored.captured_at_epoch_secs, backup.captured_at_epoch_secs);
+    assert_eq!(stored.raw_payload_hex, backup.raw_payload_hex);
+
+    let device_dir = root.join("g-pro-x-lightspeed");
+    let entries: Vec<PathBuf> = fs::read_dir(&device_dir)
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].extension().and_then(|e| e.to_str()),
+        Some("json")
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn parse_json_rfc8259_escapes_control_chars_and_surrogates() {
     assert_eq!(
         parse_json(r#""a\bb\fc""#).expect("valid \\b and \\f"),

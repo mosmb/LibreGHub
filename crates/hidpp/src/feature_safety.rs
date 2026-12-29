@@ -11,9 +11,20 @@ use crate::FeatureId;
 pub struct FeatureSafetyPolicy;
 
 impl FeatureSafetyPolicy {
+    /// Returns `true` for explicitly forbidden DFU, bootloader, engineering, hidden,
+    /// or reset HID++ 2.0 feature ID ranges (`0x00C0..=0x00D9`, `0x1800..=0x18FF`,
+    /// `0x1E00..=0x1EFF`).
+    #[must_use]
+    pub const fn is_explicitly_forbidden(id: FeatureId) -> bool {
+        matches!(id.raw(), 0x00C0..=0x00D9 | 0x1800..=0x18FF | 0x1E00..=0x1EFF)
+    }
+
     /// Returns `true` when the feature ID is explicitly allow-listed for reading.
     #[must_use]
     pub const fn is_readable(id: FeatureId) -> bool {
+        if Self::is_explicitly_forbidden(id) {
+            return false;
+        }
         matches!(
             id,
             FeatureId::ROOT
@@ -49,6 +60,9 @@ impl FeatureSafetyPolicy {
     /// inside `DeviceSession::set_auto_power_off` so v0/v1 firmware fails closed with zero TX.
     #[must_use]
     pub const fn is_writable(id: FeatureId) -> bool {
+        if Self::is_explicitly_forbidden(id) {
+            return false;
+        }
         matches!(
             id,
             FeatureId::REPROG_CONTROLS_V4
@@ -71,8 +85,29 @@ impl FeatureSafetyPolicy {
         )
     }
 
+    /// Verifies that a feature ID may be read; returns [`DomainError::ReadOnlyMode`] otherwise.
+    pub fn require_readable(id: FeatureId) -> Result<(), DomainError> {
+        if Self::is_explicitly_forbidden(id) {
+            return Err(DomainError::ReadOnlyMode {
+                reason: format!("feature {id} is in a forbidden DFU/engineering/hidden range"),
+            });
+        }
+        if Self::is_readable(id) {
+            Ok(())
+        } else {
+            Err(DomainError::ReadOnlyMode {
+                reason: format!("feature {id} is not allow-listed"),
+            })
+        }
+    }
+
     /// Verifies that a feature ID may be written; returns [`DomainError::ReadOnlyMode`] otherwise.
     pub fn require_writable(id: FeatureId) -> Result<(), DomainError> {
+        if Self::is_explicitly_forbidden(id) {
+            return Err(DomainError::ReadOnlyMode {
+                reason: format!("feature {id} is in a forbidden DFU/engineering/hidden range"),
+            });
+        }
         if Self::is_writable(id) {
             Ok(())
         } else {

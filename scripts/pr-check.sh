@@ -1074,10 +1074,16 @@ def strip_rust_comments_and_strings(text: str) -> str:
     return "".join(out)
 
 
-# Hardware safety static guard: forbid DFU/firmware/bootloader IDs & commands in all src/
-# (exempting #[cfg(test)] blocks), and forbid `unsafe` and `allow(unsafe_code)` across ALL
-# .rs files under crates/ (including tests/, examples/, benches/, build.rs, and #[cfg(test)])
-# except crates/hid-windows/src/win32_ffi.rs and crates/win32-shell/src/win32_gui.rs.
+# Hardware safety static guard: forbid DFU/firmware/bootloader/engineering/hidden/reset IDs &
+# commands in all src/ (exempting #[cfg(test)] blocks and FeatureSafetyPolicy's blocklist range
+# definition file for hex-range literals only), and forbid `unsafe` and `allow(unsafe_code)` across
+# ALL .rs files under crates/ (including tests/, examples/, benches/, build.rs, and #[cfg(test)])
+# except:
+#   - crates/hid-windows/src/win32_ffi.rs
+#   - crates/hid-windows/src/linux_hidraw.rs
+#   - crates/hid-windows/src/macos_iokit.rs
+#   - crates/win32-shell/src/win32_gui.rs
+#   - crates/win32-shell/src/macos_cocoa.rs
 unsafe_allowed_files = {
     pathlib.Path("crates/hid-windows/src/win32_ffi.rs"),
     pathlib.Path("crates/hid-windows/src/linux_hidraw.rs"),
@@ -1085,9 +1091,13 @@ unsafe_allowed_files = {
     pathlib.Path("crates/win32-shell/src/win32_gui.rs"),
     pathlib.Path("crates/win32-shell/src/macos_cocoa.rs"),
 }
+forbidden_hex_allow_files = {
+    pathlib.Path("crates/hidpp/src/feature_safety.rs"),
+}
 forbidden_dfu_patterns = [
-    (re.compile(r"\b0x[0_]*(?:c[0-3]|d[01])\b", re.IGNORECASE), "DFU/firmware HID++ feature ID"),
-    (re.compile(r"\b(?:dfu_write|flash_firmware|enter_bootloader|firmware_update)\b", re.IGNORECASE), "DFU/firmware command identifier"),
+    (re.compile(r"\b0x[0_]*(?:c[0-3]|d[01]|18[0-9a-f]{2}|1e[0-9a-f]{2})\b", re.IGNORECASE), "DFU/engineering/hidden/reset HID++ feature ID", True),
+    (re.compile(r"(?:FeatureId\s*\(|feature_id\s*[:=]\s*)\s*0x[0_]*(?:c[0-9a-f]|d[0-9]|18[0-9a-f]{2}|1e[0-9a-f]{2})\b", re.IGNORECASE), "DFU/bootloader/engineering/hidden HID++ FeatureId", True),
+    (re.compile(r"\b(?:dfu_write|flash_firmware|enter_bootloader|firmware_update)\b", re.IGNORECASE), "DFU/firmware command identifier", False),
 ]
 cfg_test_re = re.compile(r"^#\[\s*cfg\s*\(\s*test\s*\)\s*\](.*)$")
 for src_file in sorted(pathlib.Path("crates").glob("*/src/**/*.rs")):
@@ -1134,7 +1144,9 @@ for src_file in sorted(pathlib.Path("crates").glob("*/src/**/*.rs")):
                 in_cfg_test = False
                 brace_depth = 0
             continue
-        for pat, desc in forbidden_dfu_patterns:
+        for pat, desc, is_hex_guard in forbidden_dfu_patterns:
+            if is_hex_guard and src_file in forbidden_hex_allow_files:
+                continue
             if pat.search(code):
                 errors.append(f"{src_file}:{line_no}: forbidden {desc}: {code.strip()}")
 
@@ -1177,6 +1189,10 @@ PY
   if rustup target list --installed 2>/dev/null | grep -qx "x86_64-unknown-linux-musl"; then
     echo "Checking Linux musl cross-compile target (x86_64-unknown-linux-musl)."
     cargo clippy --target x86_64-unknown-linux-musl --workspace --all-targets -- -D warnings
+  fi
+  if rustup target list --installed 2>/dev/null | grep -qx "aarch64-unknown-linux-musl"; then
+    echo "Checking Linux arm64 musl cross-compile target (aarch64-unknown-linux-musl)."
+    cargo clippy --target aarch64-unknown-linux-musl --workspace --all-targets -- -D warnings
   fi
   echo "OK: Cargo checks passed."
 else

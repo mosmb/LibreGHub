@@ -121,13 +121,15 @@ pub fn is_busy_hidpp_error(packet: &HidppPacket) -> bool {
 }
 
 /// Returns `true` for transient HID++ error frames that warrant a short retry during normal
-/// exchanges: everything in [`is_busy_hidpp_error`] plus HID++ 1.0 (`0x8F`) error `0x09`
-/// (`RESOURCE_ERROR`), emitted while a receiver wakes a sleeping wireless peripheral.
+/// idempotent exchanges: everything in [`is_busy_hidpp_error`], HID++ 1.0 (`0x8F`) error `0x09`
+/// (`RESOURCE_ERROR`, emitted while waking a sleeping wireless peripheral), and HID++ 2.0
+/// (`0xFF`) contention error `0x0B`.
 #[must_use]
 pub fn is_retryable_hidpp_error(packet: &HidppPacket) -> bool {
+    let code = packet.payload().get(1).copied();
     is_busy_hidpp_error(packet)
-        || (packet.feature_index() == HIDPP10_ERROR_INDEX
-            && packet.payload().get(1).copied() == Some(0x09))
+        || (packet.feature_index() == HIDPP10_ERROR_INDEX && code == Some(0x09))
+        || (packet.feature_index() == HIDPP_ERROR_INDEX && code == Some(0x0B))
 }
 
 /// Executes a HID++ exchange with up to `backoff_ms.len()` retries whenever `should_retry`

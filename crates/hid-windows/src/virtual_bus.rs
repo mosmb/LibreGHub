@@ -397,4 +397,17 @@ impl<R: VirtualHidResponder> HidTransport for VirtualHidTransport<R> {
     fn exchange(&mut self, request: &HidppPacket) -> Result<HidppPacket, DomainError> {
         self.exchange_with_policy(request, is_retryable_hidpp_error)
     }
+
+    fn exchange_non_idempotent(
+        &mut self,
+        request: &HidppPacket,
+    ) -> Result<HidppPacket, DomainError> {
+        exchange_once_wire(
+            self.caps,
+            self.sibling_short_caps,
+            &mut self.responder,
+            &mut self.recorded_exchanges,
+            request,
+        )
+    }
 }

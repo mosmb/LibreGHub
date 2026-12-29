@@ -150,7 +150,7 @@ fn device_switching_and_tray_popover_render_cleanly() {
 }
 
 #[test]
-fn headless_preview_renders_all_seven_valid_pngs() {
+fn headless_preview_renders_all_fifteen_valid_pngs() {
     let dir = std::env::temp_dir().join(format!("libreghub-preview-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let paths: Vec<PathBuf> = render_all_previews(&dir).expect("render previews");
