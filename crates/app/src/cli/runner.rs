@@ -1931,11 +1931,26 @@ fn run_profiles<B: CliBackend>(options: &CliOptions, backend: &B) -> CliOutput {
     }
 }
 
+fn resolve_profile_device<B: CliBackend>(
+    options: &CliOptions,
+    backend: &B,
+    id: &str,
+) -> Result<usize, String> {
+    if let Some(sel) = options.device.as_deref() {
+        return resolve_device_selector(backend.list_devices(), sel);
+    }
+    let profiles = backend
+        .list_software_profiles()
+        .map_err(|e| e.to_string())?;
+    let profile = profiles
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| format!("software profile '{id}' not found"))?;
+    resolve_device_selector(backend.list_devices(), &profile.device_id)
+}
+
 fn run_apply_profile<B: CliBackend>(options: &CliOptions, backend: &mut B, id: &str) -> CliOutput {
-    let idx = match resolve_device_selector(
-        backend.list_devices(),
-        options.device.as_deref().unwrap_or("mouse"),
-    ) {
+    let idx = match resolve_profile_device(options, backend, id) {
         Ok(i) => i,
         Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
     };
@@ -1988,10 +2003,7 @@ fn run_copy_to_onboard<B: CliBackend>(
     id: &str,
     slot: u8,
 ) -> CliOutput {
-    let idx = match resolve_device_selector(
-        backend.list_devices(),
-        options.device.as_deref().unwrap_or("mouse"),
-    ) {
+    let idx = match resolve_profile_device(options, backend, id) {
         Ok(i) => i,
         Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
     };
@@ -2114,15 +2126,25 @@ fn run_set_extended_rgb<B: CliBackend>(
     brightness: Option<u8>,
     zone: Option<u8>,
 ) -> CliOutput {
-    let idx = match resolve_device_selector(
+    let idx = match resolve_target_device(
         backend.list_devices(),
-        options.device.as_deref().unwrap_or("keyboard"),
+        options.device.as_deref(),
+        DeviceCapability::RgbLighting,
+        "set-rgb",
     ) {
         Ok(i) => i,
         Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
     };
-    let dev_id = backend.list_devices()[idx].id.clone();
-    let dev_name = backend.list_devices()[idx].name.clone();
+    let dev = &backend.list_devices()[idx];
+    if dev.read_only {
+        let reason = dev
+            .read_only_reason
+            .as_deref()
+            .unwrap_or("device is locked in read-only mode");
+        return CliOutput::error(EXIT_RUNTIME, options.json, reason);
+    }
+    let dev_id = dev.id.clone();
+    let dev_name = dev.name.clone();
     let zone_id = zone.unwrap_or(0);
     let level = brightness.unwrap_or(DEFAULT_RGB_BRIGHTNESS);
     let effect_label = match effect {

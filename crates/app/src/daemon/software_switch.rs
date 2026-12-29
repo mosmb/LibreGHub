@@ -1,5 +1,7 @@
 //! Full-payload [`SoftwareProfile`] auto-switch coordinator for daemon ticks.
 
+use std::collections::BTreeMap;
+
 use domain::{AppProfileRule, AutoSwitchConfig, CustomPerKeyTheme, DomainError, SoftwareProfile};
 use hidpp::{DeviceSession, HidTransport};
 
@@ -7,14 +9,14 @@ use crate::host_engine::{
     apply_auto_switch_rule_to_session, apply_software_profile_to_session, AppliedProfileSummary,
 };
 
-/// Tracks active foreground application matches and restores desktop defaults on exit.
+/// Tracks active foreground application matches per device and restores desktop defaults on exit.
 #[derive(Debug, Clone, Default)]
 pub struct SoftwareProfileAutoSwitcher {
     config: AutoSwitchConfig,
     profiles: Vec<SoftwareProfile>,
     themes: Vec<CustomPerKeyTheme>,
-    active_rule_id: Option<String>,
-    active_profile_id: Option<String>,
+    active_rules_by_device: BTreeMap<String, String>,
+    active_profiles_by_device: BTreeMap<String, String>,
 }
 
 impl SoftwareProfileAutoSwitcher {
@@ -29,27 +31,48 @@ impl SoftwareProfileAutoSwitcher {
             config,
             profiles,
             themes,
-            active_rule_id: None,
-            active_profile_id: None,
+            active_rules_by_device: BTreeMap::new(),
+            active_profiles_by_device: BTreeMap::new(),
         }
     }
 
-    /// Returns the currently active rule identifier, if matched.
+    /// Returns the first active rule identifier across devices, if any.
     #[must_use]
     pub fn active_rule_id(&self) -> Option<&str> {
-        self.active_rule_id.as_deref()
+        self.active_rules_by_device
+            .values()
+            .next()
+            .map(String::as_str)
     }
 
-    /// Returns the currently active software profile identifier, if any.
+    /// Returns the active rule identifier for `device_id`, if matched.
+    #[must_use]
+    pub fn active_rule_for_device(&self, device_id: &str) -> Option<&str> {
+        self.active_rules_by_device
+            .get(device_id)
+            .map(String::as_str)
+    }
+
+    /// Returns the first active software profile identifier across devices, if any.
     #[must_use]
     pub fn active_profile_id(&self) -> Option<&str> {
-        self.active_profile_id.as_deref()
+        self.active_profiles_by_device
+            .values()
+            .next()
+            .map(String::as_str)
     }
 
-    /// Evaluates `foreground_app` and applies matching full-payload overrides to `sessions`.
+    /// Returns all active rule identifiers keyed by device ID.
+    #[must_use]
+    pub fn active_rules(&self) -> &BTreeMap<String, String> {
+        &self.active_rules_by_device
+    }
+
+    /// Evaluates `foreground_app` across all matching rules per target device.
     ///
-    /// Restores the device's `is_persistent_default` software profile when focus leaves all
-    /// matching rules. Read-only sessions are skipped with zero USB TX.
+    /// Restores each previously switched device's `is_persistent_default` software profile
+    /// when focus leaves matching rules. Read-only sessions are skipped with zero USB TX and
+    /// are never reported as applied switches.
     pub fn evaluate_and_apply<T: HidTransport>(
         &mut self,
         foreground_app: Option<&str>,
@@ -58,36 +81,54 @@ impl SoftwareProfileAutoSwitcher {
         if !self.config.enabled {
             return Ok(Vec::new());
         }
-        let matched = foreground_app.and_then(|app| {
-            self.config
-                .matching_rules_for_process(app)
-                .into_iter()
-                .next()
-        });
-        let next_rule_id = matched.map(|r| r.id.clone());
-        if next_rule_id == self.active_rule_id {
-            return Ok(Vec::new());
-        }
+        let matched_rules: Vec<AppProfileRule> = foreground_app
+            .map(|app| {
+                self.config
+                    .matching_rules_for_process(app)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let mut reports = Vec::new();
-        if let Some(rule) = matched.cloned() {
-            for (device_id, session) in sessions.iter_mut() {
-                if !rule_targets_device(&rule, device_id) {
+        for (device_id, session) in sessions.iter_mut() {
+            let rule_for_device = matched_rules
+                .iter()
+                .find(|r| r.device_id == *device_id)
+                .or_else(|| matched_rules.iter().find(|r| r.device_id == "*"));
+            let next_rule_id = rule_for_device.map(|r| r.id.as_str());
+            let prev_rule_id = self
+                .active_rules_by_device
+                .get(device_id)
+                .map(String::as_str);
+            if next_rule_id == prev_rule_id {
+                continue;
+            }
+
+            if let Some(rule) = rule_for_device {
+                let summary =
+                    apply_auto_switch_rule_to_session(session, rule, &self.profiles, &self.themes)?;
+                if summary.read_only_skipped {
+                    self.active_rules_by_device.remove(device_id);
+                    self.active_profiles_by_device.remove(device_id);
                     continue;
                 }
-                let summary = apply_auto_switch_rule_to_session(
-                    session,
-                    &rule,
-                    &self.profiles,
-                    &self.themes,
-                )?;
-                reports.push((device_id.clone(), summary));
-            }
-            self.active_profile_id = rule.target_software_profile_id.clone();
-            self.active_rule_id = Some(rule.id);
-        } else {
-            if self.config.restore_default_on_exit {
-                for (device_id, session) in sessions.iter_mut() {
+                self.active_rules_by_device
+                    .insert(device_id.clone(), rule.id.clone());
+                if let Some(pid) = &rule.target_software_profile_id {
+                    self.active_profiles_by_device
+                        .insert(device_id.clone(), pid.clone());
+                } else {
+                    self.active_profiles_by_device.remove(device_id);
+                }
+                if summary.any_applied() {
+                    reports.push((device_id.clone(), summary));
+                }
+            } else {
+                self.active_rules_by_device.remove(device_id);
+                self.active_profiles_by_device.remove(device_id);
+                if self.config.restore_default_on_exit {
                     if let Some(default_profile) = self
                         .profiles
                         .iter()
@@ -98,17 +139,13 @@ impl SoftwareProfileAutoSwitcher {
                             default_profile,
                             &self.themes,
                         )?;
-                        reports.push((device_id.clone(), summary));
+                        if summary.any_applied() {
+                            reports.push((device_id.clone(), summary));
+                        }
                     }
                 }
             }
-            self.active_rule_id = None;
-            self.active_profile_id = None;
         }
         Ok(reports)
     }
-}
-
-fn rule_targets_device(rule: &AppProfileRule, device_id: &str) -> bool {
-    rule.device_id == "*" || rule.device_id == device_id
 }

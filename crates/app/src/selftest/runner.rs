@@ -3778,8 +3778,34 @@ fn scenario_parity_angle_snapping_2230(ctx: &mut ScenarioCtx) -> Result<String, 
         ),
         "absent 0x2230 must fail closed",
     )?;
+
+    for flag in [
+        hidpp::feature_entry::FEATURE_FLAG_ENG_HIDDEN,
+        hidpp::feature_entry::FEATURE_FLAG_OBSOLETE,
+    ] {
+        let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+        let mut fw = profiles::g_pro_x_superlight();
+        fw.features.push((FeatureId::ANGLE_SNAPPING, flag, 0));
+        rx.attach_slot(0x01, fw);
+        let iface = single_rx_iface(UsbId::logitech(0xC547), 0x2230_0000 + u32::from(flag))?;
+        let mut flagged = DeviceSession::new(
+            VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?,
+        );
+        flagged.discover().map_err(|e| e.to_string())?;
+        let tx_before = flagged.transport().recorded_exchanges().len();
+        let res = flagged.set_angle_snapping(true);
+        ctx.check(
+            matches!(res, Err(DomainError::ReadOnlyMode { .. }))
+                && flagged.is_read_only()
+                && flagged.transport().recorded_exchanges().len() == tx_before
+                && flagged.transport().responder().total_write_commands == 0,
+            &format!("0x2230 flag 0x{flag:02X} must fail closed with 0 TX and latch read-only"),
+        )?;
+        ctx.count_frames(flagged.transport());
+    }
+
     ctx.frames += mouse.transport().recorded_requests().len();
-    Ok("0x2230 angle snapping toggled on/off with readback verification and failed closed when absent".into())
+    Ok("0x2230 angle snapping toggled on/off with readback verification, absent fail-closed, and eng_hidden/obsolete 0 TX guards passed".into())
 }
 
 fn scenario_parity_smartshift_2110_2111(ctx: &mut ScenarioCtx) -> Result<String, String> {
@@ -3800,9 +3826,69 @@ fn scenario_parity_smartshift_2110_2111(ctx: &mut ScenarioCtx) -> Result<String,
         mouse.read_smart_shift().map_err(|e| e.to_string())? == ratchet,
         "SmartShift 0x2111 ratchet readback mismatch",
     )?;
+
+    let mut v0_mock = MockTransport::g_pro_x_lightspeed();
+    for fid in &mut v0_mock.state_mut().features {
+        if *fid == FeatureId::SMART_SHIFT_ENHANCED {
+            *fid = FeatureId::SMART_SHIFT;
+        }
+    }
+    let mut mouse_v0 = DeviceSession::new(v0_mock);
+    mouse_v0.discover().map_err(|e| e.to_string())?;
+    let v0_free = SmartShiftConfig::new(SmartShiftMode::FreeSpin, 28).map_err(|e| e.to_string())?;
+    mouse_v0
+        .set_smart_shift(v0_free)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        mouse_v0.read_smart_shift().map_err(|e| e.to_string())? == v0_free,
+        "SmartShift 0x2110 free-spin readback mismatch",
+    )?;
+    let v0_ratchet =
+        SmartShiftConfig::new(SmartShiftMode::Ratchet, 12).map_err(|e| e.to_string())?;
+    mouse_v0
+        .set_smart_shift(v0_ratchet)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        mouse_v0.read_smart_shift().map_err(|e| e.to_string())? == v0_ratchet,
+        "SmartShift 0x2110 ratchet readback mismatch",
+    )?;
+
+    for target in [FeatureId::SMART_SHIFT, FeatureId::SMART_SHIFT_ENHANCED] {
+        for flag in [
+            hidpp::feature_entry::FEATURE_FLAG_ENG_HIDDEN,
+            hidpp::feature_entry::FEATURE_FLAG_OBSOLETE,
+        ] {
+            let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+            let mut fw = profiles::g_pro_x_superlight();
+            fw.features.push((target, flag, 0));
+            rx.attach_slot(0x01, fw);
+            let iface = single_rx_iface(
+                UsbId::logitech(0xC547),
+                u32::from(target.raw()) * 0x100 + u32::from(flag),
+            )?;
+            let mut flagged = DeviceSession::new(
+                VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?,
+            );
+            flagged.discover().map_err(|e| e.to_string())?;
+            let tx_before = flagged.transport().recorded_exchanges().len();
+            let res = flagged.set_smart_shift(free);
+            ctx.check(
+                matches!(res, Err(DomainError::ReadOnlyMode { .. }))
+                    && flagged.is_read_only()
+                    && flagged.transport().recorded_exchanges().len() == tx_before
+                    && flagged.transport().responder().total_write_commands == 0,
+                &format!(
+                    "{target} flag 0x{flag:02X} must fail closed with 0 TX and latch read-only"
+                ),
+            )?;
+            ctx.count_frames(flagged.transport());
+        }
+    }
+
     ctx.frames += mouse.transport().recorded_requests().len();
+    ctx.frames += mouse_v0.transport().recorded_requests().len();
     Ok(
-        "0x2111 SmartShift free-spin/ratchet + auto-disengage threshold verified with readback"
+        "0x2110 and 0x2111 SmartShift free-spin/ratchet roundtrips + eng_hidden/obsolete 0 TX guards verified"
             .into(),
     )
 }

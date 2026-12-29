@@ -196,6 +196,94 @@ fn macro_scheduler_supports_all_four_playback_modes_with_clean_cancel() {
 }
 
 #[test]
+fn macro_scheduler_sequence_press_and_release_only_never_drops_release() {
+    let mut sched = MacroScheduler::new();
+
+    let press_and_release = SoftwareMacro::new(
+        "seq-pr",
+        "PressRelease",
+        MacroPlaybackMode::Sequence {
+            press: vec![MacroStep::KeyDown(0x09)],
+            while_held: Vec::new(),
+            release: vec![MacroStep::KeyUp(0x09)],
+        },
+        Vec::new(),
+        0,
+    )
+    .unwrap();
+    assert!(sched.trigger_press(&press_and_release, 0));
+    let pressed = sched.poll(0);
+    assert_eq!(pressed.len(), 1);
+    assert_eq!(pressed[0].step, MacroStep::KeyDown(0x09));
+    assert_eq!(sched.active_count(), 1);
+    assert!(sched.poll(100).is_empty());
+    sched.trigger_release("seq-pr", 120);
+    let released = sched.poll(120);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].step, MacroStep::KeyUp(0x09));
+    assert_eq!(released[0].at_ms, 120);
+    assert_eq!(sched.active_count(), 0);
+}
+
+#[test]
+fn macro_scheduler_sequence_release_only_waits_for_release() {
+    let mut sched = MacroScheduler::new();
+
+    let release_only = SoftwareMacro::new(
+        "seq-rel",
+        "ReleaseOnly",
+        MacroPlaybackMode::Sequence {
+            press: Vec::new(),
+            while_held: Vec::new(),
+            release: vec![MacroStep::KeyDown(0x0A), MacroStep::KeyUp(0x0A)],
+        },
+        Vec::new(),
+        0,
+    )
+    .unwrap();
+    assert!(sched.trigger_press(&release_only, 0));
+    assert!(sched.poll(0).is_empty());
+    assert_eq!(sched.active_count(), 1);
+    assert!(sched.poll(50).is_empty());
+    sched.trigger_release("seq-rel", 75);
+    let emitted = sched.poll(75);
+    assert_eq!(emitted.len(), 2);
+    assert_eq!(emitted[0].step, MacroStep::KeyDown(0x0A));
+    assert_eq!(emitted[1].step, MacroStep::KeyUp(0x0A));
+    assert_eq!(emitted[0].at_ms, 75);
+    assert_eq!(sched.active_count(), 0);
+}
+
+#[test]
+fn macro_scheduler_repeat_while_holding_finishes_in_flight_iteration_on_release() {
+    let mut sched = MacroScheduler::new();
+
+    let held = SoftwareMacro::new(
+        "hold-mid",
+        "HoldMid",
+        MacroPlaybackMode::RepeatWhileHolding,
+        vec![
+            MacroStep::KeyDown(0x0B),
+            MacroStep::DelayMs(30),
+            MacroStep::KeyUp(0x0B),
+        ],
+        50,
+    )
+    .unwrap();
+    assert!(sched.trigger_press(&held, 0));
+    let start = sched.poll(0);
+    assert_eq!(start.len(), 1);
+    assert_eq!(start[0].step, MacroStep::KeyDown(0x0B));
+    sched.trigger_release("hold-mid", 10);
+    assert_eq!(sched.active_count(), 1);
+    let trailing = sched.poll(30);
+    assert_eq!(trailing.len(), 1);
+    assert_eq!(trailing[0].step, MacroStep::KeyUp(0x0B));
+    assert_eq!(sched.active_count(), 0);
+    assert!(sched.poll(200).is_empty());
+}
+
+#[test]
 fn dynamic_lightsync_rate_limits_and_skips_unchanged_frames() {
     let mut rgba = vec![0u8; 4 * 2 * 4];
     for x in 0..2 {

@@ -26,6 +26,7 @@ pub struct ScheduledMacroEvent {
 enum SequenceStage {
     Press,
     WhileHeld,
+    AwaitRelease,
     Release,
 }
 
@@ -76,6 +77,7 @@ impl ActiveMacro {
             } => match stage {
                 SequenceStage::Press => press,
                 SequenceStage::WhileHeld => while_held,
+                SequenceStage::AwaitRelease => &[],
                 SequenceStage::Release => release,
             },
         }
@@ -115,12 +117,15 @@ impl ActiveMacro {
                     self.cursor = 0;
                     if *held && !while_held.is_empty() {
                         *stage = SequenceStage::WhileHeld;
+                    } else if *held && !release.is_empty() {
+                        *stage = SequenceStage::AwaitRelease;
                     } else if !*held && !release.is_empty() {
                         *stage = SequenceStage::Release;
                     } else {
                         self.finished = true;
                     }
                 }
+                SequenceStage::AwaitRelease => {}
                 SequenceStage::WhileHeld => {
                     self.iterations += 1;
                     if !*held || self.iterations >= MAX_REPEAT_ITERATIONS {
@@ -210,7 +215,7 @@ impl MacroScheduler {
                 } else if !while_held.is_empty() {
                     SequenceStage::WhileHeld
                 } else {
-                    SequenceStage::Release
+                    SequenceStage::AwaitRelease
                 };
                 let all_empty = press.is_empty() && while_held.is_empty() && release.is_empty();
                 (
@@ -253,7 +258,9 @@ impl MacroScheduler {
             PlaybackKind::NoRepeat { .. } | PlaybackKind::Toggle { .. } => {}
             PlaybackKind::RepeatWhileHolding { held, .. } => {
                 *held = false;
-                entry.finished = true;
+                if entry.cursor == 0 {
+                    entry.finished = true;
+                }
             }
             PlaybackKind::Sequence {
                 release,
@@ -262,7 +269,10 @@ impl MacroScheduler {
                 ..
             } => {
                 *held = false;
-                if matches!(stage, SequenceStage::WhileHeld) {
+                if matches!(
+                    stage,
+                    SequenceStage::WhileHeld | SequenceStage::AwaitRelease
+                ) {
                     if release.is_empty() {
                         entry.finished = true;
                     } else {
@@ -290,6 +300,15 @@ impl MacroScheduler {
                 && entry.next_at_ms <= now_ms
                 && events.len() < MAX_EVENTS_PER_TICK
             {
+                if matches!(
+                    entry.kind,
+                    PlaybackKind::Sequence {
+                        stage: SequenceStage::AwaitRelease,
+                        ..
+                    }
+                ) {
+                    break;
+                }
                 let steps = entry.current_steps();
                 if entry.cursor >= steps.len() {
                     let prev_at = entry.next_at_ms;

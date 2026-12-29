@@ -37,6 +37,24 @@ pub struct AppliedProfileSummary {
     pub gkey_software_mode_enabled: bool,
 }
 
+impl AppliedProfileSummary {
+    /// Returns `true` when at least one writable hardware setting changed.
+    #[must_use]
+    pub const fn any_applied(&self) -> bool {
+        !self.read_only_skipped
+            && (self.dpi_applied
+                || self.angle_snapping_applied
+                || self.smart_shift_applied
+                || self.polling_rate_applied
+                || self.zones_applied > 0
+                || self.per_key_theme_applied
+                || self.game_mode_applied
+                || self.fn_inversion_applied
+                || self.headset_eq_applied
+                || self.gkey_software_mode_enabled)
+    }
+}
+
 /// Applies every supported RAM/live field of a [`SoftwareProfile`] to `session`.
 ///
 /// Read-only sessions return immediately with `read_only_skipped = true` and **0** USB TX.

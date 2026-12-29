@@ -1758,3 +1758,352 @@ fn cli_wave2_parity_commands_json_and_usage_errors() {
         .expect("devices array");
     assert!(!devs.is_empty());
 }
+
+#[test]
+fn cli_wave2_targeting_read_only_and_strict_flag_validation() {
+    let apply_kb = run_cli_args(&["--mock", "--json", "apply-profile", "wave-cyan"]);
+    assert_eq!(apply_kb.exit_code, EXIT_OK, "{}", apply_kb.stdout);
+    let apply_kb_json = parse_ok_json(&apply_kb.stdout);
+    assert_eq!(
+        apply_kb_json.get("device_id").and_then(JsonValue::as_str),
+        Some("g915-x-lightspeed-tkl")
+    );
+    assert_eq!(
+        apply_kb_json
+            .get("zones_applied")
+            .and_then(JsonValue::as_i64),
+        Some(1)
+    );
+
+    let copy_kb_ro = run_cli_args(&["--mock", "--json", "copy-to-onboard", "wave-cyan", "1"]);
+    assert_eq!(copy_kb_ro.exit_code, EXIT_RUNTIME, "{}", copy_kb_ro.stdout);
+    assert!(
+        copy_kb_ro.stdout.contains("g915-x-lightspeed-tkl")
+            || copy_kb_ro.stdout.contains("read-only")
+            || copy_kb_ro.stdout.contains("format")
+            || copy_kb_ro.stdout.contains("onboard"),
+        "expected keyboard target error, got: {}",
+        copy_kb_ro.stdout
+    );
+
+    let mut mismatch_backend = MockCliBackend::new_mock();
+    mismatch_backend.clear_recorded_requests(1);
+    let mismatch = execute_cli(
+        &parse_args(&[
+            "--device",
+            "keyboard",
+            "copy-to-onboard",
+            "fps-pro",
+            "1",
+            "--json",
+        ])
+        .unwrap(),
+        &mut mismatch_backend,
+    );
+    assert_eq!(mismatch.exit_code, EXIT_RUNTIME, "{}", mismatch.stdout);
+    assert_eq!(mismatch_backend.recorded_requests(1).unwrap().len(), 0);
+
+    let mut copy_backend = MockCliBackend::new_mock();
+    let active_before = copy_backend.list_devices()[0].active_profile_slot;
+    let copy_slot2 = execute_cli(
+        &parse_args(&["--json", "copy-to-onboard", "fps-pro", "2"]).unwrap(),
+        &mut copy_backend,
+    );
+    assert_eq!(copy_slot2.exit_code, EXIT_OK, "{}", copy_slot2.stdout);
+    assert_eq!(
+        copy_backend.list_devices()[0].active_profile_slot,
+        active_before
+    );
+
+    let mut two_rgb = MockCliBackend::from_sessions(
+        "mock",
+        vec![
+            DeviceSession::new(MockTransport::g915_x_lightspeed_tkl()),
+            DeviceSession::new(MockTransport::g915_x_lightspeed_tkl()),
+        ],
+    );
+    let ambig = execute_cli(
+        &parse_args(&["--json", "set-rgb", "wave"]).unwrap(),
+        &mut two_rgb,
+    );
+    assert_eq!(ambig.exit_code, EXIT_RUNTIME, "{}", ambig.stdout);
+
+    let mut ro_kb =
+        MockCliBackend::from_sessions("mock", vec![DeviceSession::new(read_only_mock_keyboard())]);
+    for argv in [
+        &["--json", "set-rgb", "screen-sampler"][..],
+        &["--json", "set-rgb", "audio-viz"][..],
+    ] {
+        let out = execute_cli(&parse_args(argv).unwrap(), &mut ro_kb);
+        assert_eq!(out.exit_code, EXIT_RUNTIME, "expected exit 1 for {argv:?}");
+    }
+
+    let mut no_rgb = MockCliBackend::from_sessions(
+        "mock",
+        vec![DeviceSession::new(MockTransport::g_pro_x_lightspeed())],
+    );
+    for argv in [
+        &["--json", "set-rgb", "screen-sampler"][..],
+        &["--json", "set-rgb", "audio-viz"][..],
+    ] {
+        let out = execute_cli(&parse_args(argv).unwrap(), &mut no_rgb);
+        assert_eq!(out.exit_code, EXIT_RUNTIME, "expected exit 1 for {argv:?}");
+    }
+
+    let extra_positionals: &[&[&str]] = &[
+        &["set-rgb", "wave", "foo"],
+        &["set-rgb", "screen-sampler", "bogus"],
+        &["set-rgb", "audio-viz", "bogus"],
+        &["set-rgb", "starlight", "#FFF", "extra"],
+        &["set-rgb", "ripple", "#FFF", "extra"],
+    ];
+    for &argv in extra_positionals {
+        let out = run_cli_args(argv);
+        assert_eq!(
+            out.exit_code, EXIT_USAGE,
+            "expected EXIT_USAGE for {argv:?}, got {}: {}",
+            out.exit_code, out.stderr
+        );
+    }
+
+    let invalid_flags: &[&[&str]] = &[
+        &["profiles", "--threshold", "5"],
+        &["profiles", "--lod", "low"],
+        &["profiles", "--out", "a.txt"],
+        &["apply-profile", "fps-pro", "--threshold", "5"],
+        &["apply-profile", "fps-pro", "--out", "a.txt"],
+        &["copy-to-onboard", "fps-pro", "1", "--slot", "2"],
+        &["copy-to-onboard", "fps-pro", "1", "--target", "apo"],
+        &["set-angle-snapping", "on", "--threshold", "5"],
+        &["set-angle-snapping", "on", "--direction", "left-to-right"],
+        &["set-smartshift", "ratchet", "--out", "a.txt"],
+        &["set-smartshift", "ratchet", "--sky", "#000000"],
+        &[
+            "export-apo",
+            "broadcaster",
+            "--out",
+            "a.txt",
+            "--threshold",
+            "5",
+        ],
+        &[
+            "export-apo",
+            "broadcaster",
+            "--out",
+            "a.txt",
+            "--brightness",
+            "50",
+        ],
+        &["battery-estimate", "--threshold", "5"],
+        &["battery-estimate", "--target", "apo"],
+        &["list", "--threshold", "5"],
+        &["battery", "--direction", "left-to-right"],
+        &["set-dpi", "800", "--sky", "#000000"],
+        &["set-polling", "1000", "--out", "a.txt"],
+        &["set-profile", "1", "--target", "apo"],
+        &[
+            "set-rgb",
+            "static",
+            "#FFFFFF",
+            "--direction",
+            "left-to-right",
+        ],
+        &["set-rgb", "static", "#FFFFFF", "--sky", "#001122"],
+        &["set-rgb", "wave", "--sky", "#001122"],
+        &[
+            "set-rgb",
+            "ripple",
+            "#FFFFFF",
+            "--direction",
+            "left-to-right",
+        ],
+        &["set-rgb", "screen-sampler", "--period", "500"],
+        &["set-rgb", "audio-viz", "--period", "500"],
+        &["set-sidetone", "50", "--threshold", "5"],
+        &["set-eq", "--preset", "fps", "--target", "apo"],
+        &["sync-rgb", "#FFFFFF", "--out", "a.txt"],
+        &["daemon", "--once", "--direction", "left-to-right"],
+    ];
+    for &argv in invalid_flags {
+        let out = run_cli_args(argv);
+        assert_eq!(
+            out.exit_code, EXIT_USAGE,
+            "expected EXIT_USAGE for {argv:?}, got {}: {}",
+            out.exit_code, out.stderr
+        );
+    }
+}
+
+#[test]
+fn cli_daemon_once_executes_full_payload_auto_switch_and_skips_read_only() {
+    use domain::{
+        AppProfileRule, AutoSwitchConfig, CustomPerKeyTheme, HeadsetEqPreset, KeyLedColor,
+        RgbColor, SoftwareProfile,
+    };
+
+    let theme_path = std::env::temp_dir().join(format!(
+        "libreghub-cli-daemon-full-themes-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&theme_path);
+    let mut theme_store = data::FilePerKeyThemeStore::new(&theme_path);
+    theme_store
+        .upsert_theme(
+            CustomPerKeyTheme::new(
+                "cs2-theme".to_string(),
+                vec![KeyLedColor::new(0x1A, RgbColor::new(0xFF, 0x00, 0x00)).unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut sw_mouse = SoftwareProfile::new("sw-fps", "g-pro-x-lightspeed", "SW FPS").unwrap();
+    sw_mouse.angle_snapping = Some(true);
+
+    let mut config = AutoSwitchConfig::default();
+    let mut mouse_rule = AppProfileRule::for_software_profile(
+        "r-mouse",
+        "cs2.exe",
+        "CS2 Mouse",
+        "g-pro-x-lightspeed",
+        "sw-fps",
+        true,
+    )
+    .unwrap();
+    mouse_rule.target_software_profile_id = Some("sw-fps".into());
+    config.upsert_rule(mouse_rule).unwrap();
+
+    let mut kb_rule = AppProfileRule::for_software_profile(
+        "r-kb",
+        "cs2.exe",
+        "CS2 KB",
+        "g915-x-lightspeed-tkl",
+        "unused",
+        true,
+    )
+    .unwrap();
+    kb_rule.target_software_profile_id = None;
+    kb_rule.target_per_key_theme = Some("cs2-theme".into());
+    kb_rule.target_game_mode = Some(true);
+    config.upsert_rule(kb_rule).unwrap();
+
+    let mut hs_rule = AppProfileRule::for_software_profile(
+        "r-hs",
+        "cs2.exe",
+        "CS2 HS",
+        "g-pro-x-headset",
+        "unused",
+        true,
+    )
+    .unwrap();
+    hs_rule.target_software_profile_id = None;
+    hs_rule.target_eq_preset = Some(HeadsetEqPreset::FpsFootsteps);
+    config.upsert_rule(hs_rule).unwrap();
+
+    let mut backend = MockCliBackend::from_sessions(
+        "virtual",
+        vec![
+            DeviceSession::new(MockTransport::g_pro_x_lightspeed()),
+            DeviceSession::new(MockTransport::g915_x_lightspeed_tkl()),
+            DeviceSession::new(MockTransport::g_pro_x_headset()),
+        ],
+    );
+    backend.set_theme_store(theme_store);
+    backend.set_auto_switch_config(config);
+    backend.set_software_profiles(vec![sw_mouse]);
+    backend.set_foreground_process_override(Some("cs2.exe".into()));
+
+    let out = execute_cli(
+        &parse_args(&["daemon", "--once", "--json"]).unwrap(),
+        &mut backend,
+    );
+    let _ = std::fs::remove_file(&theme_path);
+    assert_eq!(out.exit_code, EXIT_OK, "{}", out.stdout);
+    let json = parse_ok_json(&out.stdout);
+    assert_eq!(
+        json.get("auto_switch_applied").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        backend
+            .session(0)
+            .unwrap()
+            .transport()
+            .state()
+            .angle_snapping
+    );
+    assert!(
+        !backend
+            .session(1)
+            .unwrap()
+            .transport()
+            .state()
+            .per_key_leds
+            .is_empty(),
+        "expected per-key theme applied on keyboard"
+    );
+    assert!(
+        !backend
+            .session(1)
+            .unwrap()
+            .transport()
+            .state()
+            .disabled_key_usages
+            .is_empty()
+            || backend
+                .session(1)
+                .unwrap()
+                .transport()
+                .state()
+                .disable_keys_mask
+                != 0,
+        "expected game mode enabled on keyboard"
+    );
+    let hs_eq = backend
+        .session(2)
+        .unwrap()
+        .transport()
+        .state()
+        .headset_eq
+        .as_ref()
+        .expect("headset EQ state");
+    assert_eq!(
+        hs_eq.gains_db,
+        HeadsetEqPreset::FpsFootsteps.gains_for(&hs_eq.info),
+        "expected headset EQ preset applied"
+    );
+
+    let mut ro_backend =
+        MockCliBackend::from_sessions("virtual", vec![DeviceSession::new(read_only_mock_mouse())]);
+    let mut ro_cfg = AutoSwitchConfig::default();
+    let ro_rule =
+        AppProfileRule::for_software_profile("r-ro", "cs2.exe", "CS2 RO", "*", "sw-fps", true)
+            .unwrap();
+    ro_cfg.upsert_rule(ro_rule).unwrap();
+    ro_backend.set_auto_switch_config(ro_cfg);
+    ro_backend.set_software_profiles(vec![SoftwareProfile::new(
+        "sw-fps",
+        "g-pro-x-lightspeed",
+        "SW FPS",
+    )
+    .unwrap()]);
+    ro_backend.set_foreground_process_override(Some("cs2.exe".into()));
+    ro_backend.clear_recorded_requests(0);
+    let ro_out = execute_cli(
+        &parse_args(&["daemon", "--once", "--json"]).unwrap(),
+        &mut ro_backend,
+    );
+    assert_eq!(ro_out.exit_code, EXIT_OK);
+    assert_eq!(
+        parse_ok_json(&ro_out.stdout)
+            .get("auto_switch_applied")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert!(ro_backend.recorded_requests(0).unwrap().iter().all(|pkt| {
+        let s = ro_backend.session(0).unwrap();
+        s.features()
+            .index_of(FeatureId::ANGLE_SNAPPING)
+            .is_none_or(|i| pkt.feature_index() != i)
+    }));
+}

@@ -27,7 +27,9 @@ use hidpp::{
 
 use crate::backup_scope::DeviceIdScopedBackupStore;
 use crate::cli::args::{LodLevel, DEFAULT_RGB_BRIGHTNESS};
-use crate::host_engine::{apply_software_profile_to_session, AppliedProfileSummary};
+use crate::host_engine::{
+    apply_auto_switch_rule_to_session, apply_software_profile_to_session, AppliedProfileSummary,
+};
 
 /// Read-only snapshot of a discovered peripheral exposed to CLI commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -426,6 +428,11 @@ impl<T: HidTransport> SessionCliBackend<T> {
     /// Configures a file-backed custom per-key RGB theme store on any session backend.
     pub fn set_theme_store(&mut self, store: FilePerKeyThemeStore) {
         self.theme_store = Some(store);
+    }
+
+    /// Configures in-memory software profiles evaluated by CLI commands and `daemon --once`.
+    pub fn set_software_profiles(&mut self, profiles: Vec<SoftwareProfile>) {
+        self.memory_software_profiles = profiles;
     }
 
     /// Configures auto-switch rules evaluated by `daemon --once`.
@@ -1079,6 +1086,8 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
         if matched.is_empty() {
             return false;
         }
+        let profiles = self.list_software_profiles().unwrap_or_default();
+        let themes = self.list_themes().unwrap_or_default();
 
         let mut applied_any = false;
         for rule in &matched {
@@ -1099,39 +1108,34 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
                         applied_any = true;
                     }
                 }
-                if let Some(stage) = rule.target_dpi {
-                    if self.entries[idx].snapshot.supports(DeviceCapability::Dpi)
-                        && self.set_dpi(idx, stage, None).is_ok()
-                    {
-                        applied_any = true;
-                    }
-                }
-                if let Some(rate) = rule.target_polling_rate {
-                    if self.entries[idx]
-                        .snapshot
-                        .supports(DeviceCapability::PollingRate)
-                        && self.set_polling_rate(idx, rate).is_ok()
-                    {
-                        applied_any = true;
-                    }
-                }
-                if let Some(lighting) = rule.target_lighting {
-                    let has_rgb = self.entries[idx]
-                        .session
-                        .features()
-                        .index_of(FeatureId::RGB_EFFECTS)
-                        .is_some()
-                        || self.entries[idx]
-                            .session
-                            .features()
-                            .index_of(FeatureId::COLOR_LEDS)
-                            .is_some();
-                    if self.entries[idx]
-                        .snapshot
-                        .supports(DeviceCapability::RgbLighting)
-                        && has_rgb
-                        && self.entries[idx].session.set_lighting(&lighting).is_ok()
-                    {
+                if let Ok(summary) = apply_auto_switch_rule_to_session(
+                    &mut self.entries[idx].session,
+                    rule,
+                    &profiles,
+                    &themes,
+                ) {
+                    if summary.any_applied() {
+                        let matched_profile = rule
+                            .target_software_profile_id
+                            .as_deref()
+                            .and_then(|id| profiles.iter().find(|p| p.id == id));
+                        if summary.dpi_applied {
+                            if let Some(stage) = rule
+                                .target_dpi
+                                .or_else(|| matched_profile.and_then(|p| p.dpi.as_ref()?.current()))
+                            {
+                                self.entries[idx].snapshot.dpi = Some(stage);
+                            }
+                        }
+                        if summary.polling_rate_applied {
+                            if let Some(rate) = rule
+                                .target_polling_rate
+                                .or_else(|| matched_profile.and_then(|p| p.polling_rate))
+                            {
+                                self.entries[idx].snapshot.polling_rate = Some(rate);
+                            }
+                        }
+                        self.sync_snapshot(idx);
                         applied_any = true;
                     }
                 }
@@ -1189,11 +1193,17 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
             .into_iter()
             .find(|p| p.id == id)
             .ok_or_else(|| DomainError::Validation(format!("software profile '{id}' not found")))?;
-        let onboard = profile.to_onboard_profile(slot_zero)?;
         let entry = self
             .entries
             .get_mut(index)
             .ok_or_else(|| DomainError::Validation(format!("device index {index} out of range")))?;
+        if profile.device_id != entry.snapshot.id {
+            return Err(DomainError::Validation(format!(
+                "software profile '{id}' targets device '{}', expected '{}'",
+                profile.device_id, entry.snapshot.id
+            )));
+        }
+        let onboard = profile.to_onboard_profile(slot_zero)?;
         Self::ensure_writable(entry)?;
         let mut scoped_store =
             DeviceIdScopedBackupStore::new(self.backup_store.as_mut(), &entry.snapshot.id);
@@ -1205,8 +1215,6 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
             .session
             .read_onboard_profile(slot_zero)
             .map_err(sanitize_domain_error)?;
-        entry.snapshot.active_profile_slot = Some(slot_one_based);
-        self.sync_snapshot(index);
         Ok((backup, verified))
     }
 

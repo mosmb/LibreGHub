@@ -632,27 +632,44 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
 
     let has_per_key_flags = preset_raw.is_some() || base.is_some() || accent.is_some();
     let has_lot_b_flags = gains_raw.is_some() || slot_flag.is_some();
-    let has_lot_d_flags = theme_name.is_some()
-        || save_theme_name.is_some()
-        || macro_raw.is_some()
-        || sector_flag.is_some()
-        || disable_raw.is_some()
-        || enable_all
-        || host_flag.is_some();
-    let has_lot_e_flags = mode_raw.is_some() || once_flag;
 
-    if has_lot_d_flags
-        && !matches!(
-            subcmd,
-            "set-keys" | "set-button" | "set-gamemode" | "set-fn-inversion" | "get-fn-inversion"
-        )
-    {
-        return Err(err(format!("Lot D flags are not valid with `{subcmd}`")));
-    }
-    if has_lot_e_flags && !matches!(subcmd, "sync-rgb" | "daemon") {
-        return Err(err(format!(
-            "--mode/--once flags are not valid with `{subcmd}`"
-        )));
+    let flag_rules: &[(&str, bool, &[&str])] = &[
+        ("--lod", lod.is_some(), &["set-dpi"]),
+        ("--period", period_ms.is_some(), &["set-rgb", "sync-rgb"]),
+        (
+            "--brightness",
+            brightness.is_some(),
+            &["set-rgb", "set-keys", "sync-rgb"],
+        ),
+        ("--zone", zone.is_some(), &["set-rgb"]),
+        ("--preset", preset_raw.is_some(), &["set-keys", "set-eq"]),
+        ("--gains", gains_raw.is_some(), &["set-eq"]),
+        ("--slot", slot_flag.is_some(), &["restore-backup"]),
+        ("--base", base.is_some(), &["set-keys"]),
+        ("--accent", accent.is_some(), &["set-keys"]),
+        ("--theme", theme_name.is_some(), &["set-keys"]),
+        ("--save-theme", save_theme_name.is_some(), &["set-keys"]),
+        ("--macro", macro_raw.is_some(), &["set-button"]),
+        ("--sector", sector_flag.is_some(), &["set-button"]),
+        ("--disable", disable_raw.is_some(), &["set-gamemode"]),
+        ("--enable-all", enable_all, &["set-gamemode"]),
+        (
+            "--host",
+            host_flag.is_some(),
+            &["set-fn-inversion", "get-fn-inversion"],
+        ),
+        ("--mode", mode_raw.is_some(), &["sync-rgb"]),
+        ("--once", once_flag, &["daemon"]),
+        ("--threshold", threshold_flag.is_some(), &["set-smartshift"]),
+        ("--direction", direction_flag.is_some(), &["set-rgb"]),
+        ("--sky", sky_color.is_some(), &["set-rgb"]),
+        ("--out", out_flag.is_some(), &["export-apo"]),
+        ("--target", target_flag.is_some(), &["export-apo"]),
+    ];
+    for &(flag, present, allowed) in flag_rules {
+        if present && !allowed.contains(&subcmd) {
+            return Err(err(format!("{flag} is not valid with `{subcmd}`")));
+        }
     }
 
     let command = match subcmd {
@@ -769,6 +786,16 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                     zone,
                 }
             } else {
+                if direction_flag.is_some() {
+                    return Err(err(
+                        "--direction is only valid with `set-rgb wave`".to_string()
+                    ));
+                }
+                if sky_color.is_some() {
+                    return Err(err(
+                        "--sky is only valid with `set-rgb starlight`".to_string()
+                    ));
+                }
                 let effect = parse_rgb_args(rest, period_ms).map_err(err)?;
                 CliCommand::SetRgb {
                     effect,
@@ -1554,6 +1581,15 @@ fn parse_extended_rgb_args(
     };
     match mode.to_ascii_lowercase().as_str() {
         "wave" => {
+            if rest.len() != 1 {
+                return Err(format!(
+                    "unexpected argument '{}' for `set-rgb wave`",
+                    rest[1]
+                ));
+            }
+            if sky_color.is_some() {
+                return Err("--sky is only valid with `set-rgb starlight`".to_string());
+            }
             let direction = match direction_raw {
                 Some(raw) => WaveDirection::parse(raw).map_err(|e| e.to_string())?,
                 None => WaveDirection::LeftToRight,
@@ -1565,6 +1601,15 @@ fn parse_extended_rgb_args(
             }))
         }
         "starlight" => {
+            if rest.len() > 2 {
+                return Err(format!(
+                    "unexpected argument '{}' for `set-rgb starlight`",
+                    rest[2]
+                ));
+            }
+            if direction_raw.is_some() {
+                return Err("--direction is only valid with `set-rgb wave`".to_string());
+            }
             let color = match rest.get(1) {
                 Some(hex) => RgbColor::parse_hex(hex).map_err(|e| e.to_string())?,
                 None => RgbColor::new(0xFF, 0xFF, 0xFF),
@@ -1578,6 +1623,18 @@ fn parse_extended_rgb_args(
             }))
         }
         "ripple" => {
+            if rest.len() > 2 {
+                return Err(format!(
+                    "unexpected argument '{}' for `set-rgb ripple`",
+                    rest[2]
+                ));
+            }
+            if direction_raw.is_some() {
+                return Err("--direction is only valid with `set-rgb wave`".to_string());
+            }
+            if sky_color.is_some() {
+                return Err("--sky is only valid with `set-rgb starlight`".to_string());
+            }
             let color = match rest.get(1) {
                 Some(hex) => RgbColor::parse_hex(hex).map_err(|e| e.to_string())?,
                 None => RgbColor::new(0x38, 0xBD, 0xF8),
@@ -1585,8 +1642,34 @@ fn parse_extended_rgb_args(
             let speed_ms = period_ms.unwrap_or(1_000);
             Ok(Some(ExtendedLightingEffect::Ripple { color, speed_ms }))
         }
-        "screen-sampler" | "screen_sampler" => Ok(Some(ExtendedLightingEffect::ScreenSampler)),
+        "screen-sampler" | "screen_sampler" => {
+            if rest.len() != 1 {
+                return Err(format!(
+                    "unexpected argument '{}' for `set-rgb screen-sampler`",
+                    rest[1]
+                ));
+            }
+            if period_ms.is_some() || direction_raw.is_some() || sky_color.is_some() {
+                return Err(
+                    "--period, --direction, and --sky are not valid with `set-rgb screen-sampler`"
+                        .to_string(),
+                );
+            }
+            Ok(Some(ExtendedLightingEffect::ScreenSampler))
+        }
         "audio-viz" | "audio-visualizer" | "audio_visualizer" => {
+            if rest.len() != 1 {
+                return Err(format!(
+                    "unexpected argument '{}' for `set-rgb audio-viz`",
+                    rest[1]
+                ));
+            }
+            if period_ms.is_some() || direction_raw.is_some() || sky_color.is_some() {
+                return Err(
+                    "--period, --direction, and --sky are not valid with `set-rgb audio-viz`"
+                        .to_string(),
+                );
+            }
             Ok(Some(ExtendedLightingEffect::AudioVisualizer))
         }
         _ => Ok(None),

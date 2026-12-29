@@ -1344,4 +1344,105 @@ fn wave2_codecs_roundtrip_and_fail_closed() {
         gkey::gkey_mask_to_indices(gkey::decode_gkey_event_mask(&gkey_evt).unwrap()),
         vec![2, 4]
     );
+
+    let mut v0_mock = MockTransport::g_pro_x_lightspeed();
+    for fid in v0_mock.state_mut().features.iter_mut() {
+        if *fid == FeatureId::SMART_SHIFT_ENHANCED {
+            *fid = FeatureId::SMART_SHIFT;
+        }
+    }
+    let mut mouse_v0 = DeviceSession::new(v0_mock);
+    mouse_v0.discover().unwrap();
+    let v0_free = SmartShiftConfig::new(SmartShiftMode::FreeSpin, 28).unwrap();
+    mouse_v0.set_smart_shift(v0_free).unwrap();
+    assert_eq!(mouse_v0.read_smart_shift().unwrap(), v0_free);
+    let v0_ratchet = SmartShiftConfig::new(SmartShiftMode::Ratchet, 12).unwrap();
+    mouse_v0.set_smart_shift(v0_ratchet).unwrap();
+    assert_eq!(mouse_v0.read_smart_shift().unwrap(), v0_ratchet);
+}
+
+#[test]
+fn wave2_eng_hidden_and_obsolete_flags_block_2230_2110_2111_with_zero_tx() {
+    use domain::{SmartShiftConfig, SmartShiftMode};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct FlaggedMock {
+        inner: Rc<RefCell<MockTransport>>,
+        info: domain::DeviceInfo,
+        flag_mask: u8,
+        target_feature: FeatureId,
+    }
+
+    impl hidpp::HidTransport for FlaggedMock {
+        fn device_info(&self) -> &domain::DeviceInfo {
+            &self.info
+        }
+
+        fn device_index(&self) -> u8 {
+            self.inner.borrow().device_index()
+        }
+
+        fn exchange(&mut self, request: &HidppPacket) -> Result<HidppPacket, DomainError> {
+            let resp = self.inner.borrow_mut().exchange(request)?;
+            if request.feature_index() == 0x01 && request.function_id() == 0x01 {
+                let p = resp.payload();
+                if p.len() >= 4 {
+                    let fid = FeatureId(u16::from_be_bytes([p[0], p[1]]));
+                    if fid == self.target_feature {
+                        let mut patched = p.to_vec();
+                        patched[2] |= self.flag_mask;
+                        return HidppPacket::new_exact(
+                            resp.report_id(),
+                            resp.device_index(),
+                            resp.feature_index(),
+                            resp.function_id(),
+                            resp.software_id(),
+                            &patched,
+                        );
+                    }
+                }
+            }
+            Ok(resp)
+        }
+    }
+
+    for target in [
+        FeatureId::ANGLE_SNAPPING,
+        FeatureId::SMART_SHIFT,
+        FeatureId::SMART_SHIFT_ENHANCED,
+    ] {
+        for flag in [
+            hidpp::feature_entry::FEATURE_FLAG_ENG_HIDDEN,
+            hidpp::feature_entry::FEATURE_FLAG_OBSOLETE,
+        ] {
+            let mut inner = MockTransport::g_pro_x_lightspeed();
+            inner.state_mut().features = vec![FeatureId::FEATURE_SET, target];
+            let info = hidpp::HidTransport::device_info(&inner).clone();
+            let shared = Rc::new(RefCell::new(inner));
+            let mut session = DeviceSession::new(FlaggedMock {
+                inner: Rc::clone(&shared),
+                info,
+                flag_mask: flag,
+                target_feature: target,
+            });
+            session.discover().unwrap();
+            shared.borrow_mut().clear_recorded_requests();
+            let err = match target {
+                FeatureId::ANGLE_SNAPPING => session.set_angle_snapping(true),
+                FeatureId::SMART_SHIFT | FeatureId::SMART_SHIFT_ENHANCED => session
+                    .set_smart_shift(SmartShiftConfig::new(SmartShiftMode::FreeSpin, 20).unwrap()),
+                _ => unreachable!(),
+            };
+            assert!(
+                matches!(err, Err(DomainError::ReadOnlyMode { .. })),
+                "expected ReadOnlyMode for {target} flag 0x{flag:02X}, got {err:?}"
+            );
+            assert!(session.is_read_only());
+            assert!(
+                shared.borrow().recorded_requests().is_empty(),
+                "expected 0 TX for {target} flag 0x{flag:02X}"
+            );
+        }
+    }
 }
