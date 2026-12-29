@@ -1342,14 +1342,14 @@ mod tests {
         );
         assert_eq!(
             parsed.get("total_scenarios").and_then(JsonValue::as_i64),
-            Some(21)
+            Some(27)
         );
         assert_eq!(
             parsed
                 .get("scenarios")
                 .and_then(JsonValue::as_array)
                 .map(<[JsonValue]>::len),
-            Some(21)
+            Some(27)
         );
     }
 

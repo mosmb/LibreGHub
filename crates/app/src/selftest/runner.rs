@@ -1,4 +1,4 @@
-//! End-to-end raw-wire self-validation suite across 21 Logitech G profiles and safety scenarios.
+//! End-to-end raw-wire self-validation suite across 27 Logitech G profiles and safety scenarios.
 
 use std::fs;
 
@@ -61,7 +61,7 @@ pub struct SelfTestScenarioResult {
 /// Aggregate result returned by [`run_wire_self_test`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfTestReport {
-    /// Ordered results for all 21 self-test scenarios.
+    /// Ordered results for all 27 self-test scenarios.
     pub scenarios: Vec<SelfTestScenarioResult>,
 }
 
@@ -134,7 +134,7 @@ struct ProbeOutcome {
     frames: usize,
 }
 
-/// Runs all 21 deterministic raw-wire virtual HID bus self-validation scenarios.
+/// Runs all 27 deterministic raw-wire virtual HID bus self-validation scenarios.
 #[must_use]
 pub fn run_wire_self_test() -> SelfTestReport {
     let entries: Vec<(&str, &str, ScenarioFn)> = vec![
@@ -242,6 +242,36 @@ pub fn run_wire_self_test() -> SelfTestReport {
             "anonymized-bug-report-and-opt-in-update-check",
             "Lot F: read-only bug report redaction (0 write TX), SemVer ordering, origin guard, offline CLI check-update",
             scenario_anonymized_bug_report_and_opt_in_update_check,
+        ),
+        (
+            "antibrick-non-idempotent-flash-write-abort",
+            "Anti-brick: non-idempotent 0x8100 flash write timeout abort (zero double-chunk TX, best-effort fn 8 abort)",
+            scenario_antibrick_non_idempotent_flash_write_abort,
+        ),
+        (
+            "antibrick-post-write-readback-rollback",
+            "Anti-brick: post-write readback mismatch 1-shot rollback recovery + read-only latch on double failure",
+            scenario_antibrick_post_write_readback_rollback,
+        ),
+        (
+            "antibrick-wire-sector0-and-rom-block",
+            "Anti-brick: wire-level sector-0 and ROM-sector (>= 0x0100) write block (0 TX)",
+            scenario_antibrick_wire_sector0_and_rom_block,
+        ),
+        (
+            "antibrick-eng-hidden-obsolete-and-forbidden-ranges",
+            "Anti-brick: eng_hidden/obsolete feature flags and forbidden DFU/engineering/hidden ranges (0 TX)",
+            scenario_antibrick_eng_hidden_obsolete_and_forbidden_ranges,
+        ),
+        (
+            "antibrick-sleep-wake-and-unsolicited-events",
+            "Anti-brick: sleeping wireless wake retry + interleaved unsolicited HID++ event resilience",
+            scenario_antibrick_sleep_wake_and_unsolicited_events,
+        ),
+        (
+            "antibrick-ghub-coexistence-busy-backoff",
+            "Anti-brick: G HUB coexistence busy (0x09/0x0B) backoff without state corruption",
+            scenario_antibrick_ghub_coexistence_busy_backoff,
         ),
     ];
 
@@ -3107,4 +3137,508 @@ fn scenario_anonymized_bug_report_and_opt_in_update_check(
     )?;
 
     Ok("read-only bug report (0 write TX, unitId/PII redacted), SemVer ordering, origin guard, and offline check-update CLI verified".into())
+}
+
+struct FaultInjectingResponder {
+    inner: VirtualReceiverFirmware,
+    fail_on_write_chunk: Option<usize>,
+    write_chunks_seen: usize,
+    fn6_seen: usize,
+    fn7_seen: usize,
+    fn8_seen: usize,
+    corrupt_readback_once: bool,
+    corrupt_readback_always: bool,
+    corrupt_sector_on_abort: bool,
+    injected_error_code: Option<(u8, u8)>,
+    inject_errors_remaining: usize,
+    unsolicited_queue: Vec<RawWireFrame>,
+}
+
+impl FaultInjectingResponder {
+    fn new(inner: VirtualReceiverFirmware) -> Self {
+        Self {
+            inner,
+            fail_on_write_chunk: None,
+            write_chunks_seen: 0,
+            fn6_seen: 0,
+            fn7_seen: 0,
+            fn8_seen: 0,
+            corrupt_readback_once: false,
+            corrupt_readback_always: false,
+            corrupt_sector_on_abort: false,
+            injected_error_code: None,
+            inject_errors_remaining: 0,
+            unsolicited_queue: Vec::new(),
+        }
+    }
+}
+
+impl hid_windows::VirtualHidResponder for FaultInjectingResponder {
+    fn handle_output_report(
+        &mut self,
+        output_bytes: &[u8],
+    ) -> Result<Vec<RawWireFrame>, DomainError> {
+        let dev_idx = output_bytes.get(1).copied().unwrap_or(0);
+        let feat_idx = output_bytes.get(2).copied().unwrap_or(0);
+        let fn_sw = output_bytes.get(3).copied().unwrap_or(0);
+        let fn_id = (fn_sw >> 4) & 0x0F;
+
+        if self.inject_errors_remaining > 0 {
+            if let Some((marker, code)) = self.injected_error_code {
+                self.inject_errors_remaining -= 1;
+                let mut err_frame = vec![0u8; 20];
+                err_frame[0] = ReportId::Long.as_byte();
+                err_frame[1] = dev_idx;
+                err_frame[2] = marker;
+                err_frame[3] = feat_idx;
+                err_frame[4] = fn_sw;
+                err_frame[5] = code;
+                let mut out = Vec::new();
+                if !self.unsolicited_queue.is_empty() {
+                    out.append(&mut self.unsolicited_queue);
+                }
+                out.push(RawWireFrame::primary(err_frame));
+                return Ok(out);
+            }
+        }
+
+        let onboard_idx = self
+            .inner
+            .slot(dev_idx)
+            .and_then(|d| {
+                d.features
+                    .iter()
+                    .position(|(fid, _, _)| *fid == FeatureId::ONBOARD_PROFILES)
+            })
+            .map(|pos| (pos + 1) as u8);
+
+        if Some(feat_idx) == onboard_idx {
+            match fn_id {
+                0x06 => self.fn6_seen += 1,
+                0x07 => {
+                    self.fn7_seen += 1;
+                    self.write_chunks_seen += 1;
+                    if self.fail_on_write_chunk == Some(self.write_chunks_seen) {
+                        return Err(DomainError::Transport(
+                            "simulated mid-sector flash write timeout".into(),
+                        ));
+                    }
+                }
+                0x08 => {
+                    self.fn8_seen += 1;
+                    if self.corrupt_sector_on_abort {
+                        if let Some(dev) = self.inner.slot_mut(dev_idx) {
+                            if let Some(ob) = dev.onboard.as_mut() {
+                                if let Some(sec) = ob.sectors.get_mut(&1) {
+                                    sec[0] ^= 0xAA;
+                                }
+                            }
+                            dev.pending_write_addr = None;
+                        }
+                        return Ok(vec![RawWireFrame::primary(vec![
+                            ReportId::Long.as_byte(),
+                            dev_idx,
+                            feat_idx,
+                            fn_sw,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ])]);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut frames = self.inner.handle_output_report(output_bytes)?;
+        if Some(feat_idx) == onboard_idx && fn_id == 0x05 && self.fn8_seen > 0 {
+            let corrupt =
+                self.corrupt_readback_always || (self.corrupt_readback_once && self.fn8_seen == 1);
+            if corrupt {
+                if let Some(last) = frames.last_mut() {
+                    if last.bytes.len() > 4 {
+                        last.bytes[4] ^= 0xFF;
+                    }
+                }
+            }
+        }
+        if !self.unsolicited_queue.is_empty() {
+            let mut merged = std::mem::take(&mut self.unsolicited_queue);
+            merged.extend(frames);
+            frames = merged;
+        }
+        Ok(frames)
+    }
+}
+
+fn scenario_antibrick_non_idempotent_flash_write_abort(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC547), 0xAB01_0001)?;
+
+    let mut rx_a = VirtualReceiverFirmware::lightspeed_20b();
+    rx_a.attach_slot(0x01, profiles::g_pro_x_superlight());
+    let mut fault_a = FaultInjectingResponder::new(rx_a);
+    fault_a.fail_on_write_chunk = Some(3);
+    fault_a.corrupt_sector_on_abort = false;
+
+    let mut session_a = DeviceSession::new(
+        VirtualHidTransport::open(&iface, 0x01, fault_a).map_err(|e| e.to_string())?,
+    );
+    session_a.discover().map_err(|e| e.to_string())?;
+    let mut backups_a = InMemoryBackupStore::new();
+    let mut profile = OnboardProfile::new(0, "AbortTest".into());
+    profile.polling_rate = Some(PollingRate::Hz500);
+    let err_a = session_a.write_onboard_profile(&profile, &mut backups_a, 1_700_001_000);
+    ctx.check(err_a.is_err(), "mid-write timeout must return error")?;
+    let resp_a = session_a.transport().responder();
+    ctx.check(
+        resp_a.fn6_seen == 1,
+        &format!("expected exactly 1 fn 6 begin, got {}", resp_a.fn6_seen),
+    )?;
+    ctx.check(
+        resp_a.fn7_seen == 3,
+        &format!(
+            "expected zero retries on failed chunk 3 (fn7_seen=3), got {}",
+            resp_a.fn7_seen
+        ),
+    )?;
+    ctx.check(
+        resp_a.fn8_seen == 1,
+        &format!("expected 1 best-effort fn 8 abort, got {}", resp_a.fn8_seen),
+    )?;
+    ctx.check(
+        !session_a.is_read_only(),
+        "clean abort with intact readback must not latch read-only",
+    )?;
+    ctx.count_frames(session_a.transport());
+
+    let mut rx_b = VirtualReceiverFirmware::lightspeed_20b();
+    rx_b.attach_slot(0x01, profiles::g_pro_x_superlight());
+    let mut fault_b = FaultInjectingResponder::new(rx_b);
+    fault_b.fail_on_write_chunk = Some(2);
+    fault_b.corrupt_sector_on_abort = true;
+    let mut session_b = DeviceSession::new(
+        VirtualHidTransport::open(&iface, 0x01, fault_b).map_err(|e| e.to_string())?,
+    );
+    session_b.discover().map_err(|e| e.to_string())?;
+    let mut backups_b = InMemoryBackupStore::new();
+    let _ = session_b.write_onboard_profile(&profile, &mut backups_b, 1_700_001_001);
+    ctx.check(
+        session_b.is_read_only(),
+        "corrupted sector after abort must latch session read-only",
+    )?;
+    let tx_before_ro = session_b.transport().recorded_exchanges().len();
+    let follow_up = session_b.set_polling_rate(PollingRate::Hz1000);
+    ctx.check(
+        matches!(follow_up, Err(DomainError::ReadOnlyMode { .. }))
+            && session_b.transport().recorded_exchanges().len() == tx_before_ro,
+        "latched read-only session must emit 0 TX",
+    )?;
+    ctx.count_frames(session_b.transport());
+
+    Ok("non-idempotent 0x8100 timeout aborted after 1 attempt with 0 chunk retries and 1 best-effort fn 8".into())
+}
+
+fn scenario_antibrick_post_write_readback_rollback(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC547), 0xAB01_0002)?;
+    let mut profile = OnboardProfile::new(0, "RollbackTest".into());
+    profile.polling_rate = Some(PollingRate::Hz500);
+
+    let mut rx_a = VirtualReceiverFirmware::lightspeed_20b();
+    rx_a.attach_slot(0x01, profiles::g_pro_x_superlight());
+    let mut fault_a = FaultInjectingResponder::new(rx_a);
+    fault_a.corrupt_readback_once = true;
+    let mut session_a = DeviceSession::new(
+        VirtualHidTransport::open(&iface, 0x01, fault_a).map_err(|e| e.to_string())?,
+    );
+    session_a.discover().map_err(|e| e.to_string())?;
+    let (original_sector, _) = session_a
+        .read_onboard_profile(0)
+        .map_err(|e| e.to_string())?;
+    let mut backups_a = InMemoryBackupStore::new();
+    let err_a = session_a.write_onboard_profile(&profile, &mut backups_a, 1_700_002_000);
+    ctx.check(err_a.is_err(), "readback mismatch must return error")?;
+    ctx.check(
+        session_a.transport().responder().fn6_seen == 2
+            && session_a.transport().responder().fn8_seen == 2,
+        "expected exactly 1 write + 1 automatic rollback write",
+    )?;
+    ctx.check(
+        !session_a.is_read_only(),
+        "verified rollback should not latch session read-only",
+    )?;
+    let (after_rollback, _) = session_a
+        .read_onboard_profile(0)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        after_rollback == original_sector,
+        "rollback did not restore original sector bytes",
+    )?;
+    ctx.count_frames(session_a.transport());
+
+    let mut rx_b = VirtualReceiverFirmware::lightspeed_20b();
+    rx_b.attach_slot(0x01, profiles::g_pro_x_superlight());
+    let mut fault_b = FaultInjectingResponder::new(rx_b);
+    fault_b.corrupt_readback_always = true;
+    let mut session_b = DeviceSession::new(
+        VirtualHidTransport::open(&iface, 0x01, fault_b).map_err(|e| e.to_string())?,
+    );
+    session_b.discover().map_err(|e| e.to_string())?;
+    let mut backups_b = InMemoryBackupStore::new();
+    let err_b = session_b.write_onboard_profile(&profile, &mut backups_b, 1_700_002_001);
+    ctx.check(err_b.is_err(), "double readback mismatch must return error")?;
+    ctx.check(
+        session_b.is_read_only(),
+        "failed rollback verification must latch session read-only",
+    )?;
+    let tx_before_ro = session_b.transport().recorded_exchanges().len();
+    let blocked = session_b.set_polling_rate(PollingRate::Hz1000);
+    ctx.check(
+        matches!(blocked, Err(DomainError::ReadOnlyMode { .. }))
+            && session_b.transport().recorded_exchanges().len() == tx_before_ro,
+        "read-only latch after rollback failure must emit 0 TX",
+    )?;
+    ctx.count_frames(session_b.transport());
+
+    Ok("post-write readback mismatch triggered 1-shot rollback recovery and latched read-only on double failure".into())
+}
+
+fn scenario_antibrick_wire_sector0_and_rom_block(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC547), 0xAB01_0003)?;
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(0x01, profiles::g_pro_x_superlight());
+    let mut session =
+        DeviceSession::new(VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?);
+    session.discover().map_err(|e| e.to_string())?;
+    let tx_before = session.transport().recorded_exchanges().len();
+
+    for forbidden_sector in [0u16, 256, 257, 65535] {
+        let res = hidpp::codec::onboard_profiles::encode_memory_addr_write(
+            0x01,
+            0x08,
+            forbidden_sector,
+            0,
+            256,
+        );
+        ctx.check(
+            matches!(res, Err(DomainError::ReadOnlyMode { .. })),
+            &format!("wire encoder must block sector {forbidden_sector}"),
+        )?;
+    }
+
+    ctx.check(
+        session.transport().recorded_exchanges().len() == tx_before
+            && session.transport().responder().total_onboard_flash_writes == 0,
+        "sector-0 and ROM blocks must emit 0 TX",
+    )?;
+    ctx.count_frames(session.transport());
+    Ok(
+        "wire-level encode_memory_addr_write blocked sector 0 and ROM sectors >= 256 with 0 TX"
+            .into(),
+    )
+}
+
+fn scenario_antibrick_eng_hidden_obsolete_and_forbidden_ranges(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC547), 0xAB01_0004)?;
+
+    for flag in [
+        hidpp::feature_entry::FEATURE_FLAG_ENG_HIDDEN,
+        hidpp::feature_entry::FEATURE_FLAG_OBSOLETE,
+    ] {
+        let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+        let mut fw = profiles::g_pro_x_superlight();
+        for (fid, flags, _) in &mut fw.features {
+            if *fid == FeatureId::REPORT_RATE {
+                *flags |= flag;
+            }
+        }
+        rx.attach_slot(0x01, fw);
+        let mut session = DeviceSession::new(
+            VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?,
+        );
+        session.discover().map_err(|e| e.to_string())?;
+        let tx_before = session.transport().recorded_exchanges().len();
+        let err = session.set_polling_rate(PollingRate::Hz500);
+        ctx.check(
+            matches!(err, Err(DomainError::ReadOnlyMode { .. })),
+            &format!("flag 0x{flag:02X} must reject write with ReadOnlyMode"),
+        )?;
+        ctx.check(
+            session.is_read_only()
+                && session.transport().recorded_exchanges().len() == tx_before
+                && session.transport().responder().total_write_commands == 0,
+            &format!("flag 0x{flag:02X} must latch read-only with 0 TX"),
+        )?;
+        ctx.count_frames(session.transport());
+    }
+
+    let samples = [
+        u16::from_be_bytes([0, 192]),
+        u16::from_be_bytes([0, 217]),
+        u16::from_be_bytes([24, 0]),
+        u16::from_be_bytes([24, 255]),
+        u16::from_be_bytes([30, 0]),
+        u16::from_be_bytes([30, 255]),
+    ];
+    for raw in samples {
+        let fid = FeatureId(raw);
+        let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+        rx.attach_slot(0x01, profiles::g_pro_x_superlight());
+        let mut session = DeviceSession::new(
+            VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?,
+        );
+        session.discover().map_err(|e| e.to_string())?;
+        let tx_before = session.transport().recorded_exchanges().len();
+        let res = session.write_feature_checked(fid, ReportId::Long, 0, &[0x01]);
+        ctx.check(
+            matches!(res, Err(DomainError::ReadOnlyMode { .. }))
+                && session.is_read_only()
+                && session.transport().recorded_exchanges().len() == tx_before
+                && session.transport().responder().total_write_commands == 0,
+            &format!("forbidden feature {fid} must latch read-only with 0 TX"),
+        )?;
+        ctx.check(
+            hidpp::FeatureSafetyPolicy::is_explicitly_forbidden(fid)
+                && !hidpp::FeatureSafetyPolicy::is_readable(fid)
+                && !hidpp::FeatureSafetyPolicy::is_writable(fid),
+            &format!("FeatureSafetyPolicy must forbid {fid}"),
+        )?;
+        ctx.count_frames(session.transport());
+    }
+
+    Ok("eng_hidden/obsolete feature flags and all forbidden DFU/engineering/hidden/reset ranges blocked with 0 TX".into())
+}
+
+fn scenario_antibrick_sleep_wake_and_unsolicited_events(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC547), 0xAB01_0005)?;
+    let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+    rx.attach_slot(0x01, profiles::g_pro_x_superlight());
+    let mut fault = FaultInjectingResponder::new(rx);
+
+    let mut wrong_sw = vec![0u8; 20];
+    wrong_sw[0] = ReportId::Long.as_byte();
+    wrong_sw[1] = 0x01;
+    wrong_sw[2] = 0x00;
+    wrong_sw[3] = 0x10;
+    wrong_sw[4] = 0x99;
+    let mut wrong_dev = vec![0u8; 20];
+    wrong_dev[0] = ReportId::Long.as_byte();
+    wrong_dev[1] = 0x02;
+    wrong_dev[2] = 0x00;
+    wrong_dev[3] = 0x1A;
+    wrong_dev[4] = 0x99;
+    let mut wrong_feat = vec![0u8; 20];
+    wrong_feat[0] = ReportId::Long.as_byte();
+    wrong_feat[1] = 0x01;
+    wrong_feat[2] = 0x04;
+    wrong_feat[3] = 0x1A;
+    wrong_feat[4] = 0x99;
+    fault.unsolicited_queue = vec![
+        RawWireFrame::primary(wrong_sw),
+        RawWireFrame::primary(wrong_dev),
+        RawWireFrame::primary(wrong_feat),
+    ];
+    fault.injected_error_code = Some((hidpp::packet::HIDPP10_ERROR_INDEX, 0x09));
+    fault.inject_errors_remaining = 1;
+
+    let mut session = DeviceSession::new(
+        VirtualHidTransport::open(&iface, 0x01, fault).map_err(|e| e.to_string())?,
+    );
+    let ping_req = root::encode_ping(0x01, 0x5A).map_err(|e| e.to_string())?;
+    let resp = session
+        .transport_mut()
+        .exchange(&ping_req)
+        .map_err(|e| e.to_string())?;
+    let ver = root::decode_ping(&resp, 0x5A).map_err(|e| e.to_string())?;
+    ctx.check(
+        ver.major == 4 && ver.minor == 2,
+        "sleep-wake ping must succeed with real device version, ignoring unsolicited frames",
+    )?;
+    ctx.check(
+        session.transport().total_sleeps_ms() == vec![40],
+        "expected [40] ms sleep-wake retry backoff",
+    )?;
+    ctx.count_frames(session.transport());
+
+    session.discover().map_err(|e| e.to_string())?;
+    ctx.check(
+        session
+            .read_battery()
+            .map_err(|e| e.to_string())?
+            .percentage
+            == 87,
+        "session state corrupted after sleep-wake + unsolicited events",
+    )?;
+    ctx.count_frames(session.transport());
+
+    Ok("sleeping wireless 0x8F/0x09 wake retry recovered while ignoring 3 interleaved unsolicited frames".into())
+}
+
+fn scenario_antibrick_ghub_coexistence_busy_backoff(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    let iface = single_rx_iface(UsbId::logitech(0xC547), 0xAB01_0006)?;
+    let ping_req = root::encode_ping(0x01, 0x5A).map_err(|e| e.to_string())?;
+
+    for (marker, code, label) in [
+        (hidpp::packet::HIDPP10_ERROR_INDEX, 0x09u8, "0x8F/0x09"),
+        (hidpp::packet::HIDPP_ERROR_INDEX, 0x0Bu8, "0xFF/0x0B"),
+    ] {
+        let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+        rx.attach_slot(0x01, profiles::g_pro_x_superlight());
+        let mut fault = FaultInjectingResponder::new(rx);
+        fault.injected_error_code = Some((marker, code));
+        fault.inject_errors_remaining = 2;
+
+        let mut transport =
+            VirtualHidTransport::open(&iface, 0x01, fault).map_err(|e| e.to_string())?;
+        let resp = transport.exchange(&ping_req).map_err(|e| e.to_string())?;
+        let ver = root::decode_ping(&resp, 0x5A).map_err(|e| e.to_string())?;
+        ctx.check(
+            ver.major == 4 && ver.minor == 2,
+            &format!("{label} contention failed to recover"),
+        )?;
+        ctx.check(
+            transport.total_sleeps_ms() == vec![40, 80],
+            &format!("expected [40, 80] backoff for {label}"),
+        )?;
+
+        transport.clear_recorded_exchanges();
+        transport.responder_mut().injected_error_code = Some((marker, code));
+        transport.responder_mut().inject_errors_remaining = 2;
+        let single_resp = transport
+            .exchange_non_idempotent(&ping_req)
+            .map_err(|e| e.to_string())?;
+        ctx.check(
+            single_resp.check_error().is_err(),
+            &format!("exchange_non_idempotent must not retry {label}"),
+        )?;
+        ctx.check(
+            transport.recorded_exchanges().len() == 1 && transport.total_sleeps_ms().is_empty(),
+            &format!("exchange_non_idempotent emitted retries/sleeps for {label}"),
+        )?;
+        ctx.count_frames(&transport);
+    }
+
+    Ok("G HUB coexistence 0x8F/0x09 and 0xFF/0x0B recovered via [40,80] backoff; non-idempotent path used 0 retries".into())
 }
