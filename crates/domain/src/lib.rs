@@ -1,10 +1,13 @@
 //! Pure domain models, invariants, and ports for LibreGHub.
 
+pub mod acoustic_dsp;
 pub mod app_profile_rule;
+pub mod assignment_action;
 pub mod auto_power_off;
 pub mod auto_switch_config;
 pub mod auto_switch_store;
 pub mod battery_alert;
+pub mod battery_estimate;
 pub mod battery_status;
 pub mod bug_report;
 pub mod button_action;
@@ -18,13 +21,16 @@ pub mod device_kind;
 pub mod domain_error;
 pub mod dpi_config;
 pub mod dpi_stage;
+pub mod extended_lighting;
 pub mod fn_inversion;
+pub mod full_import_report;
 pub mod game_mode;
 pub mod headset_eq;
 pub mod import_report;
 pub mod import_warning;
 pub mod imported_profile;
 pub mod key_led_color;
+pub mod keyboard_layout;
 pub mod lift_off_distance;
 pub mod lighting_config;
 pub mod lighting_effect;
@@ -41,13 +47,20 @@ pub mod profile_repository;
 pub mod rgb_color;
 pub mod semver;
 pub mod sidetone_level;
+pub mod smart_shift;
+pub mod software_macro;
+pub mod software_profile;
+pub mod software_profile_store;
 pub mod usb_id;
 
+pub use acoustic_dsp::{AcousticDspPreset, STANDARD_EQ_FREQUENCIES_HZ};
 pub use app_profile_rule::{normalize_process_name, AppProfileRule};
+pub use assignment_action::{AssignmentAction, AssignmentBinding};
 pub use auto_power_off::AutoPowerOffTimeout;
 pub use auto_switch_config::AutoSwitchConfig;
 pub use auto_switch_store::AutoSwitchStore;
 pub use battery_alert::{BatteryAlertConfig, BatteryAlertEvent, BatteryAlertTracker};
+pub use battery_estimate::{estimate_battery_hours, BatteryTimeEstimate};
 pub use battery_status::BatteryStatus;
 pub use bug_report::{
     redact_report_text, BugReport, BugReportCapabilities, BugReportDevice, BugReportFeature,
@@ -64,7 +77,9 @@ pub use device_kind::DeviceKind;
 pub use domain_error::DomainError;
 pub use dpi_config::DpiConfig;
 pub use dpi_stage::DpiStage;
+pub use extended_lighting::{ExtendedLightingEffect, WaveDirection, ZoneLightingConfig};
 pub use fn_inversion::FnInversionState;
+pub use full_import_report::{FullImportReport, ImportedHeadsetEq, ImportedPerKeyLayout};
 pub use game_mode::{
     GameModeConfig, GAME_MODE_ALL_KNOWN_MASK, GAME_MODE_CAPS_LOCK, GAME_MODE_INSERT,
     GAME_MODE_NUM_LOCK, GAME_MODE_SCROLL_LOCK, GAME_MODE_WINDOWS,
@@ -77,6 +92,7 @@ pub use key_led_color::{
     expand_key_group, format_key_code, key_name, parse_key_code, parse_key_selector,
     tkl_matrix_keys, validate_key_code, KeyLedColor,
 };
+pub use keyboard_layout::KeyboardLayout;
 pub use lift_off_distance::LiftOffDistance;
 pub use lighting_config::LightingConfig;
 pub use lighting_effect::LightingEffect;
@@ -95,4 +111,8 @@ pub use semver::{
     validate_release_url, PreReleaseId, SemVer, UpdateStatus, PINNED_RELEASES_TAG_PREFIX,
 };
 pub use sidetone_level::SidetoneLevel;
+pub use smart_shift::{SmartShiftConfig, SmartShiftMode};
+pub use software_macro::{MacroPlaybackMode, SoftwareMacro};
+pub use software_profile::SoftwareProfile;
+pub use software_profile_store::SoftwareProfileStore;
 pub use usb_id::UsbId;

@@ -1,6 +1,6 @@
 //! Per-application auto-switch profile rule and process-name normalization.
 
-use crate::{DomainError, DpiStage, LightingConfig, PollingRate};
+use crate::{DomainError, DpiStage, HeadsetEqPreset, LightingConfig, PollingRate};
 
 /// Maps a normalized executable basename to hardware overrides on a target device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +21,14 @@ pub struct AppProfileRule {
     pub target_polling_rate: Option<PollingRate>,
     /// Optional RGB lighting zone override.
     pub target_lighting: Option<LightingConfig>,
+    /// Optional local software profile ID override.
+    pub target_software_profile_id: Option<String>,
+    /// Optional custom per-key RGB theme override.
+    pub target_per_key_theme: Option<String>,
+    /// Optional headset EQ preset override.
+    pub target_eq_preset: Option<HeadsetEqPreset>,
+    /// Optional keyboard Game Mode toggle override.
+    pub target_game_mode: Option<bool>,
     /// Whether this rule participates in foreground matching.
     pub enabled: bool,
 }
@@ -53,10 +61,50 @@ impl AppProfileRule {
             target_dpi,
             target_polling_rate,
             target_lighting,
+            target_software_profile_id: None,
+            target_per_key_theme: None,
+            target_eq_preset: None,
+            target_game_mode: None,
             enabled,
         };
         rule.validate()?;
         Ok(rule)
+    }
+
+    /// Sets the target local software profile ID override and validates it.
+    pub fn with_software_profile_id(
+        mut self,
+        profile_id: impl Into<String>,
+    ) -> Result<Self, DomainError> {
+        let id = profile_id.into();
+        validate_rule_id(&id)?;
+        self.target_software_profile_id = Some(id);
+        Ok(self)
+    }
+
+    /// Sets the target custom per-key RGB theme override and validates it.
+    pub fn with_per_key_theme(
+        mut self,
+        theme_name: impl Into<String>,
+    ) -> Result<Self, DomainError> {
+        let name = theme_name.into().trim().to_string();
+        validate_theme_name(&name)?;
+        self.target_per_key_theme = Some(name);
+        Ok(self)
+    }
+
+    /// Sets the target headset equalizer preset override.
+    #[must_use]
+    pub fn with_eq_preset(mut self, preset: HeadsetEqPreset) -> Self {
+        self.target_eq_preset = Some(preset);
+        self
+    }
+
+    /// Sets the target keyboard Game Mode override.
+    #[must_use]
+    pub fn with_game_mode(mut self, enabled: bool) -> Self {
+        self.target_game_mode = Some(enabled);
+        self
     }
 
     /// Validates all invariants on this rule, including bounds on public fields.
@@ -96,10 +144,22 @@ impl AppProfileRule {
             LightingConfig::new(lighting.zone_id, lighting.effect, lighting.brightness)?;
         }
 
+        if let Some(profile_id) = &self.target_software_profile_id {
+            validate_rule_id(profile_id)?;
+        }
+
+        if let Some(theme_name) = &self.target_per_key_theme {
+            validate_theme_name(theme_name)?;
+        }
+
         if self.target_slot.is_none()
             && self.target_dpi.is_none()
             && self.target_polling_rate.is_none()
             && self.target_lighting.is_none()
+            && self.target_software_profile_id.is_none()
+            && self.target_per_key_theme.is_none()
+            && self.target_eq_preset.is_none()
+            && self.target_game_mode.is_none()
         {
             return Err(DomainError::Validation(
                 "auto-switch rule must specify at least one target action".into(),
@@ -179,6 +239,15 @@ fn validate_device_id(device_id: &str) -> Result<(), DomainError> {
         return Err(DomainError::Validation(format!(
             "invalid auto-switch target device id '{device_id}'"
         )));
+    }
+    Ok(())
+}
+
+fn validate_theme_name(name: &str) -> Result<(), DomainError> {
+    if name.trim().is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+        return Err(DomainError::Validation(
+            "target_per_key_theme must be 1..=64 printable characters".into(),
+        ));
     }
     Ok(())
 }
