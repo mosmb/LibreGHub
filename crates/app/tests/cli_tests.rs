@@ -1606,3 +1606,155 @@ fn check_update_and_bug_report_path_safety_work_offline() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_wave2_parity_commands_json_and_usage_errors() {
+    let profiles = run_cli_args(&["--mock", "--json", "profiles"]);
+    assert_eq!(profiles.exit_code, EXIT_OK);
+    let p_json = parse_ok_json(&profiles.stdout);
+    assert!(p_json.get("count").and_then(JsonValue::as_i64).unwrap_or(0) >= 3);
+
+    let applied = run_cli_args(&["--mock", "--json", "apply-profile", "fps-pro"]);
+    assert_eq!(applied.exit_code, EXIT_OK);
+    let a_json = parse_ok_json(&applied.stdout);
+    assert_eq!(
+        a_json.get("dpi_applied").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        a_json
+            .get("smart_shift_applied")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    let copied = run_cli_args(&["--mock", "--json", "copy-to-onboard", "fps-pro", "1"]);
+    assert_eq!(copied.exit_code, EXIT_OK);
+    let c_json = parse_ok_json(&copied.stdout);
+    assert_eq!(c_json.get("slot").and_then(JsonValue::as_i64), Some(1));
+    assert_eq!(
+        c_json.get("backup_slot").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        c_json.get("verified_name").and_then(JsonValue::as_str),
+        Some("Onboard Slot 1")
+    );
+
+    let angle = run_cli_args(&["--mock", "--json", "set-angle-snapping", "on"]);
+    assert_eq!(angle.exit_code, EXIT_OK);
+    assert_eq!(
+        parse_ok_json(&angle.stdout)
+            .get("enabled")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        run_cli_args(&["--mock", "--json", "set-angle-snapping", "maybe"]).exit_code,
+        EXIT_USAGE
+    );
+
+    let ss = run_cli_args(&[
+        "--mock",
+        "--json",
+        "set-smartshift",
+        "freespin",
+        "--threshold",
+        "24",
+    ]);
+    assert_eq!(ss.exit_code, EXIT_OK);
+    let ss_json = parse_ok_json(&ss.stdout);
+    assert_eq!(
+        ss_json.get("mode").and_then(JsonValue::as_str),
+        Some("free_spin")
+    );
+    assert_eq!(
+        ss_json.get("threshold").and_then(JsonValue::as_i64),
+        Some(24)
+    );
+    assert_eq!(
+        run_cli_args(&[
+            "--mock",
+            "--json",
+            "set-smartshift",
+            "ratchet",
+            "--threshold",
+            "0"
+        ])
+        .exit_code,
+        EXIT_USAGE
+    );
+
+    let wave = run_cli_args(&["--mock", "--json", "set-rgb", "wave", "--zone", "0"]);
+    assert_eq!(wave.exit_code, EXIT_OK);
+    assert_eq!(
+        parse_ok_json(&wave.stdout)
+            .get("effect")
+            .and_then(JsonValue::as_str),
+        Some("wave")
+    );
+    assert_eq!(
+        run_cli_args(&[
+            "--mock",
+            "--json",
+            "set-rgb",
+            "starlight",
+            "#FFEEAA",
+            "--sky",
+            "#001122",
+            "--zone",
+            "1",
+        ])
+        .exit_code,
+        EXIT_OK
+    );
+    assert_eq!(
+        run_cli_args(&["--mock", "--json", "set-rgb", "ripple", "#38BDF8"]).exit_code,
+        EXIT_OK
+    );
+    assert_eq!(
+        run_cli_args(&["--mock", "--json", "set-rgb", "screen-sampler"]).exit_code,
+        EXIT_OK
+    );
+    assert_eq!(
+        run_cli_args(&["--mock", "--json", "set-rgb", "audio-viz"]).exit_code,
+        EXIT_OK
+    );
+
+    let dir = std::env::temp_dir().join(format!("libreghub-apo-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    for (target, file) in [
+        ("apo", "dsp.txt"),
+        ("pipewire", "filter-chain.conf"),
+        ("coreaudio", "au.json"),
+    ] {
+        let out_path = dir.join(file);
+        let out_str = out_path.to_string_lossy().to_string();
+        let res = run_cli_args(&[
+            "--mock",
+            "--json",
+            "export-apo",
+            "broadcaster",
+            "--out",
+            &out_str,
+            "--target",
+            target,
+        ]);
+        assert_eq!(res.exit_code, EXIT_OK, "export-apo failed for {target}");
+        assert!(out_path.is_file());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        run_cli_args(&["--mock", "--json", "export-apo", "broadcaster"]).exit_code,
+        EXIT_USAGE
+    );
+
+    let est = run_cli_args(&["--mock", "--json", "battery-estimate"]);
+    assert_eq!(est.exit_code, EXIT_OK);
+    let est_json = parse_ok_json(&est.stdout);
+    let devs = est_json
+        .get("devices")
+        .and_then(JsonValue::as_array)
+        .expect("devices array");
+    assert!(!devs.is_empty());
+}

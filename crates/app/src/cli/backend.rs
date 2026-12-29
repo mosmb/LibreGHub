@@ -5,17 +5,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use data::{
     default_auto_switch_path, default_backups_dir, default_per_key_themes_path,
-    default_preferences_path, import_profile_from_file, validate_backup_for_restore,
-    AppPreferences, FileAutoSwitchStore, FileBackupStore, FilePerKeyThemeStore,
-    FilePreferencesStore, InMemoryBackupStore,
+    default_preferences_path, default_software_profiles_path, import_profile_from_file,
+    validate_backup_for_restore, AppPreferences, FileAutoSwitchStore, FileBackupStore,
+    FilePerKeyThemeStore, FilePreferencesStore, FileSoftwareProfileStore, InMemoryBackupStore,
 };
 use domain::{
     normalize_process_name, AppProfileRule, AutoPowerOffTimeout, AutoSwitchConfig, AutoSwitchStore,
     BatteryAlertConfig, BatteryStatus, ButtonAction, ButtonMapping, ConnectionMode,
-    CustomPerKeyTheme, DeviceCapability, DeviceKind, DomainError, DpiStage, FnInversionState,
-    GameModeConfig, HeadsetEqConfig, LightingConfig, LightingEffect, LightingSyncDeviceResult,
-    LightingSyncReport, MacroStep, OnboardBackupStore, OnboardProfile, PerKeyLightingFrame,
-    PollingRate, ProfileBackup, SidetoneLevel, UsbId,
+    CustomPerKeyTheme, DeviceCapability, DeviceKind, DomainError, DpiConfig, DpiStage,
+    ExtendedLightingEffect, FnInversionState, GameModeConfig, HeadsetEqConfig, LightingConfig,
+    LightingEffect, LightingSyncDeviceResult, LightingSyncReport, MacroStep, OnboardBackupStore,
+    OnboardProfile, PerKeyLightingFrame, PollingRate, ProfileBackup, SidetoneLevel,
+    SmartShiftConfig, SmartShiftMode, SoftwareProfile, SoftwareProfileStore, UsbId, WaveDirection,
+    ZoneLightingConfig,
 };
 use hid_windows::{redact_sensitive_text, sanitize_device_label, NativeHidTransport};
 use hidpp::{
@@ -25,6 +27,7 @@ use hidpp::{
 
 use crate::backup_scope::DeviceIdScopedBackupStore;
 use crate::cli::args::{LodLevel, DEFAULT_RGB_BRIGHTNESS};
+use crate::host_engine::{apply_software_profile_to_session, AppliedProfileSummary};
 
 /// Read-only snapshot of a discovered peripheral exposed to CLI commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +203,64 @@ pub trait CliBackend {
 
     /// Evaluates auto-switch rules against `foreground_app`, skipping read-only devices (0 TX).
     fn apply_auto_switch(&mut self, foreground_app: Option<&str>) -> bool;
+
+    /// Lists local software profiles.
+    fn list_software_profiles(&self) -> Result<Vec<SoftwareProfile>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    /// Applies a local software profile (RAM/live) to device at `index`.
+    fn apply_software_profile(
+        &mut self,
+        _index: usize,
+        id: &str,
+    ) -> Result<AppliedProfileSummary, DomainError> {
+        Err(DomainError::Validation(format!(
+            "software profile '{id}' not found"
+        )))
+    }
+
+    /// Copies hardware-compatible settings from a local software profile into an onboard slot
+    /// with mandatory pre-write backup and readback verification.
+    fn copy_software_profile_to_onboard(
+        &mut self,
+        _index: usize,
+        id: &str,
+        _slot_one_based: u8,
+    ) -> Result<(ProfileBackup, OnboardProfile), DomainError> {
+        Err(DomainError::Validation(format!(
+            "software profile '{id}' not found"
+        )))
+    }
+
+    /// Sets optical sensor angle snapping (`0x2230`) on device at `index`.
+    fn set_angle_snapping(&mut self, _index: usize, _enabled: bool) -> Result<(), DomainError> {
+        Err(DomainError::UnsupportedFeature(
+            "angle snapping (0x2230) unsupported by backend".into(),
+        ))
+    }
+
+    /// Sets scroll wheel SmartShift configuration (`0x2110`/`0x2111`) on device at `index`.
+    fn set_smart_shift(
+        &mut self,
+        _index: usize,
+        _config: SmartShiftConfig,
+    ) -> Result<(), DomainError> {
+        Err(DomainError::UnsupportedFeature(
+            "SmartShift (0x2110/0x2111) unsupported by backend".into(),
+        ))
+    }
+
+    /// Applies an extended RAM-only zone lighting config (`0x8071`/`0x8070`) on device at `index`.
+    fn set_zone_lighting(
+        &mut self,
+        _index: usize,
+        _config: &ZoneLightingConfig,
+    ) -> Result<(), DomainError> {
+        Err(DomainError::UnsupportedFeature(
+            "extended zone lighting unsupported by backend".into(),
+        ))
+    }
 }
 
 struct ManagedSession<T: HidTransport> {
@@ -215,6 +276,8 @@ pub struct SessionCliBackend<T: HidTransport> {
     backup_store: Box<dyn OnboardBackupStore>,
     theme_store: Option<FilePerKeyThemeStore>,
     memory_themes: Vec<CustomPerKeyTheme>,
+    software_profile_store: Option<FileSoftwareProfileStore>,
+    memory_software_profiles: Vec<SoftwareProfile>,
     preferences_store: Option<FilePreferencesStore>,
     preferences: AppPreferences,
     auto_switch_config: AutoSwitchConfig,
@@ -251,6 +314,7 @@ impl MockCliBackend {
                 let _ = backend.backup_store.save_backup(&seed);
             }
         }
+        backend.memory_software_profiles = seed_mock_software_profiles();
         backend
     }
 
@@ -309,6 +373,9 @@ impl LiveCliBackend {
             Box::new(FileBackupStore::new(default_backups_dir())),
         );
         backend.theme_store = Some(FilePerKeyThemeStore::new(default_per_key_themes_path()));
+        backend.software_profile_store = Some(FileSoftwareProfileStore::new(
+            default_software_profiles_path(),
+        ));
         let prefs_store = FilePreferencesStore::new(default_preferences_path());
         backend.preferences = prefs_store.load().unwrap_or_default();
         backend.preferences_store = Some(prefs_store);
@@ -347,6 +414,8 @@ impl<T: HidTransport> SessionCliBackend<T> {
             backup_store,
             theme_store: None,
             memory_themes: Vec::new(),
+            software_profile_store: None,
+            memory_software_profiles: Vec::new(),
             preferences_store: None,
             preferences: AppPreferences::default(),
             auto_switch_config: AutoSwitchConfig::default(),
@@ -1070,6 +1139,159 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
         }
         applied_any
     }
+
+    fn list_software_profiles(&self) -> Result<Vec<SoftwareProfile>, DomainError> {
+        if let Some(store) = &self.software_profile_store {
+            store.load_profiles().map_err(sanitize_domain_error)
+        } else {
+            Ok(self.memory_software_profiles.clone())
+        }
+    }
+
+    fn apply_software_profile(
+        &mut self,
+        index: usize,
+        id: &str,
+    ) -> Result<AppliedProfileSummary, DomainError> {
+        let profiles = self.list_software_profiles()?;
+        let profile = profiles
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| DomainError::Validation(format!("software profile '{id}' not found")))?;
+        let themes = self.list_themes().unwrap_or_default();
+        let entry = self.entry_mut(index)?;
+        Self::ensure_writable(entry)?;
+        let summary = apply_software_profile_to_session(&mut entry.session, &profile, &themes)
+            .map_err(sanitize_domain_error)?;
+        if summary.dpi_applied {
+            if let Some(stage) = profile.dpi.as_ref().and_then(|d| d.current()) {
+                entry.snapshot.dpi = Some(stage);
+            }
+        }
+        if summary.polling_rate_applied {
+            entry.snapshot.polling_rate = profile.polling_rate;
+        }
+        self.sync_snapshot(index);
+        Ok(summary)
+    }
+
+    fn copy_software_profile_to_onboard(
+        &mut self,
+        index: usize,
+        id: &str,
+        slot_one_based: u8,
+    ) -> Result<(ProfileBackup, OnboardProfile), DomainError> {
+        let slot_zero = slot_one_based
+            .checked_sub(1)
+            .ok_or_else(|| DomainError::Validation("profile slot must be in 1..=5".into()))?;
+        let profiles = self.list_software_profiles()?;
+        let profile = profiles
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| DomainError::Validation(format!("software profile '{id}' not found")))?;
+        let onboard = profile.to_onboard_profile(slot_zero)?;
+        let entry = self
+            .entries
+            .get_mut(index)
+            .ok_or_else(|| DomainError::Validation(format!("device index {index} out of range")))?;
+        Self::ensure_writable(entry)?;
+        let mut scoped_store =
+            DeviceIdScopedBackupStore::new(self.backup_store.as_mut(), &entry.snapshot.id);
+        let backup = entry
+            .session
+            .write_onboard_profile(&onboard, &mut scoped_store, now_epoch_secs())
+            .map_err(sanitize_domain_error)?;
+        let (_, verified) = entry
+            .session
+            .read_onboard_profile(slot_zero)
+            .map_err(sanitize_domain_error)?;
+        entry.snapshot.active_profile_slot = Some(slot_one_based);
+        self.sync_snapshot(index);
+        Ok((backup, verified))
+    }
+
+    fn set_angle_snapping(&mut self, index: usize, enabled: bool) -> Result<(), DomainError> {
+        let entry = self.entry_mut(index)?;
+        Self::ensure_writable(entry)?;
+        entry
+            .session
+            .set_angle_snapping(enabled)
+            .map_err(sanitize_domain_error)
+    }
+
+    fn set_smart_shift(
+        &mut self,
+        index: usize,
+        config: SmartShiftConfig,
+    ) -> Result<(), DomainError> {
+        let entry = self.entry_mut(index)?;
+        Self::ensure_writable(entry)?;
+        entry
+            .session
+            .set_smart_shift(config)
+            .map_err(sanitize_domain_error)
+    }
+
+    fn set_zone_lighting(
+        &mut self,
+        index: usize,
+        config: &ZoneLightingConfig,
+    ) -> Result<(), DomainError> {
+        let entry = self.entry_mut(index)?;
+        Self::ensure_writable(entry)?;
+        entry
+            .session
+            .set_zone_lighting(config)
+            .map_err(sanitize_domain_error)
+    }
+}
+
+fn seed_mock_software_profiles() -> Vec<SoftwareProfile> {
+    let mut desktop = SoftwareProfile::new("desktop-default", "g-pro-x-lightspeed", "Desktop")
+        .expect("valid desktop profile");
+    desktop.is_persistent_default = true;
+    desktop.dpi = DpiConfig::new(
+        0,
+        vec![
+            DpiStage::symmetric(0, 800).expect("800"),
+            DpiStage::symmetric(1, 1600).expect("1600"),
+        ],
+    )
+    .ok();
+    desktop.angle_snapping = Some(false);
+    desktop.smart_shift = SmartShiftConfig::new(SmartShiftMode::Ratchet, 10).ok();
+    desktop.polling_rate = Some(PollingRate::Hz1000);
+
+    let mut fps = SoftwareProfile::new("fps-pro", "g-pro-x-lightspeed", "FPS Pro")
+        .expect("valid fps profile");
+    fps.dpi = DpiConfig::new(
+        0,
+        vec![
+            DpiStage::symmetric(0, 400).expect("400"),
+            DpiStage::symmetric(1, 800).expect("800"),
+        ],
+    )
+    .ok();
+    fps.dpi_shift_stage = Some(0);
+    fps.angle_snapping = Some(false);
+    fps.smart_shift = SmartShiftConfig::new(SmartShiftMode::Ratchet, 25).ok();
+    fps.polling_rate = Some(PollingRate::Hz2000);
+
+    let mut kb_wave = SoftwareProfile::new("wave-cyan", "g915-x-lightspeed-tkl", "Wave Cyan")
+        .expect("valid wave profile");
+    if let Ok(zone) = ZoneLightingConfig::new(
+        0,
+        ExtendedLightingEffect::Wave {
+            direction: WaveDirection::LeftToRight,
+            speed_ms: 1500,
+        },
+        90,
+        None,
+    ) {
+        kb_wave.lighting_zones.push(zone);
+    }
+
+    vec![desktop, fps, kb_wave]
 }
 
 fn now_epoch_secs() -> u64 {
