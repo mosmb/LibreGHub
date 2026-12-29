@@ -74,6 +74,7 @@ const IDC_ARROW: usize = 32512;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
+const SIZE_MINIMIZED: Wparam = 1;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
@@ -484,6 +485,7 @@ extern "system" {
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
     fn ReleaseCapture() -> Bool;
     fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+    fn IsIconic(hwnd: Hwnd) -> Bool;
     fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Bool;
     fn SetWinEventHook(
         event_min: Dword,
@@ -998,9 +1000,62 @@ impl Drop for ShellRuntime<'_> {
     }
 }
 
+struct CachedDibSurface {
+    mem_dc: MemDcGuard,
+    dib: GdiObjGuard,
+    bits_ptr: *mut c_void,
+    width: i32,
+    height: i32,
+}
+
+impl CachedDibSurface {
+    fn create(paint_dc: Hdc, width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        // SAFETY: `paint_dc` is a valid device context from BeginPaint.
+        let mem_dc = unsafe { CreateCompatibleDC(paint_dc) };
+        if mem_dc == 0 {
+            return None;
+        }
+        let mem_dc = MemDcGuard(mem_dc);
+        let bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: size_of::<BitmapInfoHeader>() as Dword,
+                bi_width: width,
+                // Negative biHeight creates a top-down DIB matching our framebuffer row order.
+                bi_height: -height,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                ..BitmapInfoHeader::default()
+            },
+            bmi_colors: [0],
+        };
+        let mut bits_ptr: *mut c_void = null_mut();
+        // SAFETY: `bmi` describes a 32-bit top-down RGB DIB matching `bits_ptr`.
+        let dib = unsafe { CreateDIBSection(paint_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, 0, 0) };
+        if dib == 0 {
+            return None;
+        }
+        let dib = GdiObjGuard(dib);
+        if bits_ptr.is_null() {
+            return None;
+        }
+        Some(Self {
+            mem_dc,
+            dib,
+            bits_ptr,
+            width,
+            height,
+        })
+    }
+}
+
 struct ShellState<'a> {
     callbacks: RefCell<&'a mut dyn ShellCallbacks>,
     font_cache: RefCell<FontCache>,
+    main_dib_cache: RefCell<Option<CachedDibSurface>>,
     pending_file_picker: Cell<bool>,
     config: ShellConfig,
     main_hwnd: Cell<Hwnd>,
@@ -1555,7 +1610,8 @@ fn paint_frame(hwnd: Hwnd, state: &ShellState<'_>, kind: WindowKind) {
     };
 
     if let Some(frame) = frame {
-        blit_frame_with_cleartype(paint_dc, &frame, &state.font_cache);
+        let cache = (kind == WindowKind::Main).then_some(&state.main_dib_cache);
+        blit_frame_with_cleartype(paint_dc, &frame, &state.font_cache, cache);
     }
     // SAFETY: pairs strictly with BeginPaint above with no RefMut borrows held.
     unsafe {
@@ -1563,10 +1619,45 @@ fn paint_frame(hwnd: Hwnd, state: &ShellState<'_>, kind: WindowKind) {
     }
 }
 
+fn blit_to_surface(
+    paint_dc: Hdc,
+    surf: &CachedDibSurface,
+    frame: &RenderedFrame,
+    font_cache: &RefCell<FontCache>,
+) {
+    let _bmp_select = SelectObjGuard::select(surf.mem_dc.0, surf.dib.0);
+    let byte_len = (surf.width as usize) * (surf.height as usize) * 4;
+    // SAFETY: CreateDIBSection allocated `width * height * 4` bytes writable until `dib` is deleted.
+    let dst = unsafe { std::slice::from_raw_parts_mut(surf.bits_ptr.cast::<u8>(), byte_len) };
+    frame.framebuffer.copy_to_bgra(dst);
+    // SAFETY: `surf.mem_dc.0` is a live memory DC owned by `CachedDibSurface`.
+    unsafe {
+        SetBkMode(surf.mem_dc.0, TRANSPARENT);
+    }
+    for cmd in &frame.texts {
+        draw_text_cmd(surf.mem_dc.0, cmd, font_cache);
+    }
+    // SAFETY: `paint_dc` and `surf.mem_dc.0` are valid and hold identically sized surfaces.
+    unsafe {
+        BitBlt(
+            paint_dc,
+            0,
+            0,
+            surf.width,
+            surf.height,
+            surf.mem_dc.0,
+            0,
+            0,
+            SRCCOPY,
+        );
+    }
+}
+
 fn blit_frame_with_cleartype(
     paint_dc: Hdc,
     frame: &RenderedFrame,
     font_cache: &RefCell<FontCache>,
+    dib_cache: Option<&RefCell<Option<CachedDibSurface>>>,
 ) {
     let w = frame.framebuffer.width as i32;
     let h = frame.framebuffer.height as i32;
@@ -1574,54 +1665,23 @@ fn blit_frame_with_cleartype(
         return;
     }
 
-    // SAFETY: `paint_dc` is a valid device context from BeginPaint.
-    let mem_dc = unsafe { CreateCompatibleDC(paint_dc) };
-    if mem_dc == 0 {
-        return;
-    }
-    let _mem_guard = MemDcGuard(mem_dc);
-
-    let bmi = BitmapInfo {
-        bmi_header: BitmapInfoHeader {
-            bi_size: size_of::<BitmapInfoHeader>() as Dword,
-            bi_width: w,
-            // Negative biHeight creates a top-down DIB matching our framebuffer row order.
-            bi_height: -h,
-            bi_planes: 1,
-            bi_bit_count: 32,
-            bi_compression: BI_RGB,
-            ..BitmapInfoHeader::default()
-        },
-        bmi_colors: [0],
-    };
-
-    let mut bits_ptr: *mut c_void = null_mut();
-    // SAFETY: `bmi` describes a 32-bit top-down RGB DIB matching `bits_ptr`.
-    let dib = unsafe { CreateDIBSection(paint_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, 0, 0) };
-    if dib == 0 || bits_ptr.is_null() {
-        return;
-    }
-    let _dib_guard = GdiObjGuard(dib);
-    // Declared after `_dib_guard` so Rust drops `_bmp_select` before `DeleteObject(dib)`.
-    let _bmp_select = SelectObjGuard::select(mem_dc, dib);
-
-    let byte_len = (w as usize) * (h as usize) * 4;
-    // SAFETY: CreateDIBSection allocated `w * h * 4` bytes writable until `dib` is deleted.
-    let dst = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len) };
-    frame.framebuffer.copy_to_bgra(dst);
-
-    // SAFETY: `mem_dc` is a live memory DC owned by `_mem_guard`.
-    unsafe {
-        SetBkMode(mem_dc, TRANSPARENT);
+    if let Some(cache_cell) = dib_cache {
+        if let Ok(mut slot) = cache_cell.try_borrow_mut() {
+            let needs_recreate = slot
+                .as_ref()
+                .map_or(true, |surf| surf.width != w || surf.height != h);
+            if needs_recreate {
+                *slot = CachedDibSurface::create(paint_dc, w, h);
+            }
+            if let Some(surf) = slot.as_ref() {
+                blit_to_surface(paint_dc, surf, frame, font_cache);
+                return;
+            }
+        }
     }
 
-    for cmd in &frame.texts {
-        draw_text_cmd(mem_dc, cmd, font_cache);
-    }
-
-    // SAFETY: `paint_dc` and `mem_dc` are valid and hold identically sized surfaces.
-    unsafe {
-        BitBlt(paint_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+    if let Some(surf) = CachedDibSurface::create(paint_dc, w, h) {
+        blit_to_surface(paint_dc, &surf, frame, font_cache);
     }
 }
 
@@ -1761,7 +1821,7 @@ fn execute_action(state: &ShellState<'_>, action: ShellAction) {
         // SAFETY: no RefCell borrows are held across Win32 calls below.
         ShellAction::Redraw => {
             unsafe {
-                if main_hwnd != 0 {
+                if main_hwnd != 0 && IsWindowVisible(main_hwnd) != 0 && IsIconic(main_hwnd) == 0 {
                     InvalidateRect(main_hwnd, null(), 0);
                 }
                 if popover_hwnd != 0 && IsWindowVisible(popover_hwnd) != 0 {
@@ -1785,6 +1845,9 @@ fn execute_action(state: &ShellState<'_>, action: ShellAction) {
             sync_tray_badge(state);
         }
         ShellAction::HideMain => {
+            if let Ok(mut slot) = state.main_dib_cache.try_borrow_mut() {
+                *slot = None;
+            }
             unsafe {
                 if main_hwnd != 0 {
                     ShowWindow(main_hwnd, SW_HIDE);
@@ -1886,6 +1949,12 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_SIZE => {
+            if w_param == SIZE_MINIMIZED {
+                if let Ok(mut slot) = state.main_dib_cache.try_borrow_mut() {
+                    *slot = None;
+                }
+                return 0;
+            }
             let width = ((l_param as usize) & 0xFFFF) as u32;
             let height = (((l_param as usize) >> 16) & 0xFFFF) as u32;
             let action = dispatch_event(state, ShellEvent::Resize { width, height });
@@ -2001,8 +2070,17 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_TIMER => {
             if w_param == TIMER_ANIMATION_ID && !is_reduced_motion_enabled() {
-                let action = dispatch_event(state, ShellEvent::TimerTick);
-                execute_action(state, action);
+                // SAFETY: read-only window visibility checks with no RefCell borrows held.
+                let any_visible = unsafe {
+                    let main_hwnd = state.main_hwnd.get();
+                    let popover_hwnd = state.popover_hwnd.get();
+                    (main_hwnd != 0 && IsWindowVisible(main_hwnd) != 0 && IsIconic(main_hwnd) == 0)
+                        || (popover_hwnd != 0 && IsWindowVisible(popover_hwnd) != 0)
+                };
+                if any_visible {
+                    let action = dispatch_event(state, ShellEvent::TimerTick);
+                    execute_action(state, action);
+                }
             } else if w_param == TIMER_USB_DEBOUNCE_ID {
                 // SAFETY: clears the one-shot debounce timer before dispatching topology change.
                 unsafe {
@@ -2174,6 +2252,7 @@ pub(crate) fn run_win32_shell(
     let state = Box::new(ShellState {
         callbacks: RefCell::new(callbacks),
         font_cache: RefCell::new(FontCache::new()),
+        main_dib_cache: RefCell::new(None),
         pending_file_picker: Cell::new(false),
         config,
         main_hwnd: Cell::new(0),
@@ -2428,7 +2507,10 @@ pub(crate) fn run_win32_shell(
                 execute_action(state, next);
                 // SAFETY: ensures the main window repaints cleanly after the modal file dialog closes.
                 unsafe {
-                    InvalidateRect(main_hwnd, null(), 0);
+                    if main_hwnd != 0 && IsWindowVisible(main_hwnd) != 0 && IsIconic(main_hwnd) == 0
+                    {
+                        InvalidateRect(main_hwnd, null(), 0);
+                    }
                 }
             }
         }

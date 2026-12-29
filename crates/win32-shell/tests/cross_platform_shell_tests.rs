@@ -799,3 +799,32 @@ fn daemon_startup_generators_render_systemd_and_launch_agent() {
 fn desktop_notification_rejects_empty_body() {
     assert!(send_desktop_notification("LibreGHub", "   \n\t  ").is_err());
 }
+
+#[test]
+fn framebuffer_reuse_and_release_manage_capacity() {
+    let mut fb = FrameBuffer::empty();
+    assert_eq!((fb.width, fb.height, fb.pixels.len()), (0, 0, 0));
+
+    let bg = ShellColor::rgba(11, 22, 33, 255);
+    fb.clear_and_resize(32, 16, bg);
+    assert_eq!((fb.width, fb.height), (32, 16));
+    assert_eq!(fb.pixels.len(), 32 * 16 * 4);
+    assert!(fb.pixels.chunks_exact(4).all(|px| px == [11, 22, 33, 255]));
+
+    let cap = fb.pixels.capacity();
+    let solid_white = ShellColor::rgba(255, 255, 255, 255);
+    fb.clear(solid_white);
+    assert_eq!(fb.pixels.capacity(), cap);
+    assert!(fb.pixels.iter().all(|&b| b == 255));
+
+    fb.clear_and_resize(8, 8, ShellColor::rgba(1, 2, 3, 4));
+    assert_eq!(fb.pixels.len(), 8 * 8 * 4);
+    assert_eq!(fb.pixels.capacity(), cap);
+    assert!(fb.pixels.chunks_exact(4).all(|px| px == [1, 2, 3, 4]));
+
+    fb.release();
+    assert_eq!(
+        (fb.width, fb.height, fb.pixels.len(), fb.pixels.capacity()),
+        (0, 0, 0, 0)
+    );
+}

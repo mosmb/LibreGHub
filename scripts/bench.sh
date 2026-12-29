@@ -524,24 +524,44 @@ for idx in range(heavy_runs):
 if not render_samples:
     sys.exit("ERROR: All libreghub --render-preview benchmark runs failed.")
 
+render_stats = stats_ms(render_samples)
+per_frame_median_ms = round(render_stats["median_ms"] / render_views, 3) if render_views else None
 render_bench = {
     "command": "libreghub --render-preview <tmpdir>",
     "runs": heavy_runs,
     "errors": render_errors,
     "views": render_views,
     "total_output_mib": bytes_to_mib(render_bytes),
-    **stats_ms(render_samples),
+    "per_frame_median_ms": per_frame_median_ms,
+    **render_stats,
 }
 
+total_binary_bytes = sum(info["bytes"] for info in binary_sizes.values())
+total_binary_mib = bytes_to_mib(total_binary_bytes)
 lghub_installed = os.environ["BENCH_LGHUB_INSTALLED"] == "1"
 lghub_app_kb = env_opt_float("BENCH_LGHUB_APP_KB")
 lghub_proc_count = int(os.environ.get("BENCH_LGHUB_PROC_COUNT", "0") or 0)
 lghub_proc_rss_kb = env_opt_float("BENCH_LGHUB_PROC_RSS_KB") or 0.0
+lghub_disk_mib = kb_to_mib(lghub_app_kb)
+install_ratio_live = (
+    round((lghub_app_kb * 1024.0) / total_binary_bytes, 1)
+    if lghub_installed and lghub_app_kb and total_binary_bytes > 0
+    else None
+)
+GHUB_REF_INSTALL_MIB = 648.14
+install_ratio_ref = (
+    round((GHUB_REF_INSTALL_MIB * 1024.0 * 1024.0) / total_binary_bytes, 1)
+    if total_binary_bytes > 0
+    else None
+)
 lghub = {
     "installed": lghub_installed,
-    "app_disk_mib": kb_to_mib(lghub_app_kb),
+    "app_disk_mib": lghub_disk_mib,
     "running_processes": lghub_proc_count,
     "running_rss_mib": kb_to_mib(lghub_proc_rss_kb) if lghub_proc_count > 0 else 0.0,
+    "install_ratio_vs_live": install_ratio_live,
+    "reference_ghub_2026_8_mib": GHUB_REF_INSTALL_MIB,
+    "install_ratio_vs_ref_2026_8": install_ratio_ref,
     "note": os.environ.get("BENCH_LGHUB_NOTE") or ("installed" if lghub_installed else "not installed"),
 }
 
@@ -551,6 +571,8 @@ result = {
     "mode": "live" if live else "mock",
     "host": read_host_info(os_tag),
     "binary_sizes": binary_sizes,
+    "total_binary_bytes": total_binary_bytes,
+    "total_binary_mib": total_binary_mib,
     "daemon_idle": daemon,
     "cli_list": cli_bench,
     "probe_self_test": probe_bench,
@@ -606,10 +628,17 @@ if fmt == "markdown":
     for key in ("libreghub", "libreghub-cli", "libreghub-probe"):
         info = binary_sizes[key]
         print(f"| Binary size (`{key}`) | {info['mib']:.2f} MiB | `{info['file']}` ({info['bytes']:,} bytes) |")
+    ratio_str = (
+        f"{lghub['install_ratio_vs_live']:.1f}x smaller than live G HUB"
+        if lghub["install_ratio_vs_live"] is not None
+        else f"{lghub['install_ratio_vs_ref_2026_8']:.1f}x smaller than G HUB 2026.8 ({lghub['reference_ghub_2026_8_mib']:.2f} MiB ref)"
+    )
+    print(f"| Total binary size (all 3) | {total_binary_mib:.2f} MiB | {total_binary_bytes:,} bytes ({ratio_str}) |")
     print(f"| Idle `--daemon` memory | {daemon_mem_label} | {daemon['idle_secs']} s idle, `{daemon['source']}`, {threads_str}, {cpu_str} CPU |")
     print(f"| CLI `list --json` latency | {cli_bench['median_ms']:.2f} ms median | min {cli_bench['min_ms']:.2f} ms, max {cli_bench['max_ms']:.2f} ms ({cli_bench['runs']} runs, {cli_bench['errors']} errors, {cli_bench['device_count']} devices, peak mem: {cli_mem_str}) |")
     print(f"| `probe --self-test` latency | {probe_bench['median_ms']:.2f} ms median | min {probe_bench['min_ms']:.2f} ms, max {probe_bench['max_ms']:.2f} ms ({probe_bench['runs']} runs, {probe_bench['errors']} errors, {probe_bench['passed_count']}/{probe_bench['total_scenarios']} scenarios, {probe_bench['total_frames_exchanged']} frames) |")
-    print(f"| `--render-preview` latency | {render_bench['median_ms']:.2f} ms median | min {render_bench['min_ms']:.2f} ms, max {render_bench['max_ms']:.2f} ms ({render_bench['runs']} runs, {render_bench['errors']} errors, {render_bench['views']} PNGs, {render_bench['total_output_mib']:.2f} MiB) |")
+    per_frame_str = f"{render_bench['per_frame_median_ms']:.2f} ms/frame, " if render_bench["per_frame_median_ms"] is not None else ""
+    print(f"| `--render-preview` latency | {render_bench['median_ms']:.2f} ms median | {per_frame_str}min {render_bench['min_ms']:.2f} ms, max {render_bench['max_ms']:.2f} ms ({render_bench['runs']} runs, {render_bench['errors']} errors, {render_bench['views']} PNGs, {render_bench['total_output_mib']:.2f} MiB) |")
     print(f"| Logitech G HUB (host check) | {lghub_str} | optional side-by-side detection |")
     sys.exit(0)
 
@@ -620,6 +649,7 @@ print("Binary sizes:")
 for key in ("libreghub", "libreghub-cli", "libreghub-probe"):
     info = binary_sizes[key]
     print(f"  {key:<16} {info['mib']:>6.2f} MiB  ({info['bytes']:>10,} bytes)  {info['file']}")
+print(f"  {'total':<16} {total_binary_mib:>6.2f} MiB  ({total_binary_bytes:>10,} bytes)  ({lghub['install_ratio_vs_ref_2026_8']:.1f}x vs G HUB 2026.8 ref)")
 print()
 print(f"Idle daemon ({daemon['idle_secs']} s, {daemon['source']}):")
 print(f"  Memory           {daemon_mem_label}")
@@ -628,7 +658,8 @@ print()
 print("Latencies:")
 print(f"  CLI list --json  {cli_bench['median_ms']:>7.2f} ms median  (min {cli_bench['min_ms']:.2f}, max {cli_bench['max_ms']:.2f}, n={cli_bench['runs']}, errors={cli_bench['errors']}, peak={cli_mem_str})")
 print(f"  Probe self-test  {probe_bench['median_ms']:>7.2f} ms median  (min {probe_bench['min_ms']:.2f}, max {probe_bench['max_ms']:.2f}, n={probe_bench['runs']}, errors={probe_bench['errors']}, {probe_bench['passed_count']}/{probe_bench['total_scenarios']} scenarios, {probe_bench['total_frames_exchanged']} frames)")
-print(f"  Render preview   {render_bench['median_ms']:>7.2f} ms median  (min {render_bench['min_ms']:.2f}, max {render_bench['max_ms']:.2f}, n={render_bench['runs']}, errors={render_bench['errors']}, {render_bench['views']} PNGs, {render_bench['total_output_mib']:.2f} MiB)")
+per_frame_txt = f"{render_bench['per_frame_median_ms']:.2f} ms/frame, " if render_bench["per_frame_median_ms"] is not None else ""
+print(f"  Render preview   {render_bench['median_ms']:>7.2f} ms median  ({per_frame_txt}min {render_bench['min_ms']:.2f}, max {render_bench['max_ms']:.2f}, n={render_bench['runs']}, errors={render_bench['errors']}, {render_bench['views']} PNGs, {render_bench['total_output_mib']:.2f} MiB)")
 print()
 print(f"Logitech G HUB:    {lghub_str}")
 PY

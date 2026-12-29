@@ -315,6 +315,27 @@ $renderStats = Get-LatencyStats $renderSamples.ToArray()
 $osInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
 $cpuInfo = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
 
+$totalLibreDiskBytes = [int64](
+    $binarySizes["libreghub"].bytes + $binarySizes["libreghub-cli"].bytes + $binarySizes["libreghub-probe"].bytes
+)
+$totalLibreDiskMiB = ConvertTo-MiB $totalLibreDiskBytes
+$ghubRefInstallMiB = 648.14
+$installRatioVsLive = if ($null -ne $ghubProgramBytes -and $totalLibreDiskBytes -gt 0) {
+    [math]::Round($ghubProgramBytes / [double]$totalLibreDiskBytes, 1)
+} else {
+    $null
+}
+$installRatioVsRef = if ($totalLibreDiskBytes -gt 0) {
+    [math]::Round(($ghubRefInstallMiB * 1MB) / [double]$totalLibreDiskBytes, 1)
+} else {
+    $null
+}
+$renderPerFrameMedianMs = if ($null -ne $renderViews -and $renderViews -gt 0) {
+    [math]::Round($renderStats.median_ms / [double]$renderViews, 3)
+} else {
+    $null
+}
+
 $result = [ordered]@{
     timestamp_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     version = $cliVersion
@@ -328,6 +349,11 @@ $result = [ordered]@{
         cores = [Environment]::ProcessorCount
     }
     binary_sizes = $binarySizes
+    total_binary_bytes = $totalLibreDiskBytes
+    total_binary_mib = $totalLibreDiskMiB
+    install_ratio_vs_live = $installRatioVsLive
+    reference_ghub_2026_8_mib = $ghubRefInstallMiB
+    install_ratio_vs_ref_2026_8 = $installRatioVsRef
     libreghub_daemon_idle = $daemonIdle
     libreghub_gui_idle = $guiIdle
     cli_list = [ordered]@{
@@ -354,6 +380,7 @@ $result = [ordered]@{
         errors = $renderErrors
         views = $renderViews
         total_output_mib = ConvertTo-MiB $renderBytes
+        per_frame_median_ms = $renderPerFrameMedianMs
         min_ms = $renderStats.min_ms
         median_ms = $renderStats.median_ms
         max_ms = $renderStats.max_ms
@@ -366,9 +393,14 @@ if ($Json) {
     exit 0
 }
 
-$totalLibreDiskMiB = ConvertTo-MiB (
-    $binarySizes["libreghub"].bytes + $binarySizes["libreghub-cli"].bytes + $binarySizes["libreghub-probe"].bytes
-)
+$ratioSuffix = if ($null -ne $installRatioVsLive) {
+    ", ${installRatioVsLive}x smaller"
+} elseif ($null -ne $installRatioVsRef) {
+    ", ${installRatioVsRef}x vs $ghubRefInstallMiB MiB ref"
+} else {
+    ""
+}
+$perFrameLabel = if ($null -ne $renderPerFrameMedianMs) { "$renderPerFrameMedianMs ms/frame, " } else { "" }
 $daemonThreadsLabel = if ($daemonIdle.threads -eq 1) { "1 thread" } else { "$($daemonIdle.threads) threads" }
 $guiThreadsLabel = if ($guiIdle.threads -eq 1) { "1 thread" } else { "$($guiIdle.threads) threads" }
 $ghubVerLabel = if ($ghubInstalled -and $ghubVersion) { $ghubVersion } elseif ($ghubInstalled) { "installed" } else { "not installed" }
@@ -388,13 +420,13 @@ if ($Markdown) {
     Write-Output "| Metric | LibreGHub | Logitech G HUB |"
     Write-Output "| --- | --- | --- |"
     Write-Output "| Version | ``$cliVersion`` | ``$ghubVerLabel`` |"
-    Write-Output "| Install size (binaries / Program Files) | $totalLibreDiskMiB MiB (app $($binarySizes['libreghub'].mib), cli $($binarySizes['libreghub-cli'].mib), probe $($binarySizes['libreghub-probe'].mib)) | $ghubProgramLabel |"
+    Write-Output "| Install size (binaries / Program Files) | $totalLibreDiskMiB MiB (app $($binarySizes['libreghub'].mib), cli $($binarySizes['libreghub-cli'].mib), probe $($binarySizes['libreghub-probe'].mib)$ratioSuffix) | $ghubProgramLabel |"
     Write-Output "| User data directory (``%LOCALAPPDATA%\LGHUB``) | n/a | $ghubLocalLabel |"
     Write-Output "| Idle daemon memory ($IdleSeconds s) | $($daemonIdle.working_set_mib) MiB WS / $($daemonIdle.private_memory_mib) MiB Private ($daemonThreadsLabel) | $ghubMemLabel |"
     Write-Output "| Idle GUI memory ($IdleSeconds s) | $($guiIdle.working_set_mib) MiB WS / $($guiIdle.private_memory_mib) MiB Private ($guiThreadsLabel) | $ghubMemLabel |"
     Write-Output "| CLI ``list --json`` latency | $($cliStats.median_ms) ms median (min $($cliStats.min_ms), max $($cliStats.max_ms), n=$Runs, errors=$cliErrors) | n/a |"
     Write-Output "| ``probe --self-test`` latency | $($probeStats.median_ms) ms median (min $($probeStats.min_ms), max $($probeStats.max_ms), n=$heavyRuns, errors=$probeErrors, $($probeMeta.passed_count)/$($probeMeta.total_scenarios) scenarios) | n/a |"
-    Write-Output "| ``--render-preview`` latency | $($renderStats.median_ms) ms median (min $($renderStats.min_ms), max $($renderStats.max_ms), n=$heavyRuns, errors=$renderErrors, $renderViews PNGs) | n/a |"
+    Write-Output "| ``--render-preview`` latency | $($renderStats.median_ms) ms median (${perFrameLabel}min $($renderStats.min_ms), max $($renderStats.max_ms), n=$heavyRuns, errors=$renderErrors, $renderViews PNGs) | n/a |"
     exit 0
 }
 
@@ -405,6 +437,7 @@ Write-Output "Binary sizes:"
 Write-Output "  libreghub.exe       $($binarySizes['libreghub'].mib) MiB ($($binarySizes['libreghub'].bytes) bytes)"
 Write-Output "  libreghub-cli.exe   $($binarySizes['libreghub-cli'].mib) MiB ($($binarySizes['libreghub-cli'].bytes) bytes)"
 Write-Output "  libreghub-probe.exe $($binarySizes['libreghub-probe'].mib) MiB ($($binarySizes['libreghub-probe'].bytes) bytes)"
+Write-Output "  total               $totalLibreDiskMiB MiB ($totalLibreDiskBytes bytes$ratioSuffix)"
 Write-Output ""
 Write-Output "Memory (sampled after $IdleSeconds s):"
 Write-Output "  LibreGHub --daemon  $($daemonIdle.working_set_mib) MiB WS / $($daemonIdle.private_memory_mib) MiB Private ($daemonThreadsLabel)"
@@ -414,4 +447,4 @@ Write-Output ""
 Write-Output "Latencies:"
 Write-Output "  CLI list --json     $($cliStats.median_ms) ms median (min $($cliStats.min_ms), max $($cliStats.max_ms), n=$Runs, errors=$cliErrors)"
 Write-Output "  Probe self-test     $($probeStats.median_ms) ms median (min $($probeStats.min_ms), max $($probeStats.max_ms), n=$heavyRuns, errors=$probeErrors, $($probeMeta.passed_count)/$($probeMeta.total_scenarios) scenarios, $($probeMeta.total_frames_exchanged) frames)"
-Write-Output "  Render preview      $($renderStats.median_ms) ms median (min $($renderStats.min_ms), max $($renderStats.max_ms), n=$heavyRuns, errors=$renderErrors, $renderViews PNGs, $($result.render_preview.total_output_mib) MiB)"
+Write-Output "  Render preview      $($renderStats.median_ms) ms median (${perFrameLabel}min $($renderStats.min_ms), max $($renderStats.max_ms), n=$heavyRuns, errors=$renderErrors, $renderViews PNGs, $($result.render_preview.total_output_mib) MiB)"

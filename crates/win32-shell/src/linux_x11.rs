@@ -2013,7 +2013,13 @@ mod runtime {
             conn.send_request(&encode_map_window(wid))?;
         }
         conn.stream.flush().ok();
-        conn.stream.set_read_timeout(Some(FRAME_POLL_TIMEOUT)).ok();
+        conn.stream
+            .set_read_timeout(Some(if window_mapped {
+                FRAME_POLL_TIMEOUT
+            } else {
+                FOREGROUND_POLL_INTERVAL
+            }))
+            .ok();
 
         let mut bgra_buf = Vec::<u8>::new();
         let mut needs_redraw = window_mapped;
@@ -2022,6 +2028,8 @@ mod runtime {
         let mut last_fg_poll = Instant::now();
         let mut last_usb_poll = Instant::now();
         let mut last_battery = Instant::now();
+        let mut last_reduced_motion_check = Instant::now();
+        let mut cached_reduced_motion = query_linux_reduced_motion();
         let mut last_fg_app: Option<String> = None;
         let mut last_usb_sig: Option<String> = query_linux_hid_topology_signature();
         let mut pending_usb_change: Option<(Option<String>, Instant)> = None;
@@ -2178,7 +2186,13 @@ mod runtime {
             }
 
             let now = Instant::now();
-            if !query_linux_reduced_motion() && now.duration_since(last_anim) >= ANIMATION_INTERVAL
+            if now.duration_since(last_reduced_motion_check) >= Duration::from_secs(1) {
+                last_reduced_motion_check = now;
+                cached_reduced_motion = query_linux_reduced_motion();
+            }
+            if window_mapped
+                && !cached_reduced_motion
+                && now.duration_since(last_anim) >= ANIMATION_INTERVAL
             {
                 last_anim = now;
                 let action = callbacks.handle_event(ShellEvent::TimerTick);
@@ -2193,6 +2207,11 @@ mod runtime {
                 )? {
                     break 'main;
                 }
+            }
+            if !window_mapped && !bgra_buf.is_empty() {
+                bgra_buf.clear();
+                bgra_buf.shrink_to_fit();
+                let _ = conn.stream.set_read_timeout(Some(FOREGROUND_POLL_INTERVAL));
             }
 
             if now.duration_since(last_fg_poll) >= FOREGROUND_POLL_INTERVAL {
@@ -2292,6 +2311,7 @@ mod runtime {
                 if !*window_mapped {
                     conn.send_request(&encode_map_window(wid))?;
                     conn.stream.flush().ok();
+                    let _ = conn.stream.set_read_timeout(Some(FRAME_POLL_TIMEOUT));
                     *window_mapped = true;
                 }
                 *needs_redraw = true;
@@ -2301,6 +2321,7 @@ mod runtime {
                 if *window_mapped {
                     conn.send_request(&encode_unmap_window(wid))?;
                     conn.stream.flush().ok();
+                    let _ = conn.stream.set_read_timeout(Some(FOREGROUND_POLL_INTERVAL));
                     *window_mapped = false;
                 }
                 Ok(false)

@@ -561,7 +561,7 @@ unsafe fn ns_string_to_rust(ns: Id) -> Option<String> {
 
 // ── CoreGraphics RGBA -> premultiplied CGImage helper ───────────────────────
 
-unsafe fn create_cg_image_from_rgba(fb: &FrameBuffer) -> Option<CfRef> {
+unsafe fn create_cg_image_from_rgba(fb: &FrameBuffer, premul_buf: &mut Vec<u8>) -> Option<CfRef> {
     let w = usize::try_from(fb.width).ok()?;
     let h = usize::try_from(fb.height).ok()?;
     let row_bytes = w.checked_mul(4)?;
@@ -570,19 +570,28 @@ unsafe fn create_cg_image_from_rgba(fb: &FrameBuffer) -> Option<CfRef> {
         return None;
     }
 
-    let mut premul = Vec::with_capacity(expected);
-    for px in fb.pixels[..expected].chunks_exact(4) {
-        let a = u16::from(px[3]);
-        let r = ((u16::from(px[0]) * a + 127) / 255) as u8;
-        let g = ((u16::from(px[1]) * a + 127) / 255) as u8;
-        let b = ((u16::from(px[2]) * a + 127) / 255) as u8;
-        premul.extend_from_slice(&[r, g, b, px[3]]);
+    premul_buf.resize(expected, 0);
+    for (src, dst) in fb.pixels[..expected]
+        .chunks_exact(4)
+        .zip(premul_buf[..expected].chunks_exact_mut(4))
+    {
+        let a = u16::from(src[3]);
+        if a == 255 {
+            dst.copy_from_slice(src);
+        } else if a == 0 {
+            dst.fill(0);
+        } else {
+            dst[0] = ((u16::from(src[0]) * a + 127) / 255) as u8;
+            dst[1] = ((u16::from(src[1]) * a + 127) / 255) as u8;
+            dst[2] = ((u16::from(src[2]) * a + 127) / 255) as u8;
+            dst[3] = src[3];
+        }
     }
 
     let cf_data = CfRef(CFDataCreate(
         null(),
-        premul.as_ptr(),
-        premul.len() as CfIndex,
+        premul_buf.as_ptr(),
+        expected as CfIndex,
     ));
     if cf_data.0.is_null() {
         return None;
@@ -914,6 +923,14 @@ struct ShellState {
     queued_events: VecDeque<ShellEvent>,
     last_title: String,
     last_tooltip: String,
+    premul_buf: Vec<u8>,
+}
+
+fn release_idle_buffers() {
+    with_shell_state(|st| {
+        st.premul_buf.clear();
+        st.premul_buf.shrink_to_fit();
+    });
 }
 
 thread_local! {
@@ -1003,12 +1020,21 @@ fn apply_shell_action(action: ShellAction) {
         ShellAction::None => {}
         ShellAction::Redraw => unsafe {
             refresh_tray_badge();
-            let Some((main_view, popover_win, popover_view)) =
-                with_shell_state(|st| (st.main_view, st.popover_window, st.popover_view))
-            else {
+            let Some((main_win, main_view, popover_win, popover_view)) = with_shell_state(|st| {
+                (
+                    st.main_window,
+                    st.main_view,
+                    st.popover_window,
+                    st.popover_view,
+                )
+            }) else {
                 return;
             };
-            if !main_view.is_null() {
+            if !main_view.is_null()
+                && !main_win.is_null()
+                && msg_0_bool(main_win, sel("isVisible")) == YES
+                && msg_0_bool(main_win, sel("isMiniaturized")) == NO
+            {
                 msg_1_void_bool(main_view, sel("setNeedsDisplay:"), YES);
             }
             if !popover_view.is_null()
@@ -1040,6 +1066,7 @@ fn apply_shell_action(action: ShellAction) {
             if !main_win.is_null() {
                 msg_1_void_id(main_win, sel("orderOut:"), null_mut());
             }
+            release_idle_buffers();
         },
         ShellAction::TogglePopover => unsafe {
             let Some(popover_win) = with_shell_state(|st| st.popover_window) else {
@@ -1169,7 +1196,8 @@ unsafe fn refresh_tray_badge() {
         return;
     }
     let icon_fb = render_tray_icon_rgba(&state, 32);
-    if let Some(cg_img) = create_cg_image_from_rgba(&icon_fb) {
+    let mut icon_premul = Vec::new();
+    if let Some(cg_img) = create_cg_image_from_rgba(&icon_fb, &mut icon_premul) {
         let ns_img = OwnedObjC(msg_2_id_ptr_size(
             msg_0_id(cls("NSImage"), sel("alloc")),
             sel("initWithCGImage:size:"),
@@ -1263,7 +1291,17 @@ extern "C" fn view_draw_rect(this: Id, _cmd: Sel, _dirty: NSRect) {
             return;
         }
 
-        if let Some(cg_img) = create_cg_image_from_rgba(&frame.framebuffer) {
+        let mut local_premul = Vec::new();
+        let cg_img_opt = with_shell_state(|st| {
+            let buf = if is_popover {
+                &mut local_premul
+            } else {
+                &mut st.premul_buf
+            };
+            create_cg_image_from_rgba(&frame.framebuffer, buf)
+        })
+        .flatten();
+        if let Some(cg_img) = cg_img_opt {
             CGContextSaveGState(ctx);
             // Flip back to standard CG bottom-left image origin inside flipped NSView.
             CGContextTranslateCTM(ctx, 0.0, bounds.size.height);
@@ -1475,6 +1513,10 @@ extern "C" fn action_menu_quit(_this: Id, _cmd: Sel, _sender: Id) {
     dispatch_event(ShellEvent::TrayMenuQuit);
 }
 
+extern "C" fn window_did_miniaturize(_this: Id, _cmd: Sel, _notification: Id) {
+    release_idle_buffers();
+}
+
 static REGISTER_CLASSES: Once = Once::new();
 
 unsafe fn ensure_objc_classes_registered() {
@@ -1573,6 +1615,12 @@ unsafe fn ensure_objc_classes_registered() {
                 dcls,
                 sel("windowDidResignKey:"),
                 window_did_resign_key as Imp,
+                c"v@:@".as_ptr(),
+            );
+            class_addMethod(
+                dcls,
+                sel("windowDidMiniaturize:"),
+                window_did_miniaturize as Imp,
                 c"v@:@".as_ptr(),
             );
             objc_registerClassPair(dcls);
@@ -1824,6 +1872,7 @@ pub(crate) fn run_macos_shell(
             startup_menu_item: item_startup.0,
             last_title: config.app_title.clone(),
             last_tooltip: String::new(),
+            premul_buf: Vec::new(),
             config,
             running: true,
             in_callback: false,
@@ -1847,16 +1896,32 @@ pub(crate) fn run_macos_shell(
         let mut last_fg_poll = Instant::now();
         let mut last_usb_poll = Instant::now();
         let mut last_battery = Instant::now();
+        let mut last_reduced_motion_check = Instant::now();
+        let mut cached_reduced_motion = query_macos_reduced_motion();
         let mut last_fg_app: Option<String> = None;
         let mut last_usb_sig: Option<String> = query_macos_hid_topology_signature();
         let mut pending_usb_change: Option<(Option<String>, Instant)> = None;
 
         while with_shell_state(|st| st.running).unwrap_or(false) {
             let _iter_pool = AutoreleasePool::new();
+            let ui_visible = with_shell_state(|st| {
+                let main_vis = !st.main_window.is_null()
+                    && msg_0_bool(st.main_window, sel("isVisible")) == YES
+                    && msg_0_bool(st.main_window, sel("isMiniaturized")) == NO;
+                let pop_vis = !st.popover_window.is_null()
+                    && msg_0_bool(st.popover_window, sel("isVisible")) == YES;
+                main_vis || pop_vis
+            })
+            .unwrap_or(false);
+            let wait_secs = if ui_visible && !cached_reduced_motion {
+                EVENT_POLL_SECONDS
+            } else {
+                FOREGROUND_POLL_INTERVAL.as_secs_f64()
+            };
             let until = msg_1_id_f64(
                 cls("NSDate"),
                 sel("dateWithTimeIntervalSinceNow:"),
-                EVENT_POLL_SECONDS,
+                wait_secs,
             );
             let event = msg_4_id_next_event(
                 app,
@@ -1872,8 +1937,13 @@ pub(crate) fn run_macos_shell(
             }
 
             let now = Instant::now();
+            if now.duration_since(last_reduced_motion_check) >= Duration::from_secs(1) {
+                last_reduced_motion_check = now;
+                cached_reduced_motion = query_macos_reduced_motion();
+            }
             if with_shell_state(|st| st.running).unwrap_or(false)
-                && !query_macos_reduced_motion()
+                && ui_visible
+                && !cached_reduced_motion
                 && now.duration_since(last_anim) >= ANIMATION_INTERVAL
             {
                 last_anim = now;

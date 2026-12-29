@@ -50,17 +50,27 @@ fn draw_text_cmd(canvas: &mut Canvas, cmd: &TextDrawCmd) {
         _ => (1.58 * scale).max(1.25),
     };
     let line_h = (cmd.size_px * 1.32).max(cmd.size_px + 2.0);
-    let lines = if cmd.wrap {
-        wrap_lines(&cmd.text, cmd.rect.w, cmd.size_px, cmd.monospace)
-    } else if !cmd.no_ellipsis {
-        vec![ellipsize_line(
+    let owned_lines: Vec<String>;
+    let owned_refs: Vec<&str>;
+    let single_line: [&str; 1];
+    let lines: &[&str] = if cmd.wrap {
+        owned_lines = wrap_lines(&cmd.text, cmd.rect.w, cmd.size_px, cmd.monospace);
+        owned_refs = owned_lines.iter().map(String::as_str).collect();
+        &owned_refs
+    } else if !cmd.no_ellipsis
+        && measure_text_width(&cmd.text, cmd.size_px, cmd.monospace) > cmd.rect.w
+    {
+        owned_lines = vec![ellipsize_line(
             &cmd.text,
             cmd.rect.w,
             cmd.size_px,
             cmd.monospace,
-        )]
+        )];
+        owned_refs = owned_lines.iter().map(String::as_str).collect();
+        &owned_refs
     } else {
-        vec![cmd.text.clone()]
+        single_line = [cmd.text.as_str()];
+        &single_line
     };
 
     canvas.push_clip(cmd.rect);
@@ -152,6 +162,19 @@ fn draw_stroke(
     canvas.draw_line(x0, y0, x1, y1, thickness, color);
 }
 
+#[inline]
+fn char_advance_px(ch: char, size_px: f32, monospace: bool) -> f32 {
+    let unit = size_px / 14.0;
+    let adv = if monospace {
+        8.2
+    } else if ch.is_ascii_digit() {
+        7.4
+    } else {
+        glyph_for(ch).advance
+    };
+    adv * unit
+}
+
 fn ellipsize_line(text: &str, max_width: f32, size_px: f32, monospace: bool) -> String {
     if measure_text_width(text, size_px, monospace) <= max_width {
         return text.to_string();
@@ -161,13 +184,15 @@ fn ellipsize_line(text: &str, max_width: f32, size_px: f32, monospace: bool) -> 
     if ellipsis_w >= max_width {
         return String::new();
     }
-    let mut out = String::new();
+    let limit = max_width - ellipsis_w;
+    let mut out = String::with_capacity(text.len().min(32) + 3);
+    let mut acc_w = 0.0f32;
     for ch in text.chars() {
-        let mut candidate = out.clone();
-        candidate.push(ch);
-        if measure_text_width(&candidate, size_px, monospace) + ellipsis_w > max_width {
+        let ch_w = char_advance_px(ch, size_px, monospace);
+        if acc_w + ch_w > limit {
             break;
         }
+        acc_w += ch_w;
         out.push(ch);
     }
     let trimmed = out.trim_end();
@@ -180,46 +205,51 @@ fn ellipsize_line(text: &str, max_width: f32, size_px: f32, monospace: bool) -> 
 
 fn wrap_lines(text: &str, max_width: f32, size_px: f32, monospace: bool) -> Vec<String> {
     let mut out = Vec::new();
+    let space_w = char_advance_px(' ', size_px, monospace);
     for raw_line in text.split('\n') {
         let mut current = String::new();
+        let mut current_w = 0.0f32;
         for word in raw_line.split_whitespace() {
-            let candidate = if current.is_empty() {
-                word.to_string()
+            let word_w = measure_text_width(word, size_px, monospace);
+            let combined_w = if current.is_empty() {
+                word_w
             } else {
-                format!("{current} {word}")
+                current_w + space_w + word_w
             };
-            if measure_text_width(&candidate, size_px, monospace) <= max_width || current.is_empty()
-            {
-                if measure_text_width(&candidate, size_px, monospace) > max_width {
+            if combined_w <= max_width || current.is_empty() {
+                if combined_w > max_width {
                     for ch in word.chars() {
-                        let mut next = current.clone();
-                        next.push(ch);
-                        if !current.is_empty()
-                            && measure_text_width(&next, size_px, monospace) > max_width
-                        {
+                        let ch_w = char_advance_px(ch, size_px, monospace);
+                        if !current.is_empty() && current_w + ch_w > max_width {
                             out.push(std::mem::take(&mut current));
+                            current_w = 0.0;
                         }
                         current.push(ch);
+                        current_w += ch_w;
                     }
                 } else {
-                    current = candidate;
+                    if !current.is_empty() {
+                        current.push(' ');
+                    }
+                    current.push_str(word);
+                    current_w = combined_w;
                 }
             } else {
-                out.push(current);
-                if measure_text_width(word, size_px, monospace) > max_width {
-                    current = String::new();
+                out.push(std::mem::take(&mut current));
+                current_w = 0.0;
+                if word_w > max_width {
                     for ch in word.chars() {
-                        let mut next = current.clone();
-                        next.push(ch);
-                        if !current.is_empty()
-                            && measure_text_width(&next, size_px, monospace) > max_width
-                        {
+                        let ch_w = char_advance_px(ch, size_px, monospace);
+                        if !current.is_empty() && current_w + ch_w > max_width {
                             out.push(std::mem::take(&mut current));
+                            current_w = 0.0;
                         }
                         current.push(ch);
+                        current_w += ch_w;
                     }
                 } else {
-                    current = word.to_string();
+                    current.push_str(word);
+                    current_w = word_w;
                 }
             }
         }
