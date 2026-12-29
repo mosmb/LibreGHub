@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use domain::{AppProfileRule, AutoSwitchConfig, DomainError, DpiStage, PollingRate};
+use domain::{
+    AppProfileRule, AutoSwitchConfig, DomainError, DpiStage, HeadsetEqPreset, PollingRate,
+};
 
 use crate::profile_json::{lighting_from_json, lighting_to_json, req_str, req_u16, req_u8};
 use crate::{parse_json, serialize_json, JsonValue};
@@ -17,6 +19,10 @@ const RULE_KEYS: &[&str] = &[
     "target_dpi",
     "target_polling_rate_hz",
     "target_lighting",
+    "target_software_profile_id",
+    "target_per_key_theme",
+    "target_eq_preset",
+    "target_game_mode",
     "enabled",
 ];
 const DPI_KEYS: &[&str] = &["index", "x", "y"];
@@ -84,7 +90,7 @@ fn rule_to_json(rule: &AppProfileRule) -> JsonValue {
         None => JsonValue::Null,
     };
 
-    JsonValue::Object(vec![
+    let mut fields = vec![
         ("id".into(), JsonValue::String(rule.id.clone())),
         (
             "process_name".into(),
@@ -103,7 +109,29 @@ fn rule_to_json(rule: &AppProfileRule) -> JsonValue {
         ("target_polling_rate_hz".into(), target_polling_rate),
         ("target_lighting".into(), target_lighting),
         ("enabled".into(), JsonValue::Bool(rule.enabled)),
-    ])
+    ];
+    if let Some(profile_id) = &rule.target_software_profile_id {
+        fields.push((
+            "target_software_profile_id".into(),
+            JsonValue::String(profile_id.clone()),
+        ));
+    }
+    if let Some(theme) = &rule.target_per_key_theme {
+        fields.push((
+            "target_per_key_theme".into(),
+            JsonValue::String(theme.clone()),
+        ));
+    }
+    if let Some(preset) = rule.target_eq_preset {
+        fields.push((
+            "target_eq_preset".into(),
+            JsonValue::String(preset.as_str().into()),
+        ));
+    }
+    if let Some(game_mode) = rule.target_game_mode {
+        fields.push(("target_game_mode".into(), JsonValue::Bool(game_mode)));
+    }
+    JsonValue::Object(fields)
 }
 
 fn rule_from_json(val: &JsonValue) -> Result<AppProfileRule, DomainError> {
@@ -158,6 +186,39 @@ fn rule_from_json(val: &JsonValue) -> Result<AppProfileRule, DomainError> {
         }
     };
 
+    let target_software_profile_id = match val.get("target_software_profile_id") {
+        Some(JsonValue::Null) | None => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| DomainError::Storage("invalid 'target_software_profile_id'".into()))?
+                .to_string(),
+        ),
+    };
+    let target_per_key_theme = match val.get("target_per_key_theme") {
+        Some(JsonValue::Null) | None => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| DomainError::Storage("invalid 'target_per_key_theme'".into()))?
+                .to_string(),
+        ),
+    };
+    let target_eq_preset = match val.get("target_eq_preset") {
+        Some(JsonValue::Null) | None => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| DomainError::Storage("invalid 'target_eq_preset'".into()))?;
+            Some(HeadsetEqPreset::parse(raw)?)
+        }
+    };
+    let target_game_mode = match val.get("target_game_mode") {
+        Some(JsonValue::Null) | None => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| DomainError::Storage("invalid 'target_game_mode'".into()))?,
+        ),
+    };
+
     Ok(AppProfileRule {
         id,
         process_name,
@@ -167,6 +228,10 @@ fn rule_from_json(val: &JsonValue) -> Result<AppProfileRule, DomainError> {
         target_dpi,
         target_polling_rate,
         target_lighting,
+        target_software_profile_id,
+        target_per_key_theme,
+        target_eq_preset,
+        target_game_mode,
         enabled,
     })
 }

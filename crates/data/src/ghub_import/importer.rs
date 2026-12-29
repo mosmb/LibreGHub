@@ -3,9 +3,9 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use domain::{DomainError, ImportReport, ImportWarning};
+use domain::{DomainError, FullImportReport, ImportReport, ImportWarning};
 
-use crate::ghub_import::ghub_mapper::map_ghub_json;
+use crate::ghub_import::ghub_mapper::{map_ghub_json, map_ghub_json_full};
 use crate::ghub_import::sqlite_reader::read_data_rows;
 use crate::parse_json;
 
@@ -45,6 +45,11 @@ pub fn default_ghub_settings_db_path() -> Option<PathBuf> {
 
 /// Imports Logitech G HUB settings strictly read-only from a SQLite 3 `settings.db` file.
 pub fn import_settings_db(path: &Path) -> Result<ImportReport, DomainError> {
+    Ok(import_settings_db_full(path)?.report)
+}
+
+/// Imports the full parity bundle (profiles, macros, per-key RGB, EQ, auto-switch rules) read-only.
+pub fn import_settings_db_full(path: &Path) -> Result<FullImportReport, DomainError> {
     let wal_path = sibling_wal_path(path);
     let wal_detected = wal_path.try_exists().unwrap_or(false);
 
@@ -64,11 +69,11 @@ pub fn import_settings_db(path: &Path) -> Result<ImportReport, DomainError> {
     let raw_json = std::str::from_utf8(&latest.payload)
         .map_err(|_| DomainError::Storage("DATA.FILE payload is not valid UTF-8 JSON".into()))?;
 
-    let mut report = import_settings_json_with_label(raw_json, path.display().to_string())?;
-    report.wal_detected = wal_detected;
+    let mut bundle = import_settings_json_full_with_label(raw_json, path.display().to_string())?;
+    bundle.report.wal_detected = wal_detected;
     if older_row_count > 0 {
-        report.skipped_count += older_row_count;
-        report.warnings.insert(
+        bundle.report.skipped_count += older_row_count;
+        bundle.report.warnings.insert(
             0,
             ImportWarning::skipped_entry(
                 format!(
@@ -80,25 +85,31 @@ pub fn import_settings_db(path: &Path) -> Result<ImportReport, DomainError> {
         );
     }
     if wal_detected {
-        report.warnings.insert(
+        bundle.report.warnings.insert(
             0,
             ImportWarning::wal_sidecar(wal_path.display().to_string()),
         );
     }
-    Ok(report)
+    Ok(bundle)
 }
 
 /// Imports Logitech G HUB settings directly from an extracted UTF-8 JSON document.
 pub fn import_settings_json(raw: &str) -> Result<ImportReport, DomainError> {
-    import_settings_json_with_label(raw, "<json>".into())
+    let value = parse_json(raw)?;
+    Ok(map_ghub_json(&value, "<json>".into(), raw.len()))
 }
 
-fn import_settings_json_with_label(
+/// Imports the full parity bundle directly from an extracted UTF-8 JSON document.
+pub fn import_settings_json_full(raw: &str) -> Result<FullImportReport, DomainError> {
+    import_settings_json_full_with_label(raw, "<json>".into())
+}
+
+fn import_settings_json_full_with_label(
     raw: &str,
     source_label: String,
-) -> Result<ImportReport, DomainError> {
+) -> Result<FullImportReport, DomainError> {
     let value = parse_json(raw)?;
-    Ok(map_ghub_json(&value, source_label, raw.len()))
+    Ok(map_ghub_json_full(&value, source_label, raw.len()))
 }
 
 fn sibling_wal_path(db_path: &Path) -> PathBuf {
