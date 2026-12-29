@@ -25,20 +25,59 @@ impl DpiStageEditorState {
         dpi_shift_stage: Option<u8>,
     ) -> Result<Self, DomainError> {
         let clamped_max = max_dpi.clamp(DpiStage::MIN_DPI, DpiStage::MAX_DPI);
-        let selected_stage = config.active_stage;
-        let default_stage = config.active_stage;
-        if let Some(shift) = dpi_shift_stage {
-            if !config.stages.iter().any(|s| s.index == shift) {
+        if config.stages.is_empty() || config.stages.len() > DpiConfig::MAX_STAGES {
+            return Err(DomainError::Validation(format!(
+                "DPI stage count {} must be between 1 and {}",
+                config.stages.len(),
+                DpiConfig::MAX_STAGES
+            )));
+        }
+        let mut seen = [false; (DpiStage::MAX_INDEX as usize) + 1];
+        for stage in &config.stages {
+            DpiStage::new(stage.index, stage.x, stage.y)?;
+            let slot = usize::from(stage.index);
+            if seen[slot] {
                 return Err(DomainError::Validation(format!(
-                    "dpi_shift_stage {shift} is not present in DPI stages"
+                    "duplicate DPI stage index {}",
+                    stage.index
                 )));
             }
+            seen[slot] = true;
         }
+        let Some(active_pos) = config
+            .stages
+            .iter()
+            .position(|s| s.index == config.active_stage)
+        else {
+            return Err(DomainError::Validation(format!(
+                "active DPI stage {} is not present in DPI stages",
+                config.active_stage
+            )));
+        };
+        let normalized_shift = match dpi_shift_stage {
+            Some(shift) => {
+                let Some(pos) = config.stages.iter().position(|s| s.index == shift) else {
+                    return Err(DomainError::Validation(format!(
+                        "dpi_shift_stage {shift} is not present in DPI stages"
+                    )));
+                };
+                Some(pos as u8)
+            }
+            None => None,
+        };
+        let normalized_stages = config
+            .stages
+            .into_iter()
+            .enumerate()
+            .map(|(idx, stage)| DpiStage::new(idx as u8, stage.x, stage.y))
+            .collect::<Result<Vec<_>, _>>()?;
+        let normalized_active = active_pos as u8;
+        let normalized_config = DpiConfig::new(normalized_active, normalized_stages)?;
         Ok(Self {
-            config,
-            selected_stage,
-            default_stage,
-            dpi_shift_stage,
+            config: normalized_config,
+            selected_stage: normalized_active,
+            default_stage: normalized_active,
+            dpi_shift_stage: normalized_shift,
             max_dpi: clamped_max,
         })
     }

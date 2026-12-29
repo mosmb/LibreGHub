@@ -4,11 +4,12 @@ use core_designsystem::DesignTheme;
 use domain::{
     AcousticDspPreset, AppProfileRule, AutoSwitchConfig, BatteryStatus, BatteryTimeEstimate,
     ChargingState, ConnectionMode, CustomPerKeyTheme, DeviceCapability, DeviceInfo, DeviceKind,
-    DomainError, DpiConfig, DpiStage, ExtendedLightingEffect, FullImportReport, HeadsetEqConfig,
-    HeadsetEqInfo, HeadsetEqPreset, ImportReport, ImportedHeadsetEq, ImportedPerKeyLayout,
-    ImportedProfile, KeyLedColor, KeyboardLayout, LiftOffDistance, MacroPlaybackMode, MacroStep,
-    OnboardProfile, PollingRate, RgbColor, SmartShiftConfig, SmartShiftMode, SoftwareMacro,
-    SoftwareProfile, UsbId, WaveDirection, GAME_MODE_WINDOWS,
+    DomainError, DpiConfig, DpiStage, ExtendedLightingEffect, FullImportReport, GameModeConfig,
+    HeadsetEqConfig, HeadsetEqInfo, HeadsetEqPreset, ImportReport, ImportedHeadsetEq,
+    ImportedPerKeyLayout, ImportedProfile, KeyLedColor, KeyboardLayout, LiftOffDistance,
+    LightingConfig, LightingEffect, MacroPlaybackMode, MacroStep, OnboardProfile, PollingRate,
+    RgbColor, SmartShiftConfig, SmartShiftMode, SoftwareMacro, SoftwareProfile, UsbId,
+    WaveDirection, GAME_MODE_CAPS_LOCK, GAME_MODE_WINDOWS,
 };
 use ui::{
     is_iso_enter, key_legend_for_layout, wave_direction_label, AdvancedSensorState,
@@ -629,4 +630,209 @@ fn automation_osd_rule_editor_and_expanded_import_modal_enforce_clean_copy() {
         locked.toggle_item(0),
         Err(DomainError::ReadOnlyMode { .. })
     ));
+}
+
+#[test]
+fn keyboard_lighting_speed_clamps_upper_and_lower_bounds() {
+    let mut kb = KeyboardParityState::default();
+    kb.set_speed_ms(65_535);
+    assert_eq!(kb.speed_ms, ExtendedLightingEffect::MAX_PERIOD_MS);
+    kb.set_speed_ms(0);
+    assert_eq!(kb.speed_ms, ExtendedLightingEffect::MIN_PERIOD_MS);
+
+    let color = RgbColor::new(255, 255, 255);
+    for choice in [
+        ExtendedLightingEffectChoice::Breathing,
+        ExtendedLightingEffectChoice::Cycle,
+        ExtendedLightingEffectChoice::Wave,
+        ExtendedLightingEffectChoice::Starlight,
+        ExtendedLightingEffectChoice::Ripple,
+    ] {
+        let too_fast = choice.to_domain(color, color, WaveDirection::LeftToRight, 0);
+        assert!(too_fast.validate().is_ok());
+
+        let too_slow = choice.to_domain(color, color, WaveDirection::LeftToRight, 65_535);
+        assert!(too_slow.validate().is_ok());
+        match too_slow {
+            ExtendedLightingEffect::Breathing { period_ms, .. }
+            | ExtendedLightingEffect::ColorCycle { period_ms } => {
+                assert_eq!(period_ms, 60_000);
+            }
+            ExtendedLightingEffect::Wave { speed_ms, .. }
+            | ExtendedLightingEffect::Starlight { speed_ms, .. }
+            | ExtendedLightingEffect::Ripple { speed_ms, .. } => {
+                assert_eq!(speed_ms, 60_000);
+            }
+            _ => unreachable!("timed effect expected"),
+        }
+    }
+}
+
+#[test]
+fn game_mode_toggle_unblocks_mask_backed_keys_and_avoids_win_drift() {
+    let mut kb = KeyboardParityState {
+        game_mode: GameModeConfig::from_mask(GAME_MODE_CAPS_LOCK).unwrap(),
+        ..Default::default()
+    };
+    assert!(!kb.toggle_game_mode_key(0x39).unwrap());
+    assert_eq!(kb.game_mode.disabled_mask() & GAME_MODE_CAPS_LOCK, 0);
+    assert_eq!(kb.blocked_key_count(), 0);
+
+    kb.game_mode = GameModeConfig::from_mask(GAME_MODE_WINDOWS).unwrap();
+    assert_eq!(kb.game_mode_chips().len(), 1);
+    assert_eq!(kb.game_mode_chips()[0].usage, 0xE3);
+    assert!(!kb.toggle_game_mode_key(0xE3).unwrap());
+    assert_eq!(kb.game_mode.disabled_mask() & GAME_MODE_WINDOWS, 0);
+    assert_eq!(kb.blocked_key_count(), 0);
+
+    kb.game_mode = GameModeConfig::windows_key_locked();
+    assert_eq!(kb.game_mode_chips().len(), 2);
+    assert!(!kb.toggle_game_mode_key(0xE3).unwrap());
+    assert_ne!(kb.game_mode.disabled_mask() & GAME_MODE_WINDOWS, 0);
+    assert_eq!(kb.game_mode.disabled_usages(), &[0xE7]);
+    assert_eq!(kb.game_mode_chips().len(), 1);
+    assert_eq!(kb.game_mode_chips()[0].usage, 0xE7);
+
+    kb.remove_game_mode_key(0xE7).unwrap();
+    assert_eq!(kb.game_mode.disabled_mask() & GAME_MODE_WINDOWS, 0);
+    assert_eq!(kb.blocked_key_count(), 0);
+
+    kb.game_mode = GameModeConfig::windows_key_locked();
+    kb.remove_game_mode_key(0xE3).unwrap();
+    assert_ne!(kb.game_mode.disabled_mask() & GAME_MODE_WINDOWS, 0);
+    assert_eq!(kb.game_mode_chips().len(), 1);
+    assert_eq!(kb.game_mode_chips()[0].usage, 0xE7);
+}
+
+#[test]
+fn dpi_stage_editor_validates_and_normalizes_stage_indices() {
+    let empty = DpiConfig {
+        active_stage: 0,
+        stages: Vec::new(),
+    };
+    assert!(DpiStageEditorState::new(empty, 32_000, None).is_err());
+
+    let duplicate = DpiConfig {
+        active_stage: 1,
+        stages: vec![
+            DpiStage::symmetric(1, 800).unwrap(),
+            DpiStage::symmetric(1, 1600).unwrap(),
+        ],
+    };
+    assert!(DpiStageEditorState::new(duplicate, 32_000, None).is_err());
+
+    let bad_active = DpiConfig {
+        active_stage: 4,
+        stages: vec![DpiStage::symmetric(1, 800).unwrap()],
+    };
+    assert!(DpiStageEditorState::new(bad_active, 32_000, None).is_err());
+
+    let bad_stage = DpiConfig {
+        active_stage: 0,
+        stages: vec![DpiStage {
+            index: 0,
+            x: 10,
+            y: 800,
+        }],
+    };
+    assert!(DpiStageEditorState::new(bad_stage, 32_000, None).is_err());
+
+    let non_contiguous = DpiConfig::new(
+        2,
+        vec![
+            DpiStage::symmetric(1, 800).unwrap(),
+            DpiStage::symmetric(2, 1600).unwrap(),
+        ],
+    )
+    .unwrap();
+    let mut editor = DpiStageEditorState::new(non_contiguous, 32_000, Some(1)).unwrap();
+    assert_eq!(
+        editor
+            .config
+            .stages
+            .iter()
+            .map(|s| s.index)
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(editor.selected_stage, 1);
+    assert_eq!(editor.default_stage, 1);
+    assert_eq!(editor.config.active_stage, 1);
+    assert_eq!(editor.dpi_shift_stage, Some(0));
+
+    let added = editor.add_stage(3200).unwrap();
+    assert_eq!(added, 2);
+    assert_eq!(
+        editor
+            .config
+            .stages
+            .iter()
+            .map(|s| s.index)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+
+    editor.remove_selected_stage().unwrap();
+    assert_eq!(
+        editor
+            .config
+            .stages
+            .iter()
+            .map(|s| s.index)
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(editor.selected_stage, 1);
+    assert_eq!(editor.default_stage, 1);
+    assert_eq!(editor.dpi_shift_stage, Some(0));
+}
+
+#[test]
+fn full_payload_rule_editor_preserves_legacy_targets_and_trims_blank_theme() {
+    let lighting = LightingConfig::new(
+        0,
+        LightingEffect::Static {
+            color: RgbColor::new(0, 180, 255),
+        },
+        80,
+    )
+    .unwrap();
+    let dpi = DpiStage::symmetric(0, 1600).unwrap();
+    let rule = AppProfileRule::new(
+        "legacy-cs2",
+        "cs2.exe",
+        "Counter-Strike 2",
+        "g-pro-x",
+        Some(2),
+        Some(dpi),
+        Some(PollingRate::Hz1000),
+        Some(lighting),
+        true,
+    )
+    .unwrap()
+    .with_per_key_theme("WASD Mint")
+    .unwrap()
+    .with_eq_preset(HeadsetEqPreset::FpsFootsteps)
+    .with_game_mode(true);
+
+    let mut editor = FullPayloadRuleEditorState::from_rule(&rule);
+    editor.target_per_key_theme = Some("   ".to_string());
+    let rebuilt = editor.build_rule().unwrap();
+    assert_eq!(rebuilt.target_slot, Some(2));
+    assert_eq!(rebuilt.target_dpi, Some(dpi));
+    assert_eq!(rebuilt.target_polling_rate, Some(PollingRate::Hz1000));
+    assert_eq!(rebuilt.target_lighting, Some(lighting));
+    assert_eq!(rebuilt.target_per_key_theme, None);
+    assert_eq!(
+        rebuilt.target_eq_preset,
+        Some(HeadsetEqPreset::FpsFootsteps)
+    );
+    assert_eq!(rebuilt.target_game_mode, Some(true));
+
+    editor.target_per_key_theme = Some("  Ice Blue  ".to_string());
+    let rebuilt_trimmed = editor.build_rule().unwrap();
+    assert_eq!(
+        rebuilt_trimmed.target_per_key_theme.as_deref(),
+        Some("Ice Blue")
+    );
 }

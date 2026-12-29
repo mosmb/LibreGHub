@@ -95,6 +95,8 @@ impl ExtendedLightingEffectChoice {
     ) -> ExtendedLightingEffect {
         let clamped_ms = if speed_ms < ExtendedLightingEffect::MIN_PERIOD_MS {
             ExtendedLightingEffect::MIN_PERIOD_MS
+        } else if speed_ms > ExtendedLightingEffect::MAX_PERIOD_MS {
+            ExtendedLightingEffect::MAX_PERIOD_MS
         } else {
             speed_ms
         };
@@ -434,6 +436,14 @@ impl KeyboardParityState {
         }
     }
 
+    /// Sets animation speed period clamped to `100..=60000` milliseconds.
+    pub fn set_speed_ms(&mut self, speed_ms: u16) {
+        self.speed_ms = speed_ms.clamp(
+            ExtendedLightingEffect::MIN_PERIOD_MS,
+            ExtendedLightingEffect::MAX_PERIOD_MS,
+        );
+    }
+
     /// Sets lighting brightness clamped to `0..=100`.
     pub fn set_brightness(&mut self, brightness: u8) {
         self.brightness = brightness.min(100);
@@ -458,10 +468,16 @@ impl KeyboardParityState {
         let mut usages = self.game_mode.disabled_usages().to_vec();
         let mut mask = self.game_mode.disabled_mask();
         let bit = game_mode_mask_bit(usage);
-        let now_blocked = if let Some(pos) = usages.iter().position(|&u| u == usage) {
-            usages.remove(pos);
+        let usage_pos = usages.iter().position(|&u| u == usage);
+        let in_mask = bit.is_some_and(|b| (mask & b) != 0);
+        let now_blocked = if usage_pos.is_some() || in_mask {
+            if let Some(pos) = usage_pos {
+                usages.remove(pos);
+            }
             if let Some(b) = bit {
-                mask &= !b;
+                if should_clear_mask_bit(b, &usages) {
+                    mask &= !b;
+                }
             }
             false
         } else {
@@ -481,7 +497,9 @@ impl KeyboardParityState {
         usages.retain(|&u| u != usage);
         let mut mask = self.game_mode.disabled_mask();
         if let Some(b) = game_mode_mask_bit(usage) {
-            mask &= !b;
+            if should_clear_mask_bit(b, &usages) {
+                mask &= !b;
+            }
         }
         self.game_mode = GameModeConfig::new(mask, usages)?;
         Ok(())
@@ -514,7 +532,12 @@ impl KeyboardParityState {
             (GAME_MODE_SCROLL_LOCK, 0x47),
             (GAME_MODE_INSERT, 0x49),
         ] {
-            if (mask & bit) != 0 && !seen[usize::from(usage)] {
+            let already_seen = if bit == GAME_MODE_WINDOWS {
+                seen[0xE3] || seen[0xE7]
+            } else {
+                seen[usize::from(usage)]
+            };
+            if (mask & bit) != 0 && !already_seen {
                 seen[usize::from(usage)] = true;
                 chips.push(GameModeChip {
                     usage,
@@ -561,5 +584,13 @@ const fn game_mode_mask_bit(usage: u8) -> Option<u8> {
         0x49 => Some(GAME_MODE_INSERT),
         0xE3 | 0xE7 => Some(GAME_MODE_WINDOWS),
         _ => None,
+    }
+}
+
+fn should_clear_mask_bit(bit: u8, usages: &[u8]) -> bool {
+    if bit == GAME_MODE_WINDOWS {
+        !usages.iter().any(|&u| u == 0xE3 || u == 0xE7)
+    } else {
+        true
     }
 }
