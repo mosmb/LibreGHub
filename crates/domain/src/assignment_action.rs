@@ -16,7 +16,7 @@ pub enum AssignmentAction {
         /// USB HID keyboard usage code.
         usage: u8,
     },
-    /// Send a standard mouse button click (`1..=5`).
+    /// Send a standard mouse button click (`1..=16`).
     MouseButton(u8),
     /// Trigger a software or onboard macro by identifier.
     MacroRef(String),

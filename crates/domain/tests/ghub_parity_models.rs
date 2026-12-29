@@ -313,17 +313,7 @@ fn software_profile_converts_bidirectionally_with_onboard_profile() {
         SoftwareProfile::from_onboard_profile("slot-0", "g-pro-x-lightspeed", &onboard_src)
             .unwrap();
     assert_eq!(converted.primary_assignments.len(), 1);
-    assert_eq!(converted.macros_count(), 1);
-}
-
-trait ProfileTestExt {
-    fn macros_count(&self) -> usize;
-}
-
-impl ProfileTestExt for SoftwareProfile {
-    fn macros_count(&self) -> usize {
-        self.software_macros.len()
-    }
+    assert_eq!(converted.software_macros.len(), 1);
 }
 
 #[test]
@@ -362,27 +352,15 @@ fn battery_estimator_scales_by_device_polling_rate_rgb_and_charging_state() {
 
 #[test]
 fn app_profile_rule_accepts_parity_extension_actions_alone_and_validates() {
-    let sw_only = AppProfileRule::new(
-        "sw-only",
-        "cs2.exe",
-        "CS2",
-        "*",
-        Some(0),
-        None,
-        None,
-        None,
-        true,
-    )
-    .unwrap()
-    .with_software_profile_id("pro-fps")
-    .unwrap()
-    .with_per_key_theme("Esports Cyan")
-    .unwrap()
-    .with_eq_preset(HeadsetEqPreset::FpsFootsteps)
-    .with_game_mode(true);
-    let mut cleared = sw_only.clone();
-    cleared.target_slot = None;
-    cleared.validate().unwrap();
+    let sw_only =
+        AppProfileRule::for_software_profile("sw-only", "cs2.exe", "CS2", "*", "pro-fps", true)
+            .unwrap()
+            .with_per_key_theme("Esports Cyan")
+            .unwrap()
+            .with_eq_preset(HeadsetEqPreset::FpsFootsteps)
+            .with_game_mode(true);
+    assert!(sw_only.target_slot.is_none());
+    sw_only.validate().unwrap();
 
     assert!(sw_only.clone().with_software_profile_id("../evil").is_err());
     assert!(sw_only.with_per_key_theme("bad\ntheme").is_err());
@@ -390,8 +368,7 @@ fn app_profile_rule_accepts_parity_extension_actions_alone_and_validates() {
 
 #[test]
 fn software_profile_validate_rejects_mutated_out_of_range_dpi_stage() {
-    let mut profile =
-        SoftwareProfile::new("bad-dpi", "g-pro-x-lightspeed", "Bad DPI").unwrap();
+    let mut profile = SoftwareProfile::new("bad-dpi", "g-pro-x-lightspeed", "Bad DPI").unwrap();
     let mut dpi = DpiConfig::new(0, vec![DpiStage::symmetric(0, 800).unwrap()]).unwrap();
     dpi.stages[0].x = 0;
     profile.dpi = Some(dpi);

@@ -604,3 +604,93 @@ fn software_profile_json_rejects_malformed_disabled_usages() {
 
     assert!(deserialize_software_profiles(json).is_err());
 }
+
+#[test]
+fn software_macro_json_rejects_sequence_field_on_non_sequence_modes() {
+    for mode in ["no_repeat", "repeat_while_holding", "toggle"] {
+        let json = format!(
+            r#"{{
+              "schema_version": 1,
+              "profiles": [
+                {{
+                  "id": "mac-bad",
+                  "device_id": "g-pro-x-lightspeed",
+                  "name": "Bad Macro",
+                  "software_macros": [
+                    {{
+                      "id": "m1",
+                      "name": "Invalid",
+                      "playback_mode": "{mode}",
+                      "steps": [],
+                      "sequence": {{ "press": [], "while_held": [], "release": [] }}
+                    }}
+                  ]
+                }}
+              ]
+            }}"#
+        );
+        assert!(
+            deserialize_software_profiles(&json).is_err(),
+            "expected error when 'sequence' is present on mode '{mode}'"
+        );
+    }
+}
+
+#[test]
+fn ghub_full_importer_truncates_sequence_macro_across_combined_step_budget() {
+    let press_steps = (0..600)
+        .map(|_| r#"{"type":"DELAY_MS","ms":1}"#)
+        .collect::<Vec<_>>()
+        .join(",");
+    let held_steps = (0..600)
+        .map(|_| r#"{"type":"DELAY_MS","ms":2}"#)
+        .collect::<Vec<_>>()
+        .join(",");
+    let release_steps = (0..100)
+        .map(|_| r#"{"type":"DELAY_MS","ms":3}"#)
+        .collect::<Vec<_>>()
+        .join(",");
+    let json = format!(
+        r#"{{
+          "macros": [
+            {{
+              "id": "mac-huge",
+              "name": "Huge Sequence",
+              "type": "SEQUENCE",
+              "sequence": {{
+                "press": [{press_steps}],
+                "while_held": [{held_steps}],
+                "release": [{release_steps}]
+              }}
+            }}
+          ]
+        }}"#
+    );
+
+    let full = import_settings_json_full(&json).unwrap();
+    assert_eq!(full.macros.len(), 1);
+    match &full.macros[0].playback_mode {
+        MacroPlaybackMode::Sequence {
+            press,
+            while_held,
+            release,
+        } => {
+            assert_eq!(press.len(), 600);
+            assert_eq!(while_held.len(), SoftwareMacro::MAX_STEPS - 600);
+            assert!(release.is_empty());
+            assert_eq!(
+                press.len() + while_held.len() + release.len(),
+                SoftwareMacro::MAX_STEPS
+            );
+        }
+        other => panic!("expected Sequence mode, got {other:?}"),
+    }
+}
+
+#[test]
+fn audio_bridge_pipewire_identifier_falls_back_to_preset_when_sanitized_empty() {
+    let preset = AcousticDspPreset::new("!!!***", 0, 0, 0, 1, 0, [0; 10]).unwrap();
+    let pw = AudioBridgeExporter::render_pipewire_filter_chain(&preset).unwrap();
+    assert!(pw.contains("node.description = \"LibreGHub Preset\""));
+    assert!(pw.contains("media.name = \"LibreGHub Preset\""));
+}

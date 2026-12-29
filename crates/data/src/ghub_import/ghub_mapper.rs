@@ -695,9 +695,11 @@ fn parse_ghub_software_macro(obj: &JsonValue) -> Option<SoftwareMacro> {
         "TOGGLE" => MacroPlaybackMode::Toggle,
         "SEQUENCE" => {
             let seq = obj.get("sequence").unwrap_or(obj);
-            let press = parse_macro_step_list(seq, &["press", "onPress"]);
-            let while_held = parse_macro_step_list(seq, &["while_held", "whileHeld", "hold"]);
-            let release = parse_macro_step_list(seq, &["release", "onRelease"]);
+            let mut remaining = SoftwareMacro::MAX_STEPS;
+            let press = parse_macro_step_list(seq, &["press", "onPress"], &mut remaining);
+            let while_held =
+                parse_macro_step_list(seq, &["while_held", "whileHeld", "hold"], &mut remaining);
+            let release = parse_macro_step_list(seq, &["release", "onRelease"], &mut remaining);
             MacroPlaybackMode::Sequence {
                 press,
                 while_held,
@@ -721,17 +723,23 @@ fn parse_ghub_software_macro(obj: &JsonValue) -> Option<SoftwareMacro> {
     .ok()
 }
 
-fn parse_macro_step_list(obj: &JsonValue, keys: &[&str]) -> Vec<MacroStep> {
-    keys.iter()
+fn parse_macro_step_list(obj: &JsonValue, keys: &[&str], remaining: &mut usize) -> Vec<MacroStep> {
+    if *remaining == 0 {
+        return Vec::new();
+    }
+    let steps: Vec<MacroStep> = keys
+        .iter()
         .find_map(|key| obj.get(key).and_then(JsonValue::as_array))
         .map(|items| {
             items
                 .iter()
                 .filter_map(parse_ghub_macro_step)
-                .take(SoftwareMacro::MAX_STEPS)
+                .take(*remaining)
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    *remaining = remaining.saturating_sub(steps.len());
+    steps
 }
 
 fn parse_ghub_macro_step(item: &JsonValue) -> Option<MacroStep> {
@@ -824,18 +832,56 @@ fn extract_ghub_per_key_layouts(
     out
 }
 
+#[derive(Clone, Copy)]
+enum EqSourceKind {
+    EqualizerCollection,
+    AcousticCollection,
+    CardOrProfile,
+}
+
+fn has_any_key(obj: &JsonValue, keys: &[&str]) -> bool {
+    keys.iter().any(|k| obj.get(k).is_some())
+}
+
 fn extract_ghub_headset_eqs(
     root: &JsonValue,
     cards: &[&JsonValue],
     raw_profiles: &[&JsonValue],
 ) -> Vec<ImportedHeadsetEq> {
+    const EQ_KEYS: &[&str] = &["gains", "gains_db", "bands"];
+    const ACOUSTIC_KEYS: &[&str] = &[
+        "micGainDb",
+        "mic_gain_db",
+        "highPassHz",
+        "high_pass_hz",
+        "noiseGateDb",
+        "noise_gate_db",
+        "compressorRatio",
+        "compressor_ratio",
+        "deEsserLevel",
+        "de_esser_level",
+        "eqBandsDb",
+        "eq_bands_db",
+    ];
+
     let mut out = Vec::new();
-    for src in extract_collection(root, "equalizer")
+    let sources = extract_collection(root, "equalizer")
         .into_iter()
-        .chain(extract_collection(root, "acoustic"))
-        .chain(cards.iter().copied())
-        .chain(raw_profiles.iter().copied())
-    {
+        .map(|s| (EqSourceKind::EqualizerCollection, s))
+        .chain(
+            extract_collection(root, "acoustic")
+                .into_iter()
+                .map(|s| (EqSourceKind::AcousticCollection, s)),
+        )
+        .chain(
+            cards
+                .iter()
+                .copied()
+                .chain(raw_profiles.iter().copied())
+                .map(|s| (EqSourceKind::CardOrProfile, s)),
+        );
+
+    for (source_kind, src) in sources {
         let attr = first_str(src, &["attribute", "type", "category"])
             .unwrap_or("")
             .to_ascii_uppercase();
@@ -843,7 +889,10 @@ fn extract_ghub_headset_eqs(
             .get("equalizer")
             .or_else(|| src.get("equalizerSettings"))
             .or_else(|| {
-                if matches!(attr.as_str(), "EQUALIZER" | "EQ") || src.get("gains").is_some() {
+                if matches!(source_kind, EqSourceKind::EqualizerCollection)
+                    || matches!(attr.as_str(), "EQUALIZER" | "EQ")
+                    || has_any_key(src, EQ_KEYS)
+                {
                     Some(src)
                 } else {
                     None
@@ -853,7 +902,9 @@ fn extract_ghub_headset_eqs(
             .get("acoustic")
             .or_else(|| src.get("acousticSettings"))
             .or_else(|| {
-                if matches!(attr.as_str(), "ACOUSTIC" | "MIC_DSP") || src.get("micGainDb").is_some()
+                if matches!(source_kind, EqSourceKind::AcousticCollection)
+                    || matches!(attr.as_str(), "ACOUSTIC" | "MIC_DSP")
+                    || has_any_key(src, ACOUSTIC_KEYS)
                 {
                     Some(src)
                 } else {
@@ -1003,14 +1054,15 @@ fn extract_ghub_auto_switch_rules(
 
     let mut rules = Vec::new();
     let mut seen_rule_ids = HashSet::new();
-    for (idx, raw_profile) in raw_profiles.iter().enumerate() {
+    for (raw_profile, imported) in raw_profiles
+        .iter()
+        .filter(|p| matches!(p, JsonValue::Object(_)))
+        .zip(imported_profiles.iter())
+    {
         let Some(app_id) = first_str(raw_profile, &["applicationId", "application_id"]) else {
             continue;
         };
         let Some(&(exe, display)) = app_by_id.get(app_id) else {
-            continue;
-        };
-        let Some(imported) = imported_profiles.get(idx) else {
             continue;
         };
         let raw_rule_id = first_str(raw_profile, &["id", "profileId"]).unwrap_or(app_id);
@@ -1039,23 +1091,15 @@ fn extract_ghub_auto_switch_rules(
         ) {
             let _ = rule.target_software_profile_id.get_or_insert(rule_id);
             rules.push(rule);
-        } else if let Ok(base) = AppProfileRule::new(
+        } else if let Ok(rule) = AppProfileRule::for_software_profile(
             rule_id.clone(),
             exe,
             sanitize_display_name(display),
             imported.device_id.clone(),
-            Some(0),
-            None,
-            None,
-            None,
+            rule_id,
             true,
         ) {
-            let mut adjusted = base;
-            adjusted.target_slot = None;
-            adjusted.target_software_profile_id = Some(rule_id);
-            if adjusted.validate().is_ok() {
-                rules.push(adjusted);
-            }
+            rules.push(rule);
         }
     }
     rules

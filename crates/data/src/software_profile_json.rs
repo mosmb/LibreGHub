@@ -480,17 +480,11 @@ fn game_mode_to_json(gm: &GameModeConfig) -> JsonValue {
 fn game_mode_from_json(obj: &JsonValue) -> Result<GameModeConfig, DomainError> {
     check_keys(obj, &["disabled_mask", "disabled_usages"], "game_mode")?;
     let mask = req_u8(obj, "disabled_mask")?;
-    let usages = match obj.get("disabled_usages").and_then(JsonValue::as_array) {
-        Some(items) => items
-            .iter()
-            .map(|v| {
-                v.as_i64()
-                    .and_then(|n| u8::try_from(n).ok())
-                    .ok_or_else(|| DomainError::Storage("invalid game_mode usage".into()))
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-        None => Vec::new(),
-    };
+    let usages = opt_array(obj, "disabled_usages", |v| {
+        v.as_i64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(|| DomainError::Storage("invalid game_mode usage".into()))
+    })?;
     GameModeConfig::new(mask, usages)
 }
 
@@ -862,27 +856,31 @@ fn software_macro_to_json(mac: &SoftwareMacro) -> JsonValue {
 }
 
 fn software_macro_from_json(obj: &JsonValue) -> Result<SoftwareMacro, DomainError> {
-    check_keys(
-        obj,
-        &[
-            "id",
-            "name",
-            "playback_mode",
-            "repeat_delay_ms",
-            "steps",
-            "sequence",
-        ],
-        "software_macro",
-    )?;
-    let id = req_str(obj, "id")?.to_string();
-    let name = req_str(obj, "name")?.to_string();
-    let repeat_delay_ms = opt_u16(obj, "repeat_delay_ms")?.unwrap_or(0);
-    let steps = opt_array(obj, "steps", macro_step_from_json)?;
-    let mode = match req_str(obj, "playback_mode")? {
-        "no_repeat" => MacroPlaybackMode::NoRepeat,
-        "repeat_while_holding" => MacroPlaybackMode::RepeatWhileHolding,
-        "toggle" => MacroPlaybackMode::Toggle,
+    const BASE_KEYS: &[&str] = &["id", "name", "playback_mode", "repeat_delay_ms", "steps"];
+    const SEQUENCE_KEYS: &[&str] = &[
+        "id",
+        "name",
+        "playback_mode",
+        "repeat_delay_ms",
+        "steps",
+        "sequence",
+    ];
+    let mode_tag = req_str(obj, "playback_mode")?;
+    let mode = match mode_tag {
+        "no_repeat" => {
+            check_keys(obj, BASE_KEYS, "software_macro")?;
+            MacroPlaybackMode::NoRepeat
+        }
+        "repeat_while_holding" => {
+            check_keys(obj, BASE_KEYS, "software_macro")?;
+            MacroPlaybackMode::RepeatWhileHolding
+        }
+        "toggle" => {
+            check_keys(obj, BASE_KEYS, "software_macro")?;
+            MacroPlaybackMode::Toggle
+        }
         "sequence" => {
+            check_keys(obj, SEQUENCE_KEYS, "software_macro")?;
             let seq = obj
                 .get("sequence")
                 .ok_or_else(|| DomainError::Storage("missing 'sequence' object".into()))?;
@@ -899,6 +897,10 @@ fn software_macro_from_json(obj: &JsonValue) -> Result<SoftwareMacro, DomainErro
             )));
         }
     };
+    let id = req_str(obj, "id")?.to_string();
+    let name = req_str(obj, "name")?.to_string();
+    let repeat_delay_ms = opt_u16(obj, "repeat_delay_ms")?.unwrap_or(0);
+    let steps = opt_array(obj, "steps", macro_step_from_json)?;
     SoftwareMacro::new(id, name, mode, steps, repeat_delay_ms)
 }
 

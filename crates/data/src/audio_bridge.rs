@@ -250,9 +250,15 @@ fn sanitize_comment_label(name: &str) -> String {
 }
 
 fn sanitize_pipewire_identifier(name: &str) -> String {
-    name.chars()
+    let cleaned = name
+        .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
         .collect::<String>()
         .trim()
-        .to_string()
+        .to_string();
+    if cleaned.is_empty() {
+        "Preset".to_string()
+    } else {
+        cleaned
+    }
 }

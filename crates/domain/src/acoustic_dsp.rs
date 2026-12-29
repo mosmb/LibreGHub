@@ -50,7 +50,6 @@ impl AcousticDspPreset {
     pub const MAX_EQ_DB: i8 = 12;
 
     /// Constructs and validates an acoustic DSP preset.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: impl Into<String>,
         mic_gain_db: i8,

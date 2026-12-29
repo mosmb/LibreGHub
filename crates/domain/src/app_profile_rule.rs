@@ -71,6 +71,34 @@ impl AppProfileRule {
         Ok(rule)
     }
 
+    /// Constructs a validated auto-switch rule targeting a local software profile without requiring an onboard slot.
+    pub fn for_software_profile(
+        id: impl Into<String>,
+        process_name: &str,
+        display_name: impl Into<String>,
+        device_id: impl Into<String>,
+        software_profile_id: impl Into<String>,
+        enabled: bool,
+    ) -> Result<Self, DomainError> {
+        let rule = Self {
+            id: id.into(),
+            process_name: normalize_process_name(process_name)?,
+            display_name: display_name.into(),
+            device_id: device_id.into(),
+            target_slot: None,
+            target_dpi: None,
+            target_polling_rate: None,
+            target_lighting: None,
+            target_software_profile_id: Some(software_profile_id.into()),
+            target_per_key_theme: None,
+            target_eq_preset: None,
+            target_game_mode: None,
+            enabled,
+        };
+        rule.validate()?;
+        Ok(rule)
+    }
+
     /// Sets the target local software profile ID override and validates it.
     pub fn with_software_profile_id(
         mut self,

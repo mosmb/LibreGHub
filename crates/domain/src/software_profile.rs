@@ -3,9 +3,9 @@
 use std::collections::HashSet;
 
 use crate::{
-    AcousticDspPreset, AssignmentBinding, DomainError, DpiConfig, FnInversionState, GameModeConfig,
-    HeadsetEqConfig, KeyboardLayout, OnboardProfile, PollingRate, SmartShiftConfig, SoftwareMacro,
-    ZoneLightingConfig,
+    AcousticDspPreset, AssignmentBinding, DomainError, DpiConfig, DpiStage, FnInversionState,
+    GameModeConfig, HeadsetEqConfig, KeyboardLayout, OnboardProfile, PollingRate, SmartShiftConfig,
+    SoftwareMacro, ZoneLightingConfig,
 };
 
 /// Full software-layer profile persisted locally per device without onboard slot caps.
@@ -112,6 +112,9 @@ impl SoftwareProfile {
         }
 
         if let Some(dpi) = &self.dpi {
+            for stage in &dpi.stages {
+                DpiStage::new(stage.index, stage.x, stage.y)?;
+            }
             DpiConfig::new(dpi.active_stage, dpi.stages.clone())?;
         }
         if let Some(shift_idx) = self.dpi_shift_stage {
