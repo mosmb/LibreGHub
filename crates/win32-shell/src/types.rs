@@ -138,13 +138,9 @@ impl FrameBuffer {
     /// Allocates a new framebuffer filled with `clear`.
     #[must_use]
     pub fn new(width: u32, height: u32, clear: ShellColor) -> Self {
-        let count = usize::try_from(width)
-            .unwrap_or(0)
-            .saturating_mul(usize::try_from(height).unwrap_or(0));
-        let mut pixels = Vec::with_capacity(count.saturating_mul(4));
-        for _ in 0..count {
-            pixels.extend_from_slice(&[clear.r, clear.g, clear.b, clear.a]);
-        }
+        let len = Self::byte_len(width, height);
+        let mut pixels = vec![0u8; len];
+        fill_rgba_bytes(&mut pixels, clear);
         Self {
             width,
             height,
@@ -152,17 +148,83 @@ impl FrameBuffer {
         }
     }
 
+    /// Creates an empty zero-capacity framebuffer for lazy allocation or reuse.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        }
+    }
+
+    /// Clears the entire framebuffer to `clear` without reallocating.
+    pub fn clear(&mut self, clear: ShellColor) {
+        let needed = Self::byte_len(self.width, self.height);
+        if self.pixels.len() != needed {
+            self.pixels.resize(needed, 0);
+        }
+        fill_rgba_bytes(&mut self.pixels, clear);
+    }
+
+    /// Resizes the framebuffer to `width x height` and clears it to `clear`, reusing capacity.
+    pub fn clear_and_resize(&mut self, width: u32, height: u32, clear: ShellColor) {
+        self.width = width;
+        self.height = height;
+        let needed = Self::byte_len(width, height);
+        self.pixels.resize(needed, 0);
+        fill_rgba_bytes(&mut self.pixels, clear);
+    }
+
+    /// Releases the backing pixel allocation (e.g. when hidden/minimized to the system tray).
+    pub fn release(&mut self) {
+        self.width = 0;
+        self.height = 0;
+        self.pixels.clear();
+        self.pixels.shrink_to_fit();
+    }
+
     /// Converts RGBA8 pixels in-place into a caller-provided BGRA8 slice for Win32 DIB blitting.
     pub fn copy_to_bgra(&self, dst: &mut [u8]) {
-        let len = self.pixels.len().min(dst.len());
-        let mut i = 0usize;
-        while i + 3 < len {
-            dst[i] = self.pixels[i + 2];
-            dst[i + 1] = self.pixels[i + 1];
-            dst[i + 2] = self.pixels[i];
-            dst[i + 3] = 255;
-            i += 4;
+        for (src_px, dst_px) in self.pixels.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = 255;
         }
+    }
+
+    #[inline]
+    fn byte_len(width: u32, height: u32) -> usize {
+        usize::try_from(width)
+            .unwrap_or(0)
+            .saturating_mul(usize::try_from(height).unwrap_or(0))
+            .saturating_mul(4)
+    }
+}
+
+fn fill_rgba_bytes(pixels: &mut [u8], clear: ShellColor) {
+    if pixels.is_empty() {
+        return;
+    }
+    let pattern = [clear.r, clear.g, clear.b, clear.a];
+    if pattern[0] == pattern[1] && pattern[1] == pattern[2] && pattern[2] == pattern[3] {
+        pixels.fill(pattern[0]);
+        return;
+    }
+    const TILE_BYTES: usize = 256;
+    let mut tile = [0u8; TILE_BYTES];
+    for chunk in tile.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&pattern);
+    }
+    let mut iter = pixels.chunks_exact_mut(TILE_BYTES);
+    for dst in &mut iter {
+        dst.copy_from_slice(&tile);
+    }
+    let rem = iter.into_remainder();
+    let rem_len = rem.len();
+    if rem_len > 0 {
+        rem.copy_from_slice(&tile[..rem_len]);
     }
 }
 

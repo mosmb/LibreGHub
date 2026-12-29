@@ -239,3 +239,40 @@ fn hotplug_tick_reports_auto_switch_applied_for_active_foreground_app() {
     assert!(hotplug.hotplug_rescan_triggered);
     assert!(hotplug.auto_switch_applied);
 }
+
+#[test]
+fn daemon_runner_reuses_notification_buffer_without_stale_text() {
+    let host = FakeHost {
+        now_ms: 0,
+        foreground: None,
+        topology: Some("sig-a".to_string()),
+        rescans: 0,
+        auto_switches: 0,
+        battery_polls: 0,
+        battery: Some(BatteryStatus::new(10, None, ChargingState::Discharging).unwrap()),
+        alert_cfg: BatteryAlertConfig::new(true, 15),
+        notifications: Vec::new(),
+    };
+    let mut runner = DaemonRunner::new(host);
+    let r1 = runner.tick();
+    assert_eq!(r1.alerts_emitted.len(), 1);
+    assert_eq!(
+        runner.host().notifications[0].1,
+        "G PRO X is at 10% battery."
+    );
+
+    runner.host_mut().now_ms += BATTERY_POLL_INTERVAL_MS;
+    runner.host_mut().battery =
+        Some(BatteryStatus::new(30, None, ChargingState::Discharging).unwrap());
+    let _ = runner.tick();
+
+    runner.host_mut().now_ms += BATTERY_POLL_INTERVAL_MS;
+    runner.host_mut().battery =
+        Some(BatteryStatus::new(5, None, ChargingState::Discharging).unwrap());
+    let r2 = runner.tick();
+    assert_eq!(r2.alerts_emitted.len(), 1);
+    assert_eq!(
+        runner.host().notifications[1].1,
+        "G PRO X is at 5% battery."
+    );
+}

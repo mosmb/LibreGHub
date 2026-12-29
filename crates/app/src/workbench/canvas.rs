@@ -36,6 +36,32 @@ impl Canvas {
         }
     }
 
+    /// Reuses an existing [`FrameBuffer`] allocation cleared to opaque `bg`.
+    #[must_use]
+    pub fn reuse(mut fb: FrameBuffer, bg: ShellColor) -> Self {
+        let opaque = ShellColor::rgba(bg.r, bg.g, bg.b, 255);
+        fb.clear(opaque);
+        let w = fb.width as f32;
+        let h = fb.height as f32;
+        Self {
+            fb,
+            texts: Vec::with_capacity(96),
+            clip_stack: vec![ShellRect::new(0.0, 0.0, w, h)],
+        }
+    }
+
+    /// Reuses an existing [`FrameBuffer`] allocation resized to `width x height` and cleared to opaque `bg`.
+    #[must_use]
+    pub fn reuse_resized(mut fb: FrameBuffer, width: u32, height: u32, bg: ShellColor) -> Self {
+        let opaque = ShellColor::rgba(bg.r, bg.g, bg.b, 255);
+        fb.clear_and_resize(width, height, opaque);
+        Self {
+            fb,
+            texts: Vec::with_capacity(96),
+            clip_stack: vec![ShellRect::new(0.0, 0.0, width as f32, height as f32)],
+        }
+    }
+
     /// Wraps an existing [`FrameBuffer`] for drawing overlay commands.
     #[must_use]
     pub fn from_framebuffer(fb: FrameBuffer) -> Self {
@@ -78,18 +104,114 @@ impl Canvas {
         }
     }
 
+    #[inline]
+    fn clip_i32_bounds(
+        &self,
+        x_min: f32,
+        y_min: f32,
+        x_max: f32,
+        y_max: f32,
+    ) -> (i32, i32, i32, i32) {
+        let clip = self.current_clip();
+        let cx0 = x_min.max(clip.x);
+        let cy0 = y_min.max(clip.y);
+        let cx1 = x_max.min(clip.right());
+        let cy1 = y_max.min(clip.bottom());
+        let ix0 = (cx0 - 0.5).ceil().max(0.0) as i32;
+        let iy0 = (cy0 - 0.5).ceil().max(0.0) as i32;
+        let ix1 = (cx1 - 0.5)
+            .floor()
+            .add_pad(1.0)
+            .min(self.fb.width as f32)
+            .max(0.0) as i32;
+        let iy1 = (cy1 - 0.5)
+            .floor()
+            .add_pad(1.0)
+            .min(self.fb.height as f32)
+            .max(0.0) as i32;
+        (ix0, iy0, ix1, iy1)
+    }
+
+    #[inline]
+    fn blend_pixel_unchecked(&mut self, x: usize, y: usize, color: ShellColor, alpha: u32) {
+        if alpha == 0 {
+            return;
+        }
+        let idx = (y * (self.fb.width as usize) + x) * 4;
+        let px = &mut self.fb.pixels[idx..idx + 4];
+        if alpha == 255 {
+            px[0] = color.r;
+            px[1] = color.g;
+            px[2] = color.b;
+            px[3] = 255;
+            return;
+        }
+        let inv = 255 - alpha;
+        px[0] = div255_round(u32::from(color.r) * alpha + u32::from(px[0]) * inv);
+        px[1] = div255_round(u32::from(color.g) * alpha + u32::from(px[1]) * inv);
+        px[2] = div255_round(u32::from(color.b) * alpha + u32::from(px[2]) * inv);
+        px[3] = 255;
+    }
+
+    #[inline]
+    fn fill_span_alpha(&mut self, y: usize, x0: usize, x1: usize, color: ShellColor, alpha: u32) {
+        if x0 >= x1 || alpha == 0 {
+            return;
+        }
+        let w = self.fb.width as usize;
+        let start = (y * w + x0) * 4;
+        let end = (y * w + x1) * 4;
+        let span = &mut self.fb.pixels[start..end];
+        if alpha == 255 {
+            let pattern = [color.r, color.g, color.b, 255];
+            if pattern[0] == pattern[1] && pattern[1] == pattern[2] && pattern[2] == 255 {
+                span.fill(255);
+                return;
+            }
+            const TILE_BYTES: usize = 128;
+            if span.len() >= TILE_BYTES {
+                let mut tile = [0u8; TILE_BYTES];
+                for chunk in tile.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&pattern);
+                }
+                let mut iter = span.chunks_exact_mut(TILE_BYTES);
+                for dst in &mut iter {
+                    dst.copy_from_slice(&tile);
+                }
+                let rem = iter.into_remainder();
+                let rem_len = rem.len();
+                if rem_len > 0 {
+                    rem.copy_from_slice(&tile[..rem_len]);
+                }
+            } else {
+                for px in span.chunks_exact_mut(4) {
+                    px.copy_from_slice(&pattern);
+                }
+            }
+            return;
+        }
+        let sr = u32::from(color.r) * alpha;
+        let sg = u32::from(color.g) * alpha;
+        let sb = u32::from(color.b) * alpha;
+        let inv = 255 - alpha;
+        for px in span.chunks_exact_mut(4) {
+            px[0] = div255_round(sr + u32::from(px[0]) * inv);
+            px[1] = div255_round(sg + u32::from(px[1]) * inv);
+            px[2] = div255_round(sb + u32::from(px[2]) * inv);
+            px[3] = 255;
+        }
+    }
+
     /// Blends a single pixel with coverage in `0.0..=1.0`.
     #[inline]
     pub fn blend_pixel(&mut self, x: i32, y: i32, color: ShellColor, coverage: f32) {
-        if coverage <= 0.002 {
+        if coverage <= 0.002 || x < 0 || y < 0 {
             return;
         }
         let clip = self.current_clip();
         let fx = x as f32 + 0.5;
         let fy = y as f32 + 0.5;
-        if x < 0
-            || y < 0
-            || x >= self.fb.width as i32
+        if x >= self.fb.width as i32
             || y >= self.fb.height as i32
             || fx < clip.x
             || fy < clip.y
@@ -98,28 +220,16 @@ impl Canvas {
         {
             return;
         }
-        let alpha = (f32::from(color.a) / 255.0) * coverage.clamp(0.0, 1.0);
-        if alpha <= 0.002 {
+        let cov_u32 = (coverage.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let alpha = div255_u32(u32::from(color.a) * cov_u32);
+        if alpha == 0 {
             return;
         }
         let idx = ((y as usize) * (self.fb.width as usize) + (x as usize)) * 4;
         if idx + 3 >= self.fb.pixels.len() {
             return;
         }
-        let inv = 1.0 - alpha;
-        let dr = f32::from(self.fb.pixels[idx]);
-        let dg = f32::from(self.fb.pixels[idx + 1]);
-        let db = f32::from(self.fb.pixels[idx + 2]);
-        self.fb.pixels[idx] = (f32::from(color.r) * alpha + dr * inv)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        self.fb.pixels[idx + 1] = (f32::from(color.g) * alpha + dg * inv)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        self.fb.pixels[idx + 2] = (f32::from(color.b) * alpha + db * inv)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        self.fb.pixels[idx + 3] = 255;
+        self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
     }
 
     /// Fills an axis-aligned rectangle.
@@ -127,23 +237,15 @@ impl Canvas {
         if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 {
             return;
         }
-        let clip = self.current_clip();
-        let x0 = rect.x.max(clip.x).floor().max(0.0) as i32;
-        let y0 = rect.y.max(clip.y).floor().max(0.0) as i32;
-        let x1 = rect
-            .right()
-            .min(clip.right())
-            .ceil()
-            .min(self.fb.width as f32) as i32;
-        let y1 = rect
-            .bottom()
-            .min(clip.bottom())
-            .ceil()
-            .min(self.fb.height as f32) as i32;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                self.blend_pixel(x, y, color, 1.0);
-            }
+        let (x0, y0, x1, y1) = self.clip_i32_bounds(rect.x, rect.y, rect.right(), rect.bottom());
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let alpha = u32::from(color.a);
+        let ux0 = x0 as usize;
+        let ux1 = x1 as usize;
+        for y in (y0 as usize)..(y1 as usize) {
+            self.fill_span_alpha(y, ux0, ux1, color, alpha);
         }
     }
 
@@ -159,32 +261,80 @@ impl Canvas {
             return;
         }
         let r = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
-        let clip = self.current_clip();
-        let x0 = (rect.x - 1.0).max(clip.x).floor().max(0.0) as i32;
-        let y0 = (rect.y - 1.0).max(clip.y).floor().max(0.0) as i32;
-        let x1 = (rect.right() + 1.0)
-            .min(clip.right())
-            .ceil()
-            .min(self.fb.width as f32) as i32;
-        let y1 = (rect.bottom() + 1.0)
-            .min(clip.bottom())
-            .ceil()
-            .min(self.fb.height as f32) as i32;
+        let (x0, y0, x1, y1) = self.clip_i32_bounds(
+            rect.x - 1.0,
+            rect.y - 1.0,
+            rect.right() + 1.0,
+            rect.bottom() + 1.0,
+        );
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let cx = rect.x + rect.w * 0.5;
         let cy = rect.y + rect.h * 0.5;
         let hx = rect.w * 0.5 - r;
         let hy = rect.h * 0.5 - r;
+        let inv_h = 1.0 / rect.h.max(1.0);
+        let inner_x0 = (cx - hx).ceil().max(x0 as f32).min(x1 as f32) as i32;
+        let inner_x1 = (cx + hx).floor().max(inner_x0 as f32).min(x1 as f32) as i32;
 
         for y in y0..y1 {
             let fy = y as f32 + 0.5;
-            let t = ((fy - rect.y) / rect.h.max(1.0)).clamp(0.0, 1.0);
+            let t = ((fy - rect.y) * inv_h).clamp(0.0, 1.0);
             let col = lerp_color(top, bottom, t);
-            for x in x0..x1 {
-                let fx = x as f32 + 0.5;
-                let d = rounded_rect_sdf(fx - cx, fy - cy, hx, hy, r);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.002 {
-                    self.blend_pixel(x, y, col, cov);
+            let col_a = u32::from(col.a);
+            if col_a == 0 {
+                continue;
+            }
+            let dy = (fy - cy).abs();
+            let qy = dy - hy;
+            if qy <= 0.0 {
+                // Interior vertical band: horizontal middle span is fully covered.
+                let mid_x0 = rect.x.ceil().max(x0 as f32).min(x1 as f32) as i32;
+                let mid_x1 = rect.right().floor().max(mid_x0 as f32).min(x1 as f32) as i32;
+                for x in x0..mid_x0 {
+                    let fx = x as f32 + 0.5;
+                    let d = (fx - cx).abs() - hx - r;
+                    let alpha = coverage_alpha(0.5 - d, col_a);
+                    if alpha > 0 {
+                        self.blend_pixel_unchecked(x as usize, y as usize, col, alpha);
+                    }
+                }
+                self.fill_span_alpha(y as usize, mid_x0 as usize, mid_x1 as usize, col, col_a);
+                for x in mid_x1..x1 {
+                    let fx = x as f32 + 0.5;
+                    let d = (fx - cx).abs() - hx - r;
+                    let alpha = coverage_alpha(0.5 - d, col_a);
+                    if alpha > 0 {
+                        self.blend_pixel_unchecked(x as usize, y as usize, col, alpha);
+                    }
+                }
+            } else {
+                // Top/bottom corner bands: flat span across middle, SDF only at corners.
+                let mid_alpha = coverage_alpha(0.5 - (qy - r), col_a);
+                self.fill_span_alpha(
+                    y as usize,
+                    inner_x0 as usize,
+                    inner_x1 as usize,
+                    col,
+                    mid_alpha,
+                );
+                let qy_sq = qy * qy;
+                for x in x0..inner_x0 {
+                    let qx = (x as f32 + 0.5 - cx).abs() - hx;
+                    let d = (qx.max(0.0).powi(2) + qy_sq).sqrt() - r;
+                    let alpha = coverage_alpha(0.5 - d, col_a);
+                    if alpha > 0 {
+                        self.blend_pixel_unchecked(x as usize, y as usize, col, alpha);
+                    }
+                }
+                for x in inner_x1..x1 {
+                    let qx = (x as f32 + 0.5 - cx).abs() - hx;
+                    let d = (qx.max(0.0).powi(2) + qy_sq).sqrt() - r;
+                    let alpha = coverage_alpha(0.5 - d, col_a);
+                    if alpha > 0 {
+                        self.blend_pixel_unchecked(x as usize, y as usize, col, alpha);
+                    }
                 }
             }
         }
@@ -200,30 +350,69 @@ impl Canvas {
             self.fill_rect(rect, color);
             return;
         }
-        let clip = self.current_clip();
-        let x0 = (rect.x - 1.0).max(clip.x).floor().max(0.0) as i32;
-        let y0 = (rect.y - 1.0).max(clip.y).floor().max(0.0) as i32;
-        let x1 = (rect.right() + 1.0)
-            .min(clip.right())
-            .ceil()
-            .min(self.fb.width as f32) as i32;
-        let y1 = (rect.bottom() + 1.0)
-            .min(clip.bottom())
-            .ceil()
-            .min(self.fb.height as f32) as i32;
+        let (x0, y0, x1, y1) = self.clip_i32_bounds(
+            rect.x - 1.0,
+            rect.y - 1.0,
+            rect.right() + 1.0,
+            rect.bottom() + 1.0,
+        );
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let cx = rect.x + rect.w * 0.5;
         let cy = rect.y + rect.h * 0.5;
         let hx = rect.w * 0.5 - r;
         let hy = rect.h * 0.5 - r;
+        let col_a = u32::from(color.a);
+        let inner_x0 = (cx - hx).ceil().max(x0 as f32).min(x1 as f32) as i32;
+        let inner_x1 = (cx + hx).floor().max(inner_x0 as f32).min(x1 as f32) as i32;
+        let mid_x0 = rect.x.ceil().max(x0 as f32).min(x1 as f32) as i32;
+        let mid_x1 = rect.right().floor().max(mid_x0 as f32).min(x1 as f32) as i32;
 
         for y in y0..y1 {
             let fy = y as f32 + 0.5;
-            for x in x0..x1 {
-                let fx = x as f32 + 0.5;
-                let d = rounded_rect_sdf(fx - cx, fy - cy, hx, hy, r);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.002 {
-                    self.blend_pixel(x, y, color, cov);
+            let qy = (fy - cy).abs() - hy;
+            if qy <= 0.0 {
+                for x in x0..mid_x0 {
+                    let d = (x as f32 + 0.5 - cx).abs() - hx - r;
+                    let alpha = coverage_alpha(0.5 - d, col_a);
+                    if alpha > 0 {
+                        self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
+                    }
+                }
+                self.fill_span_alpha(y as usize, mid_x0 as usize, mid_x1 as usize, color, col_a);
+                for x in mid_x1..x1 {
+                    let d = (x as f32 + 0.5 - cx).abs() - hx - r;
+                    let alpha = coverage_alpha(0.5 - d, col_a);
+                    if alpha > 0 {
+                        self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
+                    }
+                }
+            } else {
+                let mid_alpha = coverage_alpha(0.5 - (qy - r), col_a);
+                self.fill_span_alpha(
+                    y as usize,
+                    inner_x0 as usize,
+                    inner_x1 as usize,
+                    color,
+                    mid_alpha,
+                );
+                let qy_sq = qy * qy;
+                for x in x0..inner_x0 {
+                    let qx = (x as f32 + 0.5 - cx).abs() - hx;
+                    let d = (qx.max(0.0).powi(2) + qy_sq).sqrt() - r;
+                    let alpha = coverage_alpha(0.5 - d, col_a);
+                    if alpha > 0 {
+                        self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
+                    }
+                }
+                for x in inner_x1..x1 {
+                    let qx = (x as f32 + 0.5 - cx).abs() - hx;
+                    let d = (qx.max(0.0).powi(2) + qy_sq).sqrt() - r;
+                    let alpha = coverage_alpha(0.5 - d, col_a);
+                    if alpha > 0 {
+                        self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
+                    }
                 }
             }
         }
@@ -242,32 +431,57 @@ impl Canvas {
         }
         let r = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
         let half_t = thickness * 0.5;
-        let clip = self.current_clip();
-        let x0 = (rect.x - thickness).max(clip.x).floor().max(0.0) as i32;
-        let y0 = (rect.y - thickness).max(clip.y).floor().max(0.0) as i32;
-        let x1 = (rect.right() + thickness)
-            .min(clip.right())
-            .ceil()
-            .min(self.fb.width as f32) as i32;
-        let y1 = (rect.bottom() + thickness)
-            .min(clip.bottom())
-            .ceil()
-            .min(self.fb.height as f32) as i32;
+        let (x0, y0, x1, y1) = self.clip_i32_bounds(
+            rect.x - thickness,
+            rect.y - thickness,
+            rect.right() + thickness,
+            rect.bottom() + thickness,
+        );
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let cx = rect.x + rect.w * 0.5;
         let cy = rect.y + rect.h * 0.5;
-        let hx = (rect.w - thickness) * 0.5 - (r - half_t).max(0.0);
-        let hy = (rect.h - thickness) * 0.5 - (r - half_t).max(0.0);
         let inner_r = (r - half_t).max(0.0);
+        let hx = ((rect.w - thickness) * 0.5 - inner_r).max(0.0);
+        let hy = ((rect.h - thickness) * 0.5 - inner_r).max(0.0);
+        let col_a = u32::from(color.a);
+        let skip_pad = half_t + 1.0;
+        let hole_x0 = (rect.x + skip_pad).ceil() as i32;
+        let hole_x1 = (rect.right() - skip_pad).floor() as i32;
+        let hole_y0 = (rect.y + skip_pad).ceil() as i32;
+        let hole_y1 = (rect.bottom() - skip_pad).floor() as i32;
 
         for y in y0..y1 {
             let fy = y as f32 + 0.5;
-            for x in x0..x1 {
-                let fx = x as f32 + 0.5;
-                let d = rounded_rect_sdf(fx - cx, fy - cy, hx.max(0.0), hy.max(0.0), inner_r).abs()
-                    - half_t;
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.002 {
-                    self.blend_pixel(x, y, color, cov);
+            let skip_mid = y >= hole_y0 && y <= hole_y1 && hole_x0 < hole_x1;
+            if skip_mid {
+                let left_end = hole_x0.clamp(x0, x1);
+                let right_start = hole_x1.clamp(left_end, x1);
+                for x in x0..left_end {
+                    let fx = x as f32 + 0.5;
+                    let d = rounded_rect_sdf(fx - cx, fy - cy, hx, hy, inner_r).abs() - half_t;
+                    let alpha = coverage_alpha(0.5 - d, col_a);
+                    if alpha > 0 {
+                        self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
+                    }
+                }
+                for x in right_start..x1 {
+                    let fx = x as f32 + 0.5;
+                    let d = rounded_rect_sdf(fx - cx, fy - cy, hx, hy, inner_r).abs() - half_t;
+                    let alpha = coverage_alpha(0.5 - d, col_a);
+                    if alpha > 0 {
+                        self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
+                    }
+                }
+            } else {
+                for x in x0..x1 {
+                    let fx = x as f32 + 0.5;
+                    let d = rounded_rect_sdf(fx - cx, fy - cy, hx, hy, inner_r).abs() - half_t;
+                    let alpha = coverage_alpha(0.5 - d, col_a);
+                    if alpha > 0 {
+                        self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
+                    }
                 }
             }
         }
@@ -361,25 +575,37 @@ impl Canvas {
         if radius <= 0.0 || color.a == 0 {
             return;
         }
-        let clip = self.current_clip();
-        let x0 = (cx - radius - 1.0).max(clip.x).floor().max(0.0) as i32;
-        let y0 = (cy - radius - 1.0).max(clip.y).floor().max(0.0) as i32;
-        let x1 = (cx + radius + 1.0)
-            .min(clip.right())
-            .ceil()
-            .min(self.fb.width as f32) as i32;
-        let y1 = (cy + radius + 1.0)
-            .min(clip.bottom())
-            .ceil()
-            .min(self.fb.height as f32) as i32;
+        let (x0, y0, x1, y1) = self.clip_i32_bounds(
+            cx - radius - 1.0,
+            cy - radius - 1.0,
+            cx + radius + 1.0,
+            cy + radius + 1.0,
+        );
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let col_a = u32::from(color.a);
+        let inner_r = (radius - 0.5).max(0.0);
+        let outer_r = radius + 0.5;
+        let inner_sq = inner_r * inner_r;
+        let outer_sq = outer_r * outer_r;
         for y in y0..y1 {
             let dy = y as f32 + 0.5 - cy;
+            let dy_sq = dy * dy;
             for x in x0..x1 {
                 let dx = x as f32 + 0.5 - cx;
-                let d = (dx * dx + dy * dy).sqrt() - radius;
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.002 {
-                    self.blend_pixel(x, y, color, cov);
+                let dist_sq = dx * dx + dy_sq;
+                if dist_sq >= outer_sq {
+                    continue;
+                }
+                if dist_sq <= inner_sq && radius > 0.5 {
+                    self.blend_pixel_unchecked(x as usize, y as usize, color, col_a);
+                } else {
+                    let d = dist_sq.sqrt() - radius;
+                    let alpha = coverage_alpha(0.5 - d, col_a);
+                    if alpha > 0 {
+                        self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
+                    }
                 }
             }
         }
@@ -398,25 +624,33 @@ impl Canvas {
             return;
         }
         let half_t = thickness * 0.5;
-        let clip = self.current_clip();
-        let x0 = (cx - radius - thickness).max(clip.x).floor().max(0.0) as i32;
-        let y0 = (cy - radius - thickness).max(clip.y).floor().max(0.0) as i32;
-        let x1 = (cx + radius + thickness)
-            .min(clip.right())
-            .ceil()
-            .min(self.fb.width as f32) as i32;
-        let y1 = (cy + radius + thickness)
-            .min(clip.bottom())
-            .ceil()
-            .min(self.fb.height as f32) as i32;
+        let (x0, y0, x1, y1) = self.clip_i32_bounds(
+            cx - radius - thickness,
+            cy - radius - thickness,
+            cx + radius + thickness,
+            cy + radius + thickness,
+        );
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let col_a = u32::from(color.a);
+        let min_r = (radius - half_t - 0.5).max(0.0);
+        let max_r = radius + half_t + 0.5;
+        let min_sq = min_r * min_r;
+        let max_sq = max_r * max_r;
         for y in y0..y1 {
             let dy = y as f32 + 0.5 - cy;
+            let dy_sq = dy * dy;
             for x in x0..x1 {
                 let dx = x as f32 + 0.5 - cx;
-                let d = ((dx * dx + dy * dy).sqrt() - radius).abs() - half_t;
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.002 {
-                    self.blend_pixel(x, y, color, cov);
+                let dist_sq = dx * dx + dy_sq;
+                if dist_sq > max_sq || dist_sq < min_sq {
+                    continue;
+                }
+                let d = (dist_sq.sqrt() - radius).abs() - half_t;
+                let alpha = coverage_alpha(0.5 - d, col_a);
+                if alpha > 0 {
+                    self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
                 }
             }
         }
@@ -467,41 +701,41 @@ impl Canvas {
         }
         let half_t = thickness * 0.5;
         let pad = half_t + 1.0;
-        let clip = self.current_clip();
-        let min_x = x0.min(x1).sub_pad(pad).max(clip.x).floor().max(0.0) as i32;
-        let min_y = y0.min(y1).sub_pad(pad).max(clip.y).floor().max(0.0) as i32;
-        let max_x = x0
-            .max(x1)
-            .add_pad(pad)
-            .min(clip.right())
-            .ceil()
-            .min(self.fb.width as f32) as i32;
-        let max_y = y0
-            .max(y1)
-            .add_pad(pad)
-            .min(clip.bottom())
-            .ceil()
-            .min(self.fb.height as f32) as i32;
+        let (min_x, min_y, max_x, max_y) = self.clip_i32_bounds(
+            x0.min(x1).sub_pad(pad),
+            y0.min(y1).sub_pad(pad),
+            x0.max(x1).add_pad(pad),
+            y0.max(y1).add_pad(pad),
+        );
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
 
         let vx = x1 - x0;
         let vy = y1 - y0;
         let len_sq = vx * vx + vy * vy;
+        let inv_len_sq = if len_sq <= 1e-4 { 0.0 } else { 1.0 / len_sq };
+        let outer = half_t + 0.5;
+        let outer_sq = outer * outer;
+        let col_a = u32::from(color.a);
 
         for y in min_y..max_y {
             let py = y as f32 + 0.5;
+            let ry = py - y0;
             for x in min_x..max_x {
                 let px = x as f32 + 0.5;
-                let t = if len_sq <= 1e-4 {
-                    0.0
-                } else {
-                    (((px - x0) * vx + (py - y0) * vy) / len_sq).clamp(0.0, 1.0)
-                };
-                let dx = px - (x0 + vx * t);
-                let dy = py - (y0 + vy * t);
-                let d = (dx * dx + dy * dy).sqrt() - half_t;
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.002 {
-                    self.blend_pixel(x, y, color, cov);
+                let rx = px - x0;
+                let t = ((rx * vx + ry * vy) * inv_len_sq).clamp(0.0, 1.0);
+                let dx = rx - vx * t;
+                let dy = ry - vy * t;
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq >= outer_sq {
+                    continue;
+                }
+                let d = dist_sq.sqrt() - half_t;
+                let alpha = coverage_alpha(0.5 - d, col_a);
+                if alpha > 0 {
+                    self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
                 }
             }
         }
@@ -512,26 +746,26 @@ impl Canvas {
         if radius <= 1.0 || color.a == 0 {
             return;
         }
-        let clip = self.current_clip();
-        let x0 = (cx - radius).max(clip.x).floor().max(0.0) as i32;
-        let y0 = (cy - radius).max(clip.y).floor().max(0.0) as i32;
-        let x1 = (cx + radius)
-            .min(clip.right())
-            .ceil()
-            .min(self.fb.width as f32) as i32;
-        let y1 = (cy + radius)
-            .min(clip.bottom())
-            .ceil()
-            .min(self.fb.height as f32) as i32;
+        let (x0, y0, x1, y1) =
+            self.clip_i32_bounds(cx - radius, cy - radius, cx + radius, cy + radius);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let r_sq = radius * radius;
+        let inv_r = 1.0 / radius;
+        let col_a = u32::from(color.a);
         for y in y0..y1 {
             let dy = y as f32 + 0.5 - cy;
+            let dy_sq = dy * dy;
             for x in x0..x1 {
                 let dx = x as f32 + 0.5 - cx;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist < radius {
-                    let t = 1.0 - dist / radius;
-                    let falloff = t * t;
-                    self.blend_pixel(x, y, color, falloff);
+                let dist_sq = dx * dx + dy_sq;
+                if dist_sq < r_sq {
+                    let t = 1.0 - dist_sq.sqrt() * inv_r;
+                    let alpha = coverage_alpha(t * t, col_a);
+                    if alpha > 0 {
+                        self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
+                    }
                 }
             }
         }
@@ -711,6 +945,29 @@ impl F32Pad for f32 {
 }
 
 #[inline]
+const fn div255_u32(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+#[inline]
+const fn div255_round(x: u32) -> u8 {
+    div255_u32(x) as u8
+}
+
+#[inline]
+fn coverage_alpha(coverage: f32, color_a: u32) -> u32 {
+    if coverage <= 0.002 {
+        return 0;
+    }
+    if coverage >= 1.0 {
+        return color_a;
+    }
+    let cov_u32 = (coverage * 255.0 + 0.5) as u32;
+    div255_u32(color_a * cov_u32)
+}
+
+#[inline]
 fn rounded_rect_sdf(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = px.abs() - hx;
     let qy = py.abs() - hy;
@@ -721,11 +978,94 @@ fn rounded_rect_sdf(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
 
 #[inline]
 fn lerp_color(a: ShellColor, b: ShellColor, t: f32) -> ShellColor {
-    let inv = 1.0 - t;
+    let t_u32 = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let inv = 255 - t_u32;
     ShellColor::rgba(
-        (f32::from(a.r) * inv + f32::from(b.r) * t).round() as u8,
-        (f32::from(a.g) * inv + f32::from(b.g) * t).round() as u8,
-        (f32::from(a.b) * inv + f32::from(b.b) * t).round() as u8,
-        (f32::from(a.a) * inv + f32::from(b.a) * t).round() as u8,
+        div255_round(u32::from(a.r) * inv + u32::from(b.r) * t_u32),
+        div255_round(u32::from(a.g) * inv + u32::from(b.g) * t_u32),
+        div255_round(u32::from(a.b) * inv + u32::from(b.b) * t_u32),
+        div255_round(u32::from(a.a) * inv + u32::from(b.a) * t_u32),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{div255_round, rounded_rect_sdf, Canvas};
+    use win32_shell::{FrameBuffer, ShellColor, ShellRect};
+
+    #[test]
+    fn div255_round_matches_float_round_exactly() {
+        for alpha in [0u32, 1, 64, 127, 128, 200, 254, 255] {
+            for src in [0u32, 17, 127, 128, 200, 255] {
+                for dst in [0u32, 42, 128, 213, 255] {
+                    let got = div255_round(src * alpha + dst * (255 - alpha));
+                    let expected = ((src as f32 * alpha as f32 + dst as f32 * (255 - alpha) as f32)
+                        / 255.0)
+                        .round() as u8;
+                    assert_eq!(got, expected, "a={alpha} src={src} dst={dst}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_rounded_rect_span_path_matches_reference_sdf() {
+        let bg = ShellColor::rgb(10, 15, 25);
+        let fg = ShellColor::rgba(56, 189, 248, 210);
+        let rect = ShellRect::new(4.3, 3.7, 51.4, 32.6);
+        let r = 8.5;
+
+        let mut fast = Canvas::new(64, 48, bg);
+        fast.fill_rounded_rect(rect, r, fg);
+
+        let mut ref_fb = FrameBuffer::new(64, 48, bg);
+        let cx = rect.x + rect.w * 0.5;
+        let cy = rect.y + rect.h * 0.5;
+        let hx = rect.w * 0.5 - r;
+        let hy = rect.h * 0.5 - r;
+        for y in 0..48usize {
+            let fy = y as f32 + 0.5;
+            for x in 0..64usize {
+                let fx = x as f32 + 0.5;
+                let d = rounded_rect_sdf(fx - cx, fy - cy, hx, hy, r);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    let a = (f32::from(fg.a) / 255.0) * cov;
+                    let idx = (y * 64 + x) * 4;
+                    ref_fb.pixels[idx] = (f32::from(fg.r) * a
+                        + f32::from(ref_fb.pixels[idx]) * (1.0 - a))
+                        .round() as u8;
+                    ref_fb.pixels[idx + 1] = (f32::from(fg.g) * a
+                        + f32::from(ref_fb.pixels[idx + 1]) * (1.0 - a))
+                        .round() as u8;
+                    ref_fb.pixels[idx + 2] = (f32::from(fg.b) * a
+                        + f32::from(ref_fb.pixels[idx + 2]) * (1.0 - a))
+                        .round() as u8;
+                }
+            }
+        }
+
+        let max_diff = fast
+            .fb
+            .pixels
+            .iter()
+            .zip(ref_fb.pixels.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "max channel diff {max_diff} exceeded 1 LSB");
+    }
+
+    #[test]
+    fn canvas_reuse_reuses_backing_buffer_allocation() {
+        let fb = FrameBuffer::new(32, 24, ShellColor::rgb(0, 0, 0));
+        let cap = fb.pixels.capacity();
+        let canvas = Canvas::reuse(fb, ShellColor::rgb(12, 34, 56));
+        assert_eq!(canvas.fb.pixels.capacity(), cap);
+        assert!(canvas
+            .fb
+            .pixels
+            .chunks_exact(4)
+            .all(|px| px == [12, 34, 56, 255]));
+    }
 }

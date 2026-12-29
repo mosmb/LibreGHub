@@ -1,5 +1,6 @@
 //! Deterministic headless daemon state machine with injectable OS host hooks.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use domain::{BatteryAlertConfig, BatteryAlertEvent, BatteryAlertTracker, BatteryStatus};
@@ -78,6 +79,7 @@ pub struct DaemonRunner<H: DaemonHost> {
     last_battery_poll_ms: Option<u64>,
     force_battery_poll: bool,
     battery_tracker: BatteryAlertTracker,
+    notify_body_buf: String,
 }
 
 impl<H: DaemonHost> DaemonRunner<H> {
@@ -91,6 +93,7 @@ impl<H: DaemonHost> DaemonRunner<H> {
             last_battery_poll_ms: None,
             force_battery_poll: false,
             battery_tracker: BatteryAlertTracker::new(),
+            notify_body_buf: String::new(),
         }
     }
 
@@ -122,21 +125,23 @@ impl<H: DaemonHost> DaemonRunner<H> {
             } else if self.last_settled_topology.as_deref() == Some(sig.as_str()) {
                 self.pending_topology = None;
             } else {
-                let should_rescan = match &self.pending_topology {
-                    Some((pending_sig, since_ms)) if pending_sig == &sig => {
+                let pending_matches = self
+                    .pending_topology
+                    .as_ref()
+                    .is_some_and(|(pending_sig, _)| pending_sig == &sig);
+                if pending_matches {
+                    let debounced = self.pending_topology.as_ref().is_some_and(|(_, since_ms)| {
                         now.saturating_sub(*since_ms) >= HOTPLUG_DEBOUNCE_MS
+                    });
+                    if debounced {
+                        self.last_settled_topology = Some(sig);
+                        self.pending_topology = None;
+                        self.host.rescan_devices();
+                        report.hotplug_rescan_triggered = true;
+                        self.force_battery_poll = true;
                     }
-                    _ => {
-                        self.pending_topology = Some((sig.clone(), now));
-                        false
-                    }
-                };
-                if should_rescan {
-                    self.last_settled_topology = Some(sig);
-                    self.pending_topology = None;
-                    self.host.rescan_devices();
-                    report.hotplug_rescan_triggered = true;
-                    self.force_battery_poll = true;
+                } else {
+                    self.pending_topology = Some((sig, now));
                 }
             }
         }
@@ -162,9 +167,13 @@ impl<H: DaemonHost> DaemonRunner<H> {
                         .evaluate(&device_id, &device_name, status, &cfg)
                 {
                     let title = "LibreGHub — Low Battery";
-                    let body =
-                        format!("{} is at {}% battery.", event.device_name, event.percentage);
-                    let _ = self.host.notify(title, &body);
+                    self.notify_body_buf.clear();
+                    let _ = write!(
+                        self.notify_body_buf,
+                        "{} is at {}% battery.",
+                        event.device_name, event.percentage
+                    );
+                    let _ = self.host.notify(title, &self.notify_body_buf);
                     report.alerts_emitted.push(event);
                 }
             }
