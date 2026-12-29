@@ -702,6 +702,22 @@ fn game_mode_toggle_unblocks_mask_backed_keys_and_avoids_win_drift() {
     assert_ne!(kb.game_mode.disabled_mask() & GAME_MODE_WINDOWS, 0);
     assert_eq!(kb.game_mode_chips().len(), 1);
     assert_eq!(kb.game_mode_chips()[0].usage, 0xE7);
+
+    kb.game_mode = GameModeConfig::windows_key_locked();
+    assert!(!kb.toggle_game_mode_key(0xE3).unwrap());
+    assert!(kb.toggle_game_mode_key(0xE3).unwrap());
+    assert_ne!(kb.game_mode.disabled_mask() & GAME_MODE_WINDOWS, 0);
+    assert!(kb.game_mode.disabled_usages().contains(&0xE3));
+    assert!(kb.game_mode.disabled_usages().contains(&0xE7));
+    assert_eq!(kb.game_mode_chips().len(), 2);
+
+    kb.game_mode = GameModeConfig::off();
+    assert!(kb.toggle_game_mode_key(0xE3).unwrap());
+    assert!(kb.toggle_game_mode_key(0xE7).unwrap());
+    assert_ne!(kb.game_mode.disabled_mask() & GAME_MODE_WINDOWS, 0);
+    assert!(kb.game_mode.disabled_usages().contains(&0xE3));
+    assert!(kb.game_mode.disabled_usages().contains(&0xE7));
+    assert_eq!(kb.game_mode_chips().len(), 2);
 }
 
 #[test]

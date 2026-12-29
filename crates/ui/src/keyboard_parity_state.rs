@@ -469,7 +469,7 @@ impl KeyboardParityState {
         let mut mask = self.game_mode.disabled_mask();
         let bit = game_mode_mask_bit(usage);
         let usage_pos = usages.iter().position(|&u| u == usage);
-        let in_mask = bit.is_some_and(|b| (mask & b) != 0);
+        let in_mask = bit.is_some_and(|b| (mask & b) != 0 && should_clear_mask_bit(b, &usages));
         let now_blocked = if usage_pos.is_some() || in_mask {
             if let Some(pos) = usage_pos {
                 usages.remove(pos);
