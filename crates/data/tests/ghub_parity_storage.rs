@@ -485,3 +485,122 @@ fn ghub_full_importer_extracts_macros_per_key_eq_and_auto_switch_rules() {
         Some("p-cs2")
     );
 }
+
+#[test]
+fn ghub_full_importer_aligns_auto_switch_rules_after_non_object_profile() {
+    let json = r#"{
+      "applications": [
+        { "applicationId": "app-cs2", "name": "CS2", "applicationPath": "C:\\Games\\cs2.exe" },
+        { "applicationId": "app-val", "name": "Valorant", "applicationPath": "C:\\Games\\valorant.exe" }
+      ],
+      "profiles": [
+        "corrupted-entry",
+        { "id": "p-cs2", "name": "CS2", "applicationId": "app-cs2", "deviceModel": "PRO X WIRELESS" },
+        null,
+        { "id": "p-val", "name": "Val", "applicationId": "app-val", "deviceModel": "G915 X TKL" }
+      ]
+    }"#;
+
+    let full = import_settings_json_full(json).unwrap();
+    assert_eq!(full.report.profiles.len(), 2);
+    assert_eq!(full.auto_switch_rules.len(), 2);
+    assert_eq!(full.auto_switch_rules[0].id, "p-cs2");
+    assert_eq!(full.auto_switch_rules[0].process_name, "cs2.exe");
+    assert_eq!(
+        full.auto_switch_rules[0].device_id,
+        full.report.profiles[0].device_id
+    );
+    assert_eq!(full.auto_switch_rules[1].id, "p-val");
+    assert_eq!(full.auto_switch_rules[1].process_name, "valorant.exe");
+    assert_eq!(
+        full.auto_switch_rules[1].device_id,
+        full.report.profiles[1].device_id
+    );
+}
+
+#[test]
+fn ghub_full_importer_accepts_alternate_and_snake_case_eq_and_acoustic_keys() {
+    let json = r#"{
+      "equalizer": [
+        {
+          "id": "eq-gains-db",
+          "name": "Snake Gains",
+          "deviceModel": "PRO X HEADSET",
+          "gains_db": [1, 2, 0, -1, -2]
+        },
+        {
+          "id": "eq-bands",
+          "name": "Bands Array",
+          "deviceModel": "PRO X HEADSET",
+          "bands": [0, 1, 2, 3, 4]
+        }
+      ],
+      "acoustic": [
+        {
+          "id": "ac-mic-snake",
+          "name": "Mic Snake",
+          "mic_gain_db": 3
+        },
+        {
+          "id": "ac-hp-camel",
+          "name": "HP Camel",
+          "highPassHz": 100
+        },
+        {
+          "id": "ac-hp-snake",
+          "name": "HP Snake",
+          "high_pass_hz": 120
+        },
+        {
+          "id": "ac-bands-camel",
+          "name": "Bands Camel",
+          "eqBandsDb": [1, 0, 0, 0, 0, 0, 0, 0, 0, -1]
+        },
+        {
+          "id": "ac-bands-snake",
+          "name": "Bands Snake",
+          "eq_bands_db": [0, 1, 0, 0, 0, 0, 0, 0, 0, 2]
+        }
+      ]
+    }"#;
+
+    let full = import_settings_json_full(json).unwrap();
+    let eq_names: Vec<&str> = full.headset_eqs.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        eq_names,
+        vec![
+            "Snake Gains",
+            "Bands Array",
+            "Mic Snake",
+            "HP Camel",
+            "HP Snake",
+            "Bands Camel",
+            "Bands Snake"
+        ]
+    );
+    assert!(full.headset_eqs[0].eq.is_some());
+    assert!(full.headset_eqs[1].eq.is_some());
+    for entry in &full.headset_eqs[2..] {
+        assert!(entry.acoustic_dsp.is_some());
+    }
+}
+
+#[test]
+fn software_profile_json_rejects_malformed_disabled_usages() {
+    let json = r#"{
+      "schema_version": 1,
+      "profiles": [
+        {
+          "id": "gm-bad",
+          "device_id": "g915-x-tkl",
+          "name": "Bad Game Mode",
+          "game_mode": {
+            "disabled_mask": 1,
+            "disabled_usages": "not-an-array"
+          }
+        }
+      ]
+    }"#;
+
+    assert!(deserialize_software_profiles(json).is_err());
+}

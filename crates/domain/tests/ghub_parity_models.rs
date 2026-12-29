@@ -387,3 +387,17 @@ fn app_profile_rule_accepts_parity_extension_actions_alone_and_validates() {
     assert!(sw_only.clone().with_software_profile_id("../evil").is_err());
     assert!(sw_only.with_per_key_theme("bad\ntheme").is_err());
 }
+
+#[test]
+fn software_profile_validate_rejects_mutated_out_of_range_dpi_stage() {
+    let mut profile =
+        SoftwareProfile::new("bad-dpi", "g-pro-x-lightspeed", "Bad DPI").unwrap();
+    let mut dpi = DpiConfig::new(0, vec![DpiStage::symmetric(0, 800).unwrap()]).unwrap();
+    dpi.stages[0].x = 0;
+    profile.dpi = Some(dpi);
+
+    assert!(matches!(
+        profile.validate(),
+        Err(DomainError::Validation(_))
+    ));
+}
