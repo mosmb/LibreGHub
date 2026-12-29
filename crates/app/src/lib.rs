@@ -4,6 +4,7 @@ pub(crate) mod backup_scope;
 pub mod bug_report;
 pub mod cli;
 pub mod daemon;
+pub mod host_engine;
 pub mod selftest;
 pub mod update_check;
 pub mod workbench;
@@ -16,8 +17,15 @@ pub use bug_report::{
 pub use cli::{execute_cli, parse_args, run_check_update_with, run_cli_args, CliOutput};
 pub use daemon::{
     clamp_poll_ms, install_linux_systemd_daemon_unit, resolve_systemd_unit_path,
-    ControllerDaemonHost, DaemonHost, DaemonRunner, DaemonTickReport, BATTERY_POLL_INTERVAL_MS,
-    DEFAULT_DAEMON_POLL_MS, HOTPLUG_DEBOUNCE_MS, MAX_DAEMON_POLL_MS, MIN_DAEMON_POLL_MS,
+    ControllerDaemonHost, DaemonHost, DaemonRunner, DaemonTickReport, SoftwareProfileAutoSwitcher,
+    BATTERY_POLL_INTERVAL_MS, DEFAULT_DAEMON_POLL_MS, HOTPLUG_DEBOUNCE_MS, MAX_DAEMON_POLL_MS,
+    MIN_DAEMON_POLL_MS,
+};
+pub use host_engine::{
+    apply_auto_switch_rule_to_session, apply_software_profile_to_session, AppliedProfileSummary,
+    AudioVisualizer, ButtonDispatcher, DispatchEvent, FrameRateLimiter, MacroScheduler,
+    MultiDeviceFrame, MultiDeviceSyncAnimator, ScheduledMacroEvent, ScreenSampler, SyncPattern,
+    GKEY_VIRTUAL_CID_BASE, MIN_FRAME_INTERVAL_MS,
 };
 pub use selftest::{run_wire_self_test, SelfTestReport, SelfTestScenarioResult};
 pub use update_check::{

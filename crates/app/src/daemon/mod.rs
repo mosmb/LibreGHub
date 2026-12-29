@@ -2,6 +2,7 @@
 
 pub mod host;
 pub mod runner;
+pub mod software_switch;
 
 pub use host::ControllerDaemonHost;
 pub use runner::{
@@ -9,3 +10,4 @@ pub use runner::{
     DaemonRunner, DaemonTickReport, BATTERY_POLL_INTERVAL_MS, DEFAULT_DAEMON_POLL_MS,
     HOTPLUG_DEBOUNCE_MS, MAX_DAEMON_POLL_MS, MIN_DAEMON_POLL_MS,
 };
+pub use software_switch::SoftwareProfileAutoSwitcher;

@@ -200,3 +200,25 @@ pub fn encode_set_mapping(
         &[cid[0], cid[1], flags, remap_bytes[0], remap_bytes[1]],
     )
 }
+
+/// Decodes a `ReprogControlsV4` diverted buttons broadcast event (`0x1B04` fn `0`).
+///
+/// The payload lists up to 4 active big-endian control IDs terminated by `0x0000`.
+pub fn decode_diverted_buttons_event(packet: &HidppPacket) -> Result<Vec<u16>, DomainError> {
+    packet.check_error()?;
+    let p = packet.payload();
+    if p.len() < 2 {
+        return Err(DomainError::InvalidPacket(
+            "short 0x1B04 diverted buttons event".into(),
+        ));
+    }
+    let mut pressed = Vec::with_capacity(4);
+    for chunk in p.chunks_exact(2).take(4) {
+        let cid = u16::from_be_bytes([chunk[0], chunk[1]]);
+        if cid == 0x0000 {
+            break;
+        }
+        pressed.push(cid);
+    }
+    Ok(pressed)
+}

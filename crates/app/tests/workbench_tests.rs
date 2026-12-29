@@ -596,6 +596,7 @@ fn path_a_host_mode_mouse_syncs_live_dpi_without_clobbering_rgb() {
     let mut transport = MockTransport::g_pro_x_lightspeed();
     transport.state_mut().onboard_mode = OnboardMode::Host;
     transport.state_mut().features.push(FeatureId::RGB_EFFECTS);
+    let rgb_idx = transport.state().features.len() as u8;
     transport.state_mut().lighting_zones = sample_rgb_zones();
 
     let mut controller = WorkbenchController::new_mock();
@@ -639,7 +640,7 @@ fn path_a_host_mode_mouse_syncs_live_dpi_without_clobbering_rgb() {
     assert!(reqs
         .iter()
         .any(|r| r.feature_index() == 6 && r.function_id() == 0x06));
-    assert!(reqs.iter().all(|r| r.feature_index() != 11));
+    assert!(reqs.iter().all(|r| r.feature_index() != rgb_idx));
 }
 
 #[test]
@@ -649,6 +650,7 @@ fn path_b_rgb_only_edit_emits_zero_dpi_or_polling_writes() {
         desc.profile_format_id = PROFILE_FORMAT_G915;
     }
     transport.state_mut().features.push(FeatureId::RGB_EFFECTS);
+    let rgb_idx = transport.state().features.len() as u8;
     transport.state_mut().lighting_zones = sample_rgb_zones();
 
     let mut controller = WorkbenchController::new_mock();
@@ -685,7 +687,7 @@ fn path_b_rgb_only_edit_emits_zero_dpi_or_polling_writes() {
         .expect("recorded requests");
     assert!(reqs
         .iter()
-        .any(|r| r.feature_index() == 11 && r.function_id() == 0x01 && r.payload()[0] == 1));
+        .any(|r| r.feature_index() == rgb_idx && r.function_id() == 0x01 && r.payload()[0] == 1));
     assert!(reqs
         .iter()
         .all(|r| !(r.feature_index() == 6 && r.function_id() == 0x06)));

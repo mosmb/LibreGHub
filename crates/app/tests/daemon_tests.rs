@@ -276,3 +276,233 @@ fn daemon_runner_reuses_notification_buffer_without_stale_text() {
         "G PRO X is at 5% battery."
     );
 }
+
+struct SoftwareSwitchHost {
+    switcher: app::SoftwareProfileAutoSwitcher,
+    sessions: Vec<(String, hidpp::DeviceSession<hidpp::MockTransport>)>,
+    foreground: Option<String>,
+    now_ms: u64,
+}
+
+impl DaemonHost for SoftwareSwitchHost {
+    fn now_ms(&mut self) -> u64 {
+        self.now_ms
+    }
+
+    fn foreground_process(&mut self) -> Option<String> {
+        self.foreground.clone()
+    }
+
+    fn usb_topology_signature(&mut self) -> Option<String> {
+        None
+    }
+
+    fn rescan_devices(&mut self) {}
+
+    fn evaluate_auto_switch(&mut self, _foreground_app: Option<&str>) -> bool {
+        false
+    }
+
+    fn evaluate_software_profile_switch(&mut self, foreground_app: Option<&str>) -> bool {
+        self.switcher
+            .evaluate_and_apply(foreground_app, &mut self.sessions)
+            .is_ok_and(|reports| reports.iter().any(|(_, s)| s.any_applied()))
+    }
+
+    fn poll_batteries(&mut self) -> Vec<(String, String, BatteryStatus)> {
+        Vec::new()
+    }
+
+    fn battery_alert_config(&self) -> BatteryAlertConfig {
+        BatteryAlertConfig::new(false, 15)
+    }
+
+    fn notify(&mut self, _title: &str, _body: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn daemon_runner_multi_device_software_switch_restores_all_and_skips_read_only() {
+    use domain::{
+        AppProfileRule, AutoSwitchConfig, ExtendedLightingEffect, HeadsetEqPreset, SoftwareProfile,
+        WaveDirection, ZoneLightingConfig,
+    };
+    use hidpp::{DeviceSession, MockTransport};
+
+    let mut mouse = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+    mouse.discover().unwrap();
+    let mut kb = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
+    kb.discover().unwrap();
+    let mut hs = DeviceSession::new(MockTransport::g_pro_x_headset());
+    hs.discover().unwrap();
+
+    let mut fps_mouse = SoftwareProfile::new("fps-m", "g-pro-x-lightspeed", "FPS Mouse").unwrap();
+    fps_mouse.angle_snapping = Some(true);
+    let mut desk_mouse =
+        SoftwareProfile::new("desk-m", "g-pro-x-lightspeed", "Desk Mouse").unwrap();
+    desk_mouse.is_persistent_default = true;
+    desk_mouse.angle_snapping = Some(false);
+
+    let mut fps_kb = SoftwareProfile::new("fps-kb", "g915-x-lightspeed-tkl", "FPS KB").unwrap();
+    fps_kb.lighting_zones = vec![ZoneLightingConfig::new(
+        0,
+        ExtendedLightingEffect::Wave {
+            direction: WaveDirection::LeftToRight,
+            speed_ms: 1200,
+        },
+        90,
+        None,
+    )
+    .unwrap()];
+    let mut desk_kb = SoftwareProfile::new("desk-kb", "g915-x-lightspeed-tkl", "Desk KB").unwrap();
+    desk_kb.is_persistent_default = true;
+    desk_kb.lighting_zones = vec![ZoneLightingConfig::new(
+        0,
+        ExtendedLightingEffect::Wave {
+            direction: WaveDirection::RightToLeft,
+            speed_ms: 2000,
+        },
+        50,
+        None,
+    )
+    .unwrap()];
+
+    let mut config = AutoSwitchConfig {
+        enabled: true,
+        restore_default_on_exit: true,
+        rules: Vec::new(),
+    };
+    config
+        .upsert_rule(
+            AppProfileRule::for_software_profile(
+                "cs2-mouse",
+                "cs2.exe",
+                "CS2 Mouse",
+                "g-pro-x-lightspeed",
+                "fps-m",
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    config
+        .upsert_rule(
+            AppProfileRule::for_software_profile(
+                "cs2-kb",
+                "cs2.exe",
+                "CS2 KB",
+                "g915-x-lightspeed-tkl",
+                "fps-kb",
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut hs_rule = AppProfileRule::for_software_profile(
+        "cs2-hs",
+        "cs2.exe",
+        "CS2 HS",
+        "g-pro-x-headset",
+        "unused",
+        true,
+    )
+    .unwrap();
+    hs_rule.target_software_profile_id = None;
+    hs_rule.target_eq_preset = Some(HeadsetEqPreset::FpsFootsteps);
+    config.upsert_rule(hs_rule).unwrap();
+
+    let host = SoftwareSwitchHost {
+        switcher: app::SoftwareProfileAutoSwitcher::new(
+            config,
+            vec![fps_mouse, desk_mouse, fps_kb, desk_kb],
+            Vec::new(),
+        ),
+        sessions: vec![
+            ("g-pro-x-lightspeed".into(), mouse),
+            ("g915-x-lightspeed-tkl".into(), kb),
+            ("g-pro-x-headset".into(), hs),
+        ],
+        foreground: Some("cs2.exe".into()),
+        now_ms: 0,
+    };
+    let mut runner = DaemonRunner::new(host);
+
+    let entered = runner.tick();
+    assert!(entered.auto_switch_applied);
+    assert!(runner.host_mut().sessions[0]
+        .1
+        .read_angle_snapping()
+        .unwrap());
+    assert!(runner.host().sessions[1]
+        .1
+        .transport()
+        .state()
+        .lighting
+        .contains_key(&0));
+    let hs_eq = runner.host().sessions[2]
+        .1
+        .transport()
+        .state()
+        .headset_eq
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        hs_eq.gains_db,
+        HeadsetEqPreset::FpsFootsteps.gains_for(&hs_eq.info)
+    );
+
+    runner.host_mut().now_ms = 500;
+    let steady = runner.tick();
+    assert!(!steady.auto_switch_applied);
+
+    runner.host_mut().now_ms = 1_000;
+    runner.host_mut().foreground = Some("notepad.exe".into());
+    let exited = runner.tick();
+    assert!(exited.auto_switch_applied);
+    assert!(!runner.host_mut().sessions[0]
+        .1
+        .read_angle_snapping()
+        .unwrap());
+
+    let mut ro_mock = MockTransport::g_pro_x_lightspeed();
+    ro_mock.state_mut().info.read_only_reason = Some("locked".into());
+    let mut ro_session = DeviceSession::new(ro_mock);
+    ro_session.discover().unwrap();
+    ro_session.transport_mut().clear_recorded_requests();
+
+    let mut ro_cfg = AutoSwitchConfig {
+        enabled: true,
+        restore_default_on_exit: true,
+        rules: Vec::new(),
+    };
+    ro_cfg
+        .upsert_rule(
+            AppProfileRule::for_software_profile(
+                "ro-rule",
+                "cs2.exe",
+                "RO",
+                "g-pro-x-lightspeed",
+                "fps-ro",
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut ro_prof = SoftwareProfile::new("fps-ro", "g-pro-x-lightspeed", "FPS RO").unwrap();
+    ro_prof.angle_snapping = Some(true);
+
+    let mut ro_runner = DaemonRunner::new(SoftwareSwitchHost {
+        switcher: app::SoftwareProfileAutoSwitcher::new(ro_cfg, vec![ro_prof], Vec::new()),
+        sessions: vec![("g-pro-x-lightspeed".into(), ro_session)],
+        foreground: Some("cs2.exe".into()),
+        now_ms: 0,
+    });
+    let ro_tick = ro_runner.tick();
+    assert!(!ro_tick.auto_switch_applied);
+    assert!(ro_runner.host().sessions[0]
+        .1
+        .transport()
+        .recorded_requests()
+        .is_empty());
+}

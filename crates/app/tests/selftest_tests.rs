@@ -6,9 +6,9 @@ use hid_windows::{VirtualHidBus, VirtualHidTransport, VirtualUsbDevice};
 use hidpp::{DeviceSession, FeatureId, ReportId};
 
 #[test]
-fn wire_self_test_passes_all_twenty_seven_scenarios() {
+fn wire_self_test_passes_all_thirty_four_scenarios() {
     let report = run_wire_self_test();
-    assert_eq!(report.scenarios.len(), 27);
+    assert_eq!(report.scenarios.len(), 34);
     for scenario in &report.scenarios {
         assert!(
             scenario.passed,

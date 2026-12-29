@@ -27,10 +27,16 @@ impl FeatureId {
     pub const REPROG_CONTROLS_V4: Self = Self(0x1B04);
     /// `ADCMeasurement` — headset battery voltage measurement and status flags.
     pub const ADC_MEASUREMENT: Self = Self(0x1F20);
+    /// `SmartShift` — dual-mode scroll wheel ratchet/free-spin control.
+    pub const SMART_SHIFT: Self = Self(0x2110);
+    /// `SmartShiftEnhanced` — enhanced dual-mode scroll wheel control with torque.
+    pub const SMART_SHIFT_ENHANCED: Self = Self(0x2111);
     /// `AdjustableDpi` — mouse DPI stages.
     pub const ADJUSTABLE_DPI: Self = Self(0x2201);
     /// `ExtendedAdjustableDpi` — HERO 2 / independent X/Y DPI.
     pub const EXTENDED_ADJUSTABLE_DPI: Self = Self(0x2202);
+    /// `AngleSnapping` — optical sensor angle-snapping toggle.
+    pub const ANGLE_SNAPPING: Self = Self(0x2230);
     /// `FnInversion` — global F1-F12 vs media/special key toggle.
     pub const FN_INVERSION: Self = Self(0x40A0);
     /// `NewFnInversion` — updated global F1-F12 inversion toggle.
@@ -41,6 +47,10 @@ impl FeatureId {
     pub const DISABLE_KEYS: Self = Self(0x4521);
     /// `DisableKeysByUsage` — arbitrary 8-bit USB HID usage disable list (Game Mode).
     pub const DISABLE_KEYS_BY_USAGE: Self = Self(0x4522);
+    /// `Gkey` — programmable keyboard G-keys count and RAM-only software mode reporting.
+    pub const GKEY: Self = Self(0x8010);
+    /// `Mkeys` — keyboard macro bank (M1/M2/M3) count and RAM-only LED indicators.
+    pub const MKEYS: Self = Self(0x8020);
     /// `ReportRate` — standard polling rates up to 1000 Hz.
     pub const REPORT_RATE: Self = Self(0x8060);
     /// `ExtendedReportRate` — high-speed polling rates up to 8000 Hz.
@@ -51,6 +61,8 @@ impl FeatureId {
     pub const RGB_EFFECTS: Self = Self(0x8071);
     /// `PerKeyLightingV2` — individual per-key RGB LED control (RAM-only).
     pub const PER_KEY_LIGHTING: Self = Self(0x8081);
+    /// `ModeStatus` — read-only power / gaming surface mode status flags.
+    pub const MODE_STATUS: Self = Self(0x8090);
     /// `OnboardProfiles` — hardware onboard memory profiles.
     pub const ONBOARD_PROFILES: Self = Self(0x8100);
     /// `Sidetone` — headset microphone monitoring level.

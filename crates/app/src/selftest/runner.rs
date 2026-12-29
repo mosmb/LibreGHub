@@ -1,4 +1,4 @@
-//! End-to-end raw-wire self-validation suite across 27 Logitech G profiles and safety scenarios.
+//! End-to-end raw-wire self-validation suite across 34 Logitech G profiles and safety scenarios.
 
 use std::fs;
 
@@ -61,7 +61,7 @@ pub struct SelfTestScenarioResult {
 /// Aggregate result returned by [`run_wire_self_test`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfTestReport {
-    /// Ordered results for all 27 self-test scenarios.
+    /// Ordered results for all 34 self-test scenarios.
     pub scenarios: Vec<SelfTestScenarioResult>,
 }
 
@@ -134,7 +134,7 @@ struct ProbeOutcome {
     frames: usize,
 }
 
-/// Runs all 27 deterministic raw-wire virtual HID bus self-validation scenarios.
+/// Runs all 34 deterministic raw-wire virtual HID bus self-validation scenarios.
 #[must_use]
 pub fn run_wire_self_test() -> SelfTestReport {
     let entries: Vec<(&str, &str, ScenarioFn)> = vec![
@@ -272,6 +272,41 @@ pub fn run_wire_self_test() -> SelfTestReport {
             "antibrick-ghub-coexistence-busy-backoff",
             "Anti-brick: G HUB coexistence busy (0x09/0x0B) backoff without state corruption",
             scenario_antibrick_ghub_coexistence_busy_backoff,
+        ),
+        (
+            "parity-extended-lighting-zones",
+            "0x8071 Wave/Starlight/Ripple + multi-zone lighting (and fail-closed on unadvertised effect)",
+            scenario_parity_extended_lighting_zones,
+        ),
+        (
+            "parity-angle-snapping-2230",
+            "0x2230 Angle Snapping read/write + fail-closed when absent",
+            scenario_parity_angle_snapping_2230,
+        ),
+        (
+            "parity-smartshift-2110-2111",
+            "0x2110/0x2111 SmartShift ratchet/free-spin + threshold read/write",
+            scenario_parity_smartshift_2110_2111,
+        ),
+        (
+            "parity-gkey-mkey-8010-8020",
+            "0x8010/0x8020 G-keys software diversion & M1/M2/M3 bank readout (0 flash writes)",
+            scenario_parity_gkey_mkey_8010_8020,
+        ),
+        (
+            "parity-host-mode-gshift-dpi-and-4mode-macros",
+            "Host Mode G-Shift layer + DPI Shift hold + 4-mode Software Macro scheduler",
+            scenario_parity_host_mode_gshift_dpi_and_4mode_macros,
+        ),
+        (
+            "parity-dynamic-lightsync-ram-only",
+            "Dynamic LIGHTSYNC (ScreenSampler + AudioVisualizer + MultiDeviceSync) RAM-only frames",
+            scenario_parity_dynamic_lightsync_ram_only,
+        ),
+        (
+            "parity-autoswitch-copy-onboard-apo-battery-cli",
+            "Full-payload SoftwareProfile auto-switch + copy-to-onboard + export-apo + battery-estimate CLI",
+            scenario_parity_autoswitch_copy_onboard_apo_battery_cli,
         ),
     ];
 
@@ -3641,4 +3676,553 @@ fn scenario_antibrick_ghub_coexistence_busy_backoff(
     }
 
     Ok("G HUB coexistence 0x8F/0x09 and 0xFF/0x0B recovered via [40,80] backoff; non-idempotent path used 0 retries".into())
+}
+
+fn scenario_parity_extended_lighting_zones(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    use domain::{ExtendedLightingEffect, WaveDirection, ZoneLightingConfig};
+    use hidpp::MockTransport;
+
+    let mut kb = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
+    kb.discover().map_err(|e| e.to_string())?;
+    let wave = ZoneLightingConfig::new(
+        0,
+        ExtendedLightingEffect::Wave {
+            direction: WaveDirection::RadialOut,
+            speed_ms: 1400,
+        },
+        90,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let star = ZoneLightingConfig::new(
+        1,
+        ExtendedLightingEffect::Starlight {
+            color: RgbColor::new(0xFF, 0xF0, 0xBE),
+            sky_color: RgbColor::new(0x00, 0x08, 0x20),
+            speed_ms: 2100,
+        },
+        85,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let ripple = ZoneLightingConfig::new(
+        0,
+        ExtendedLightingEffect::Ripple {
+            color: RgbColor::new(0x38, 0xBD, 0xF8),
+            speed_ms: 900,
+        },
+        100,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+
+    kb.set_zone_lighting(&wave).map_err(|e| e.to_string())?;
+    kb.set_zone_lighting(&star).map_err(|e| e.to_string())?;
+    kb.set_zone_lighting(&ripple).map_err(|e| e.to_string())?;
+    ctx.check(
+        kb.transport().state().lighting.contains_key(&0)
+            && kb.transport().state().lighting.contains_key(&1),
+        "expected both lighting zones 0 and 1 written in RAM",
+    )?;
+    ctx.check(
+        kb.transport().state().pending_onboard_write.is_none(),
+        "extended lighting must remain RAM-only with zero 0x8100 flash writes",
+    )?;
+    let bad_zone = ZoneLightingConfig::new(9, wave.effect, 90, None).map_err(|e| e.to_string())?;
+    ctx.check(
+        matches!(
+            kb.set_zone_lighting(&bad_zone),
+            Err(DomainError::UnsupportedFeature(_))
+        ),
+        "unadvertised zone must fail closed",
+    )?;
+    let stream_mode = ZoneLightingConfig::new(0, ExtendedLightingEffect::ScreenSampler, 100, None)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        matches!(
+            kb.set_zone_lighting(&stream_mode),
+            Err(DomainError::UnsupportedFeature(_))
+        ),
+        "software-only ScreenSampler must not emit hardware effect writes",
+    )?;
+    ctx.frames += kb.transport().recorded_requests().len();
+    Ok("0x8071 Wave/Starlight/Ripple + multi-zone RAM-only writes passed; unadvertised zone/effect failed closed".into())
+}
+
+fn scenario_parity_angle_snapping_2230(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    use hidpp::MockTransport;
+
+    let mut mouse = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+    mouse.discover().map_err(|e| e.to_string())?;
+    ctx.check(
+        !mouse.read_angle_snapping().map_err(|e| e.to_string())?,
+        "default angle snapping off",
+    )?;
+    mouse.set_angle_snapping(true).map_err(|e| e.to_string())?;
+    ctx.check(
+        mouse.read_angle_snapping().map_err(|e| e.to_string())?,
+        "angle snapping readback on",
+    )?;
+    mouse.set_angle_snapping(false).map_err(|e| e.to_string())?;
+    ctx.check(
+        !mouse.read_angle_snapping().map_err(|e| e.to_string())?,
+        "angle snapping readback off",
+    )?;
+
+    let mut kb = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
+    kb.discover().map_err(|e| e.to_string())?;
+    ctx.check(
+        matches!(
+            kb.read_angle_snapping(),
+            Err(DomainError::UnsupportedFeature(_))
+        ),
+        "absent 0x2230 must fail closed",
+    )?;
+
+    for flag in [
+        hidpp::feature_entry::FEATURE_FLAG_ENG_HIDDEN,
+        hidpp::feature_entry::FEATURE_FLAG_OBSOLETE,
+    ] {
+        let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+        let mut fw = profiles::g_pro_x_superlight();
+        fw.features.push((FeatureId::ANGLE_SNAPPING, flag, 0));
+        rx.attach_slot(0x01, fw);
+        let iface = single_rx_iface(UsbId::logitech(0xC547), 0x2230_0000 + u32::from(flag))?;
+        let mut flagged = DeviceSession::new(
+            VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?,
+        );
+        flagged.discover().map_err(|e| e.to_string())?;
+        let tx_before = flagged.transport().recorded_exchanges().len();
+        let res = flagged.set_angle_snapping(true);
+        ctx.check(
+            matches!(res, Err(DomainError::ReadOnlyMode { .. }))
+                && flagged.is_read_only()
+                && flagged.transport().recorded_exchanges().len() == tx_before
+                && flagged.transport().responder().total_write_commands == 0,
+            &format!("0x2230 flag 0x{flag:02X} must fail closed with 0 TX and latch read-only"),
+        )?;
+        ctx.count_frames(flagged.transport());
+    }
+
+    ctx.frames += mouse.transport().recorded_requests().len();
+    Ok("0x2230 angle snapping toggled on/off with readback verification, absent fail-closed, and eng_hidden/obsolete 0 TX guards passed".into())
+}
+
+fn scenario_parity_smartshift_2110_2111(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    use domain::{SmartShiftConfig, SmartShiftMode};
+    use hidpp::MockTransport;
+
+    let mut mouse = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+    mouse.discover().map_err(|e| e.to_string())?;
+    let free = SmartShiftConfig::new(SmartShiftMode::FreeSpin, 32).map_err(|e| e.to_string())?;
+    mouse.set_smart_shift(free).map_err(|e| e.to_string())?;
+    ctx.check(
+        mouse.read_smart_shift().map_err(|e| e.to_string())? == free,
+        "SmartShift 0x2111 free-spin readback mismatch",
+    )?;
+    let ratchet = SmartShiftConfig::new(SmartShiftMode::Ratchet, 14).map_err(|e| e.to_string())?;
+    mouse.set_smart_shift(ratchet).map_err(|e| e.to_string())?;
+    ctx.check(
+        mouse.read_smart_shift().map_err(|e| e.to_string())? == ratchet,
+        "SmartShift 0x2111 ratchet readback mismatch",
+    )?;
+
+    let mut v0_mock = MockTransport::g_pro_x_lightspeed();
+    for fid in &mut v0_mock.state_mut().features {
+        if *fid == FeatureId::SMART_SHIFT_ENHANCED {
+            *fid = FeatureId::SMART_SHIFT;
+        }
+    }
+    let mut mouse_v0 = DeviceSession::new(v0_mock);
+    mouse_v0.discover().map_err(|e| e.to_string())?;
+    let v0_free = SmartShiftConfig::new(SmartShiftMode::FreeSpin, 28).map_err(|e| e.to_string())?;
+    mouse_v0
+        .set_smart_shift(v0_free)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        mouse_v0.read_smart_shift().map_err(|e| e.to_string())? == v0_free,
+        "SmartShift 0x2110 free-spin readback mismatch",
+    )?;
+    let v0_ratchet =
+        SmartShiftConfig::new(SmartShiftMode::Ratchet, 12).map_err(|e| e.to_string())?;
+    mouse_v0
+        .set_smart_shift(v0_ratchet)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        mouse_v0.read_smart_shift().map_err(|e| e.to_string())? == v0_ratchet,
+        "SmartShift 0x2110 ratchet readback mismatch",
+    )?;
+
+    for target in [FeatureId::SMART_SHIFT, FeatureId::SMART_SHIFT_ENHANCED] {
+        for flag in [
+            hidpp::feature_entry::FEATURE_FLAG_ENG_HIDDEN,
+            hidpp::feature_entry::FEATURE_FLAG_OBSOLETE,
+        ] {
+            let mut rx = VirtualReceiverFirmware::lightspeed_20b();
+            let mut fw = profiles::g_pro_x_superlight();
+            fw.features.push((target, flag, 0));
+            rx.attach_slot(0x01, fw);
+            let iface = single_rx_iface(
+                UsbId::logitech(0xC547),
+                u32::from(target.raw()) * 0x100 + u32::from(flag),
+            )?;
+            let mut flagged = DeviceSession::new(
+                VirtualHidTransport::open(&iface, 0x01, rx).map_err(|e| e.to_string())?,
+            );
+            flagged.discover().map_err(|e| e.to_string())?;
+            let tx_before = flagged.transport().recorded_exchanges().len();
+            let res = flagged.set_smart_shift(free);
+            ctx.check(
+                matches!(res, Err(DomainError::ReadOnlyMode { .. }))
+                    && flagged.is_read_only()
+                    && flagged.transport().recorded_exchanges().len() == tx_before
+                    && flagged.transport().responder().total_write_commands == 0,
+                &format!(
+                    "{target} flag 0x{flag:02X} must fail closed with 0 TX and latch read-only"
+                ),
+            )?;
+            ctx.count_frames(flagged.transport());
+        }
+    }
+
+    ctx.frames += mouse.transport().recorded_requests().len();
+    ctx.frames += mouse_v0.transport().recorded_requests().len();
+    Ok(
+        "0x2110 and 0x2111 SmartShift free-spin/ratchet roundtrips + eng_hidden/obsolete 0 TX guards verified"
+            .into(),
+    )
+}
+
+fn scenario_parity_gkey_mkey_8010_8020(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    use hidpp::codec::gkey::MkeyBank;
+    use hidpp::MockTransport;
+
+    let mut kb = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
+    kb.discover().map_err(|e| e.to_string())?;
+    ctx.check(
+        kb.read_gkey_count().map_err(|e| e.to_string())? == 5,
+        "expected 5 G-keys",
+    )?;
+    kb.set_gkey_software_mode(true).map_err(|e| e.to_string())?;
+    ctx.check(
+        kb.transport().state().gkey_software_mode,
+        "G-key software mode enabled",
+    )?;
+    ctx.check(
+        kb.read_mkey_count().map_err(|e| e.to_string())? == 3,
+        "expected 3 M-keys",
+    )?;
+    kb.set_mkey_leds(MkeyBank::M3).map_err(|e| e.to_string())?;
+    ctx.check(
+        kb.transport().state().mkey_led_mask == MkeyBank::M3.to_led_mask(),
+        "M3 bank LED mask mismatch",
+    )?;
+    ctx.check(
+        kb.transport().state().pending_onboard_write.is_none(),
+        "0x8010/0x8020 must emit zero flash writes",
+    )?;
+    ctx.frames += kb.transport().recorded_requests().len();
+    Ok(
+        "0x8010/0x8020 G-key software mode & M1/M2/M3 bank LEDs verified with 0 flash writes"
+            .into(),
+    )
+}
+
+fn scenario_parity_host_mode_gshift_dpi_and_4mode_macros(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    use crate::host_engine::{ButtonDispatcher, DispatchEvent, MacroScheduler};
+    use domain::{
+        AssignmentAction, AssignmentBinding, DpiConfig, MacroPlaybackMode, SoftwareMacro,
+        SoftwareProfile,
+    };
+
+    let mut profile =
+        SoftwareProfile::new("host", "g-pro-x-lightspeed", "Host").map_err(|e| e.to_string())?;
+    profile.dpi = Some(
+        DpiConfig::new(
+            1,
+            vec![
+                DpiStage::symmetric(0, 400).map_err(|e| e.to_string())?,
+                DpiStage::symmetric(1, 800).map_err(|e| e.to_string())?,
+            ],
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    profile.dpi_shift_stage = Some(0);
+    profile.primary_assignments = vec![
+        AssignmentBinding::new(
+            0x0053,
+            AssignmentAction::Keystroke {
+                modifiers: 0,
+                usage: 0x04,
+            },
+        )
+        .map_err(|e| e.to_string())?,
+        AssignmentBinding::new(0x0056, AssignmentAction::GShift).map_err(|e| e.to_string())?,
+        AssignmentBinding::new(0x00FD, AssignmentAction::DpiShift).map_err(|e| e.to_string())?,
+    ];
+    profile.gshift_assignments =
+        vec![
+            AssignmentBinding::new(0x0053, AssignmentAction::MediaControl(0x00E9))
+                .map_err(|e| e.to_string())?,
+        ];
+
+    let mut disp = ButtonDispatcher::new();
+    disp.set_profile(Some(profile));
+    let _ = disp.handle_control_event(0x0056, true);
+    let press_evt = disp.handle_control_event(0x0053, true);
+    ctx.check(
+        press_evt
+            == vec![DispatchEvent::MediaControl {
+                usage: 0x00E9,
+                pressed: true,
+            }],
+        "G-Shift press did not resolve secondary binding",
+    )?;
+    let _ = disp.handle_control_event(0x0056, false);
+    let rel_evt = disp.handle_control_event(0x0053, false);
+    ctx.check(
+        rel_evt
+            == vec![DispatchEvent::MediaControl {
+                usage: 0x00E9,
+                pressed: false,
+            }],
+        "releasing G-Shift before button left a stuck key",
+    )?;
+    ctx.check(
+        disp.handle_control_event(0x00FD, true)
+            == vec![DispatchEvent::DpiStageChange { stage_index: 0 }]
+            && disp.handle_control_event(0x00FD, false)
+                == vec![DispatchEvent::DpiStageChange { stage_index: 1 }],
+        "DPI Shift hold/restore mismatch",
+    )?;
+
+    let mut sched = MacroScheduler::new();
+    let m1 = SoftwareMacro::new(
+        "m1",
+        "Once",
+        MacroPlaybackMode::NoRepeat,
+        vec![MacroStep::KeyDown(0x04)],
+        0,
+    )
+    .map_err(|e| e.to_string())?;
+    let m2 = SoftwareMacro::new(
+        "m2",
+        "Hold",
+        MacroPlaybackMode::RepeatWhileHolding,
+        vec![MacroStep::KeyDown(0x05)],
+        20,
+    )
+    .map_err(|e| e.to_string())?;
+    let m3 = SoftwareMacro::new(
+        "m3",
+        "Toggle",
+        MacroPlaybackMode::Toggle,
+        vec![MacroStep::KeyDown(0x06)],
+        20,
+    )
+    .map_err(|e| e.to_string())?;
+    let m4 = SoftwareMacro::new(
+        "m4",
+        "Seq",
+        MacroPlaybackMode::Sequence {
+            press: vec![MacroStep::KeyDown(0x07)],
+            while_held: vec![MacroStep::KeyDown(0x08)],
+            release: vec![MacroStep::KeyUp(0x07)],
+        },
+        Vec::new(),
+        20,
+    )
+    .map_err(|e| e.to_string())?;
+    ctx.check(
+        sched.trigger_press(&m1, 0) && sched.poll(0).len() == 1,
+        "NoRepeat failed",
+    )?;
+    ctx.check(
+        sched.trigger_press(&m2, 0) && sched.poll(0).len() == 1,
+        "Hold failed",
+    )?;
+    sched.trigger_release("m2", 5);
+    ctx.check(
+        sched.trigger_press(&m3, 0) && sched.trigger_press(&m3, 5),
+        "Toggle cancel failed",
+    )?;
+    ctx.check(
+        sched.trigger_press(&m4, 0) && sched.poll(0).len() == 2,
+        "Sequence press failed",
+    )?;
+    sched.trigger_release("m4", 10);
+    ctx.check(sched.poll(10).len() == 1, "Sequence release failed")?;
+    Ok(
+        "G-Shift (zero stuck keys), DPI Shift hold/restore, and all 4 Software Macro modes passed"
+            .into(),
+    )
+}
+
+fn scenario_parity_dynamic_lightsync_ram_only(ctx: &mut ScenarioCtx) -> Result<String, String> {
+    use crate::host_engine::{
+        AudioVisualizer, FrameRateLimiter, MultiDeviceSyncAnimator, ScreenSampler, SyncPattern,
+        MIN_FRAME_INTERVAL_MS,
+    };
+
+    let rgba = vec![
+        255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 255, 0, 0, 255, 255,
+    ];
+    let frame = ScreenSampler::sample_zones(&rgba, 2, 2, 2);
+    ctx.check(
+        frame == vec![RgbColor::new(255, 0, 0), RgbColor::new(0, 0, 255)],
+        "ScreenSampler zone average mismatch",
+    )?;
+    let viz = AudioVisualizer::render_bands(
+        &[0.5, f32::NAN],
+        2,
+        RgbColor::new(0, 255, 0),
+        RgbColor::new(255, 0, 0),
+    );
+    ctx.check(
+        viz[1] == RgbColor::new(0, 0, 0),
+        "NaN audio band did not sanitize to black",
+    )?;
+    let trio = MultiDeviceSyncAnimator::sample_trio(SyncPattern::Wave { speed_ms: 2000 }, 100);
+    ctx.check(
+        trio.mouse != trio.keyboard,
+        "MultiDeviceSyncAnimator phase offset mismatch",
+    )?;
+
+    let mut limiter = FrameRateLimiter::default();
+    ctx.check(
+        limiter.filter_frame("kb", 0, frame.clone()).is_some(),
+        "initial frame emitted",
+    )?;
+    ctx.check(
+        limiter.filter_frame("kb", 10, frame.clone()).is_none(),
+        "rate-limit suppressed <34ms",
+    )?;
+    ctx.check(
+        limiter
+            .filter_frame("kb", MIN_FRAME_INTERVAL_MS + 5, frame)
+            .is_none(),
+        "unchanged frame suppressed",
+    )?;
+    ctx.check(
+        limiter
+            .filter_frame("kb", MIN_FRAME_INTERVAL_MS + 5, viz)
+            .is_some(),
+        "changed frame emitted after interval",
+    )?;
+    Ok("ScreenSampler, AudioVisualizer, MultiDeviceSyncAnimator, <=30Hz cap & unchanged-frame skip verified".into())
+}
+
+fn scenario_parity_autoswitch_copy_onboard_apo_battery_cli(
+    ctx: &mut ScenarioCtx,
+) -> Result<String, String> {
+    use crate::cli::run_cli_args;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("libreghub-selftest-apo-{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let apo_path = tmp_dir.join("broadcaster.txt");
+    let apo_arg = apo_path.to_string_lossy().to_string();
+
+    let profiles = run_cli_args(&["--mock", "--json", "profiles"]);
+    ctx.check(
+        profiles.exit_code == 0 && profiles.stdout.contains("fps-pro"),
+        "profiles CLI failed",
+    )?;
+    let apply = run_cli_args(&["--mock", "--json", "apply-profile", "fps-pro"]);
+    let apply_json = data::parse_json(&apply.stdout).map_err(|e| e.to_string())?;
+    ctx.check(
+        apply.exit_code == 0
+            && apply_json
+                .get("dpi_applied")
+                .and_then(data::JsonValue::as_bool)
+                == Some(true)
+            && apply_json
+                .get("smart_shift_applied")
+                .and_then(data::JsonValue::as_bool)
+                == Some(true),
+        "apply-profile CLI failed",
+    )?;
+    let copy = run_cli_args(&["--mock", "--json", "copy-to-onboard", "fps-pro", "1"]);
+    let copy_json = data::parse_json(&copy.stdout).map_err(|e| e.to_string())?;
+    ctx.check(
+        copy.exit_code == 0
+            && copy_json.get("ok").and_then(data::JsonValue::as_bool) == Some(true)
+            && copy_json.get("slot").and_then(data::JsonValue::as_i64) == Some(1)
+            && copy_json
+                .get("backup_slot")
+                .and_then(data::JsonValue::as_i64)
+                == Some(1),
+        "copy-to-onboard CLI failed",
+    )?;
+    let apo = run_cli_args(&[
+        "--mock",
+        "--json",
+        "export-apo",
+        "broadcaster",
+        "--out",
+        &apo_arg,
+    ]);
+    ctx.check(
+        apo.exit_code == 0 && apo_path.is_file(),
+        "export-apo CLI failed",
+    )?;
+    let est = run_cli_args(&["--mock", "--json", "battery-estimate"]);
+    ctx.check(
+        est.exit_code == 0 && est.stdout.contains("estimated_hours"),
+        "battery-estimate CLI failed",
+    )?;
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let mut game_prof = domain::SoftwareProfile::new("fps", "g-pro-x-lightspeed", "FPS")
+        .map_err(|e| e.to_string())?;
+    game_prof.angle_snapping = Some(true);
+    let mut default_prof = domain::SoftwareProfile::new("desk", "g-pro-x-lightspeed", "Desk")
+        .map_err(|e| e.to_string())?;
+    default_prof.is_persistent_default = true;
+    default_prof.angle_snapping = Some(false);
+    let rule = AppProfileRule::for_software_profile(
+        "r-sw",
+        "game.exe",
+        "Game",
+        "g-pro-x-lightspeed",
+        "fps",
+        true,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut switcher = crate::daemon::SoftwareProfileAutoSwitcher::new(
+        AutoSwitchConfig {
+            enabled: true,
+            restore_default_on_exit: true,
+            rules: vec![rule],
+        },
+        vec![game_prof, default_prof],
+        Vec::new(),
+    );
+    let mut mouse = DeviceSession::new(hidpp::MockTransport::g_pro_x_lightspeed());
+    mouse.discover().map_err(|e| e.to_string())?;
+    let mut sessions = vec![("g-pro-x-lightspeed".to_string(), mouse)];
+    switcher
+        .evaluate_and_apply(Some("game.exe"), &mut sessions)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        sessions[0]
+            .1
+            .read_angle_snapping()
+            .map_err(|e| e.to_string())?,
+        "auto-switch did not apply software profile angle snapping",
+    )?;
+    switcher
+        .evaluate_and_apply(Some("desktop"), &mut sessions)
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        !sessions[0]
+            .1
+            .read_angle_snapping()
+            .map_err(|e| e.to_string())?,
+        "auto-switch exit did not restore default software profile",
+    )?;
+    ctx.frames += sessions[0].1.transport().recorded_requests().len();
+    Ok("Full-payload SoftwareProfile auto-switch + profiles/apply-profile/copy-to-onboard/export-apo/battery-estimate CLI passed".into())
 }

@@ -2,12 +2,16 @@
 
 use std::path::Path;
 
-use data::{export_profile_to_file, serialize_json, JsonValue};
+use data::{
+    export_profile_to_file, serialize_json, AudioBridgeExporter, AudioBridgeTarget, JsonValue,
+};
 use domain::{
-    tkl_matrix_keys, AutoPowerOffTimeout, BatteryAlertConfig, BatteryAlertTracker, ButtonAction,
-    CustomPerKeyTheme, DeviceCapability, DeviceKind, DpiStage, GameModeConfig, HeadsetEqConfig,
-    HeadsetEqPreset, KeyLedColor, LightingConfig, LightingEffect, LightingSyncOutcome, MacroStep,
-    PerKeyLightingFrame, PerKeyPreset, RgbColor, UpdateStatus,
+    estimate_battery_hours, tkl_matrix_keys, AcousticDspPreset, AutoPowerOffTimeout,
+    BatteryAlertConfig, BatteryAlertTracker, ButtonAction, CustomPerKeyTheme, DeviceCapability,
+    DeviceKind, DpiStage, ExtendedLightingEffect, GameModeConfig, HeadsetEqConfig, HeadsetEqPreset,
+    KeyLedColor, LightingConfig, LightingEffect, LightingSyncOutcome, MacroStep,
+    PerKeyLightingFrame, PerKeyPreset, RgbColor, SmartShiftConfig, UpdateStatus,
+    ZoneLightingConfig,
 };
 use hid_windows::redact_sensitive_text;
 
@@ -115,6 +119,24 @@ pub fn execute_cli<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliO
             brightness,
             zone,
         } => run_set_rgb(options, backend, *effect, *brightness, *zone),
+        CliCommand::SetExtendedRgb {
+            effect,
+            brightness,
+            zone,
+        } => run_set_extended_rgb(options, backend, *effect, *brightness, *zone),
+        CliCommand::Profiles => run_profiles(options, backend),
+        CliCommand::ApplyProfile { id } => run_apply_profile(options, backend, id),
+        CliCommand::CopyToOnboard { id, slot } => run_copy_to_onboard(options, backend, id, *slot),
+        CliCommand::SetAngleSnapping { enabled } => {
+            run_set_angle_snapping(options, backend, *enabled)
+        }
+        CliCommand::SetSmartShift { config } => run_set_smart_shift(options, backend, *config),
+        CliCommand::ExportApo {
+            preset,
+            out,
+            target,
+        } => run_export_apo(options, preset, out, *target),
+        CliCommand::BatteryEstimate => run_battery_estimate(options, backend),
         CliCommand::SetSidetone { level } => run_set_sidetone(options, backend, *level),
         CliCommand::SetKeys {
             preset,
@@ -1851,5 +1873,437 @@ fn capability_label(cap: DeviceCapability) -> &'static str {
         DeviceCapability::HeadsetAutoPowerOff => "headset_auto_power_off",
         DeviceCapability::GameMode => "game_mode",
         DeviceCapability::FnInversion => "fn_inversion",
+    }
+}
+
+fn run_profiles<B: CliBackend>(options: &CliOptions, backend: &B) -> CliOutput {
+    let profiles = match backend.list_software_profiles() {
+        Ok(list) => list,
+        Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    };
+    if options.json {
+        let items = profiles
+            .iter()
+            .map(|p| {
+                JsonValue::Object(vec![
+                    ("id".into(), JsonValue::String(p.id.clone())),
+                    ("device_id".into(), JsonValue::String(p.device_id.clone())),
+                    ("name".into(), JsonValue::String(p.name.clone())),
+                    (
+                        "is_persistent_default".into(),
+                        JsonValue::Bool(p.is_persistent_default),
+                    ),
+                    (
+                        "angle_snapping".into(),
+                        p.angle_snapping.map_or(JsonValue::Null, JsonValue::Bool),
+                    ),
+                    (
+                        "lighting_zones".into(),
+                        JsonValue::Int(p.lighting_zones.len() as i64),
+                    ),
+                ])
+            })
+            .collect();
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("command".into(), JsonValue::String("profiles".into())),
+            ("mode".into(), JsonValue::String(backend.mode().into())),
+            ("count".into(), JsonValue::Int(profiles.len() as i64)),
+            ("profiles".into(), JsonValue::Array(items)),
+        ]);
+        CliOutput::ok_stdout(serialize_json(&root))
+    } else {
+        let mut out = format!("{} software profile(s):\n", profiles.len());
+        for p in &profiles {
+            out.push_str(&format!(
+                "  {} ({}) -> {}{}\n",
+                p.id,
+                p.name,
+                p.device_id,
+                if p.is_persistent_default {
+                    " [default]"
+                } else {
+                    ""
+                }
+            ));
+        }
+        CliOutput::ok_stdout(out)
+    }
+}
+
+fn resolve_profile_device<B: CliBackend>(
+    options: &CliOptions,
+    backend: &B,
+    id: &str,
+) -> Result<usize, String> {
+    if let Some(sel) = options.device.as_deref() {
+        return resolve_device_selector(backend.list_devices(), sel);
+    }
+    let profiles = backend
+        .list_software_profiles()
+        .map_err(|e| e.to_string())?;
+    let profile = profiles
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| format!("software profile '{id}' not found"))?;
+    resolve_device_selector(backend.list_devices(), &profile.device_id)
+}
+
+fn run_apply_profile<B: CliBackend>(options: &CliOptions, backend: &mut B, id: &str) -> CliOutput {
+    let idx = match resolve_profile_device(options, backend, id) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    match backend.apply_software_profile(idx, id) {
+        Ok(summary) => {
+            let dev = &backend.list_devices()[idx];
+            if options.json {
+                let root = JsonValue::Object(vec![
+                    ("ok".into(), JsonValue::Bool(true)),
+                    ("command".into(), JsonValue::String("apply-profile".into())),
+                    ("device_id".into(), JsonValue::String(dev.id.clone())),
+                    ("profile_id".into(), JsonValue::String(id.into())),
+                    ("dpi_applied".into(), JsonValue::Bool(summary.dpi_applied)),
+                    (
+                        "angle_snapping_applied".into(),
+                        JsonValue::Bool(summary.angle_snapping_applied),
+                    ),
+                    (
+                        "smart_shift_applied".into(),
+                        JsonValue::Bool(summary.smart_shift_applied),
+                    ),
+                    (
+                        "polling_rate_applied".into(),
+                        JsonValue::Bool(summary.polling_rate_applied),
+                    ),
+                    (
+                        "zones_applied".into(),
+                        JsonValue::Int(summary.zones_applied as i64),
+                    ),
+                    (
+                        "read_only_skipped".into(),
+                        JsonValue::Bool(summary.read_only_skipped),
+                    ),
+                ]);
+                CliOutput::ok_stdout(serialize_json(&root))
+            } else {
+                CliOutput::ok_stdout(format!(
+                    "Applied software profile '{id}' to {}.\n",
+                    dev.name
+                ))
+            }
+        }
+        Err(err) => CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    }
+}
+
+fn run_copy_to_onboard<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    id: &str,
+    slot: u8,
+) -> CliOutput {
+    let idx = match resolve_profile_device(options, backend, id) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    match backend.copy_software_profile_to_onboard(idx, id, slot) {
+        Ok((backup, verified)) => {
+            let dev = &backend.list_devices()[idx];
+            if options.json {
+                let root = JsonValue::Object(vec![
+                    ("ok".into(), JsonValue::Bool(true)),
+                    (
+                        "command".into(),
+                        JsonValue::String("copy-to-onboard".into()),
+                    ),
+                    ("device_id".into(), JsonValue::String(dev.id.clone())),
+                    ("profile_id".into(), JsonValue::String(id.into())),
+                    ("slot".into(), JsonValue::Int(i64::from(slot))),
+                    ("verified_name".into(), JsonValue::String(verified.name)),
+                    (
+                        "backup_slot".into(),
+                        JsonValue::Int(i64::from(backup.slot + 1)),
+                    ),
+                ]);
+                CliOutput::ok_stdout(serialize_json(&root))
+            } else {
+                CliOutput::ok_stdout(format!(
+                    "Copied profile '{id}' to slot {slot} on {} (backed up and verified).\n",
+                    dev.name
+                ))
+            }
+        }
+        Err(err) => CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    }
+}
+
+fn run_set_angle_snapping<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    enabled: bool,
+) -> CliOutput {
+    let idx = match resolve_device_selector(
+        backend.list_devices(),
+        options.device.as_deref().unwrap_or("mouse"),
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    match backend.set_angle_snapping(idx, enabled) {
+        Ok(()) => {
+            let dev = &backend.list_devices()[idx];
+            if options.json {
+                let root = JsonValue::Object(vec![
+                    ("ok".into(), JsonValue::Bool(true)),
+                    (
+                        "command".into(),
+                        JsonValue::String("set-angle-snapping".into()),
+                    ),
+                    ("device_id".into(), JsonValue::String(dev.id.clone())),
+                    ("enabled".into(), JsonValue::Bool(enabled)),
+                ]);
+                CliOutput::ok_stdout(serialize_json(&root))
+            } else {
+                CliOutput::ok_stdout(format!(
+                    "Set angle snapping {} on {}.\n",
+                    if enabled { "on" } else { "off" },
+                    dev.name
+                ))
+            }
+        }
+        Err(err) => CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    }
+}
+
+fn run_set_smart_shift<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    config: SmartShiftConfig,
+) -> CliOutput {
+    let idx = match resolve_device_selector(
+        backend.list_devices(),
+        options.device.as_deref().unwrap_or("mouse"),
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    match backend.set_smart_shift(idx, config) {
+        Ok(()) => {
+            let dev = &backend.list_devices()[idx];
+            if options.json {
+                let root = JsonValue::Object(vec![
+                    ("ok".into(), JsonValue::Bool(true)),
+                    ("command".into(), JsonValue::String("set-smartshift".into())),
+                    ("device_id".into(), JsonValue::String(dev.id.clone())),
+                    (
+                        "mode".into(),
+                        JsonValue::String(config.mode.as_str().into()),
+                    ),
+                    (
+                        "threshold".into(),
+                        JsonValue::Int(i64::from(config.auto_disengage_threshold)),
+                    ),
+                ]);
+                CliOutput::ok_stdout(serialize_json(&root))
+            } else {
+                CliOutput::ok_stdout(format!(
+                    "Set SmartShift {} (threshold {}) on {}.\n",
+                    config.mode.as_str(),
+                    config.auto_disengage_threshold,
+                    dev.name
+                ))
+            }
+        }
+        Err(err) => CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    }
+}
+
+fn run_set_extended_rgb<B: CliBackend>(
+    options: &CliOptions,
+    backend: &mut B,
+    effect: ExtendedLightingEffect,
+    brightness: Option<u8>,
+    zone: Option<u8>,
+) -> CliOutput {
+    let idx = match resolve_target_device(
+        backend.list_devices(),
+        options.device.as_deref(),
+        DeviceCapability::RgbLighting,
+        "set-rgb",
+    ) {
+        Ok(i) => i,
+        Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+    };
+    let dev = &backend.list_devices()[idx];
+    if dev.read_only {
+        let reason = dev
+            .read_only_reason
+            .as_deref()
+            .unwrap_or("device is locked in read-only mode");
+        return CliOutput::error(EXIT_RUNTIME, options.json, reason);
+    }
+    let dev_id = dev.id.clone();
+    let dev_name = dev.name.clone();
+    let zone_id = zone.unwrap_or(0);
+    let level = brightness.unwrap_or(DEFAULT_RGB_BRIGHTNESS);
+    let effect_label = match effect {
+        ExtendedLightingEffect::Wave { .. } => "wave",
+        ExtendedLightingEffect::Starlight { .. } => "starlight",
+        ExtendedLightingEffect::Ripple { .. } => "ripple",
+        ExtendedLightingEffect::ScreenSampler => "screen_sampler",
+        ExtendedLightingEffect::AudioVisualizer => "audio_visualizer",
+        _ => "extended",
+    };
+    if matches!(
+        effect,
+        ExtendedLightingEffect::ScreenSampler | ExtendedLightingEffect::AudioVisualizer
+    ) {
+        if options.json {
+            let root = JsonValue::Object(vec![
+                ("ok".into(), JsonValue::Bool(true)),
+                ("command".into(), JsonValue::String("set-rgb".into())),
+                ("device_id".into(), JsonValue::String(dev_id)),
+                ("effect".into(), JsonValue::String(effect_label.into())),
+                ("zone".into(), JsonValue::Int(i64::from(zone_id))),
+                ("ram_stream_mode".into(), JsonValue::Bool(true)),
+            ]);
+            return CliOutput::ok_stdout(serialize_json(&root));
+        }
+        return CliOutput::ok_stdout(format!(
+            "Selected RAM-only dynamic RGB mode '{effect_label}' for {dev_name} (zone {zone_id}).\n"
+        ));
+    }
+    let cfg = match ZoneLightingConfig::new(zone_id, effect, level, None) {
+        Ok(c) => c,
+        Err(err) => return CliOutput::error(EXIT_USAGE, options.json, &err.to_string()),
+    };
+    match backend.set_zone_lighting(idx, &cfg) {
+        Ok(()) => {
+            if options.json {
+                let root = JsonValue::Object(vec![
+                    ("ok".into(), JsonValue::Bool(true)),
+                    ("command".into(), JsonValue::String("set-rgb".into())),
+                    ("device_id".into(), JsonValue::String(dev_id)),
+                    ("effect".into(), JsonValue::String(effect_label.into())),
+                    ("zone".into(), JsonValue::Int(i64::from(zone_id))),
+                    ("brightness".into(), JsonValue::Int(i64::from(level))),
+                ]);
+                CliOutput::ok_stdout(serialize_json(&root))
+            } else {
+                CliOutput::ok_stdout(format!(
+                    "Set extended RGB '{effect_label}' on {dev_name} (zone {zone_id}, {level}%).\n"
+                ))
+            }
+        }
+        Err(err) => CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    }
+}
+
+fn run_export_apo(
+    options: &CliOptions,
+    preset_name: &str,
+    out: &str,
+    target: AudioBridgeTarget,
+) -> CliOutput {
+    let preset = match AcousticDspPreset::from_name(preset_name) {
+        Ok(p) => p,
+        Err(err) => return CliOutput::error(EXIT_USAGE, options.json, &err.to_string()),
+    };
+    let path = Path::new(out);
+    let res = match target {
+        AudioBridgeTarget::EqualizerApo => AudioBridgeExporter::export_equalizer_apo(&preset, path),
+        AudioBridgeTarget::PipeWire => {
+            AudioBridgeExporter::export_pipewire_filter_chain(&preset, path)
+        }
+        AudioBridgeTarget::CoreAudioAu => {
+            AudioBridgeExporter::export_coreaudio_au_json(&preset, path)
+        }
+    };
+    let target_str = match target {
+        AudioBridgeTarget::EqualizerApo => "apo",
+        AudioBridgeTarget::PipeWire => "pipewire",
+        AudioBridgeTarget::CoreAudioAu => "coreaudio",
+    };
+    match res {
+        Ok(()) => {
+            if options.json {
+                let root = JsonValue::Object(vec![
+                    ("ok".into(), JsonValue::Bool(true)),
+                    ("command".into(), JsonValue::String("export-apo".into())),
+                    ("preset".into(), JsonValue::String(preset.name)),
+                    ("target".into(), JsonValue::String(target_str.into())),
+                    ("out".into(), JsonValue::String(out.into())),
+                ]);
+                CliOutput::ok_stdout(serialize_json(&root))
+            } else {
+                CliOutput::ok_stdout(format!(
+                    "Exported DSP preset '{}' ({target_str}) to {out}.\n",
+                    preset.name
+                ))
+            }
+        }
+        Err(err) => CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
+    }
+}
+
+fn run_battery_estimate<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliOutput {
+    let indices: Vec<usize> = if let Some(sel) = options.device.as_deref() {
+        match resolve_device_selector(backend.list_devices(), sel) {
+            Ok(idx) => vec![idx],
+            Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
+        }
+    } else {
+        (0..backend.list_devices().len()).collect()
+    };
+    let mut items = Vec::new();
+    let mut text = String::new();
+    for idx in indices {
+        let dev = &backend.list_devices()[idx];
+        let Some(status) = dev.battery else {
+            continue;
+        };
+        let rgb_active = dev.supports(DeviceCapability::RgbLighting);
+        let Some(est) = estimate_battery_hours(dev.kind, &status, dev.polling_rate, rgb_active)
+        else {
+            continue;
+        };
+        text.push_str(&format!(
+            "{} ({}): {}% — {}\n",
+            dev.name,
+            dev.id,
+            status.percentage,
+            est.label()
+        ));
+        items.push(JsonValue::Object(vec![
+            ("id".into(), JsonValue::String(dev.id.clone())),
+            ("name".into(), JsonValue::String(dev.name.clone())),
+            (
+                "percentage".into(),
+                JsonValue::Int(i64::from(status.percentage)),
+            ),
+            (
+                "estimated_hours".into(),
+                est.estimated_hours
+                    .map_or(JsonValue::Null, |h| JsonValue::Int(i64::from(h))),
+            ),
+            ("charging".into(), JsonValue::Bool(est.charging)),
+            ("low_confidence".into(), JsonValue::Bool(est.low_confidence)),
+            ("label".into(), JsonValue::String(est.label())),
+        ]));
+    }
+    if options.json {
+        let root = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            (
+                "command".into(),
+                JsonValue::String("battery-estimate".into()),
+            ),
+            ("mode".into(), JsonValue::String(backend.mode().into())),
+            ("devices".into(), JsonValue::Array(items)),
+        ]);
+        CliOutput::ok_stdout(serialize_json(&root))
+    } else {
+        CliOutput::ok_stdout(text)
     }
 }

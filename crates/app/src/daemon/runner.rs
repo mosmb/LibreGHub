@@ -61,6 +61,11 @@ pub trait DaemonHost {
     /// Evaluates per-app auto-switch rules against `foreground_app`.
     fn evaluate_auto_switch(&mut self, foreground_app: Option<&str>) -> bool;
 
+    /// Evaluates extended software-profile auto-switch targets against `foreground_app`.
+    fn evaluate_software_profile_switch(&mut self, _foreground_app: Option<&str>) -> bool {
+        false
+    }
+
     /// Polls live battery telemetry across all battery-capable devices.
     fn poll_batteries(&mut self) -> Vec<(String, String, BatteryStatus)>;
 
@@ -147,7 +152,11 @@ impl<H: DaemonHost> DaemonRunner<H> {
         }
 
         let foreground_app = self.host.foreground_process();
-        report.auto_switch_applied = self.host.evaluate_auto_switch(foreground_app.as_deref());
+        let base_switched = self.host.evaluate_auto_switch(foreground_app.as_deref());
+        let sw_switched = self
+            .host
+            .evaluate_software_profile_switch(foreground_app.as_deref());
+        report.auto_switch_applied = base_switched || sw_switched;
         report.foreground_app = foreground_app;
 
         let battery_due = self.force_battery_poll

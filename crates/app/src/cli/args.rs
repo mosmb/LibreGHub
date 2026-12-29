@@ -1,10 +1,11 @@
 //! Zero-dependency CLI argument parser and command model for `libreghub-cli`.
 
+use data::AudioBridgeTarget;
 use domain::{
-    AutoPowerOffTimeout, BatteryAlertConfig, ButtonAction, DpiStage, HeadsetEqPreset, KeyLedColor,
-    LightingEffect, MacroStep, PerKeyPreset, PollingRate, RgbColor, SidetoneLevel,
-    GAME_MODE_CAPS_LOCK, GAME_MODE_INSERT, GAME_MODE_NUM_LOCK, GAME_MODE_SCROLL_LOCK,
-    GAME_MODE_WINDOWS,
+    AutoPowerOffTimeout, BatteryAlertConfig, ButtonAction, DpiStage, ExtendedLightingEffect,
+    HeadsetEqPreset, KeyLedColor, LightingEffect, MacroStep, PerKeyPreset, PollingRate, RgbColor,
+    SidetoneLevel, SmartShiftConfig, SmartShiftMode, WaveDirection, GAME_MODE_CAPS_LOCK,
+    GAME_MODE_INSERT, GAME_MODE_NUM_LOCK, GAME_MODE_SCROLL_LOCK, GAME_MODE_WINDOWS,
 };
 
 /// Exit code for successful command execution.
@@ -134,6 +135,50 @@ pub enum CliCommand {
         /// Optional zone/cluster ID override.
         zone: Option<u8>,
     },
+    /// Apply extended RAM-only LIGHTSYNC RGB effect (`wave`, `starlight`, `ripple`, `screen-sampler`, `audio-viz`).
+    SetExtendedRgb {
+        /// Extended lighting effect mode and parameters.
+        effect: ExtendedLightingEffect,
+        /// Optional brightness override (`0..=100`).
+        brightness: Option<u8>,
+        /// Optional zone/cluster ID override.
+        zone: Option<u8>,
+    },
+    /// List local software profiles.
+    Profiles,
+    /// Apply a local software profile to the target device.
+    ApplyProfile {
+        /// Software profile identifier.
+        id: String,
+    },
+    /// Copy hardware-compatible settings from a local software profile to an onboard slot (`1..=5`).
+    CopyToOnboard {
+        /// Software profile identifier.
+        id: String,
+        /// 1-based target onboard slot (`1..=5`).
+        slot: u8,
+    },
+    /// Set optical sensor angle snapping (`0x2230`).
+    SetAngleSnapping {
+        /// Enable or disable angle snapping.
+        enabled: bool,
+    },
+    /// Set scroll wheel SmartShift mode and auto-disengage threshold (`0x2110`/`0x2111`).
+    SetSmartShift {
+        /// Validated SmartShift configuration.
+        config: SmartShiftConfig,
+    },
+    /// Export an acoustic DSP preset for Equalizer APO, PipeWire, or CoreAudio AU.
+    ExportApo {
+        /// Built-in preset name (`broadcaster`, `studio_warm`, `radio`, `fps_footsteps`, `bass_boost`, `flat`).
+        preset: String,
+        /// Destination file path.
+        out: String,
+        /// Target OS audio bridge format.
+        target: AudioBridgeTarget,
+    },
+    /// Report conservative battery runtime estimate in hours.
+    BatteryEstimate,
     /// Set headset microphone sidetone percentage (`0..=100`).
     SetSidetone {
         /// Validated sidetone level.
@@ -309,6 +354,15 @@ COMMANDS:
                                         Options: --mode <solid|breathing|cycle|off>
                                                  --brightness <0..=100> --period <ms>
   set-battery-alert <off|5..=50>        Configure low-battery alert threshold
+  profiles                              List local software profiles
+  apply-profile <id>                    Apply a local software profile (RAM/live)
+  copy-to-onboard <id> <slot>           Copy software profile to onboard slot (backup + verify)
+  set-angle-snapping <on|off>           Toggle optical sensor angle snapping (0x2230)
+  set-smartshift <ratchet|freespin> [--threshold <1..=255>]
+                                        Configure SmartShift wheel mode (0x2110/0x2111)
+  export-apo <preset> --out <path> [--target apo|pipewire|coreaudio]
+                                        Export acoustic DSP preset to open audio bridge
+  battery-estimate                      Estimate remaining battery runtime in hours
   daemon --once                         Run one headless automation pass (auto-switch + battery)
   check-update                          Manually check GitHub Releases (opt-in, no background calls)
 
@@ -366,6 +420,11 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
     let mut host_flag: Option<u8> = None;
     let mut mode_raw: Option<&str> = None;
     let mut once_flag = false;
+    let mut threshold_flag: Option<u8> = None;
+    let mut out_flag: Option<String> = None;
+    let mut target_flag: Option<&str> = None;
+    let mut direction_flag: Option<&str> = None;
+    let mut sky_color: Option<RgbColor> = None;
     let mut positionals: Vec<&str> = Vec::new();
 
     let mut idx = 0usize;
@@ -501,6 +560,42 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                 .parse::<u8>()
                 .map_err(|_| err(format!("invalid --host value '{val}' (expected 0..=255)")))?;
             host_flag = Some(parsed);
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--threshold").map_err(err)? {
+            if threshold_flag.is_some() {
+                return Err(err("--threshold may only be specified once".to_string()));
+            }
+            let parsed = val.parse::<u8>().map_err(|_| {
+                err(format!(
+                    "invalid --threshold value '{val}' (expected 1..=255)"
+                ))
+            })?;
+            if parsed == 0 {
+                return Err(err("--threshold must be in 1..=255".to_string()));
+            }
+            threshold_flag = Some(parsed);
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--out").map_err(err)? {
+            if out_flag.is_some() {
+                return Err(err("--out may only be specified once".to_string()));
+            }
+            if val.trim().is_empty() {
+                return Err(err("--out path must not be empty".to_string()));
+            }
+            out_flag = Some(val.trim().to_string());
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--target").map_err(err)? {
+            if target_flag.is_some() {
+                return Err(err("--target may only be specified once".to_string()));
+            }
+            target_flag = Some(val);
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--direction").map_err(err)? {
+            if direction_flag.is_some() {
+                return Err(err("--direction may only be specified once".to_string()));
+            }
+            direction_flag = Some(val);
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--sky").map_err(err)? {
+            if sky_color.is_some() {
+                return Err(err("--sky may only be specified once".to_string()));
+            }
+            sky_color = Some(RgbColor::parse_hex(val).map_err(|e| err(e.to_string()))?);
         } else if is_signed_gain_list(token) {
             positionals.push(token);
         } else if token.starts_with('-') {
@@ -537,27 +632,44 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
 
     let has_per_key_flags = preset_raw.is_some() || base.is_some() || accent.is_some();
     let has_lot_b_flags = gains_raw.is_some() || slot_flag.is_some();
-    let has_lot_d_flags = theme_name.is_some()
-        || save_theme_name.is_some()
-        || macro_raw.is_some()
-        || sector_flag.is_some()
-        || disable_raw.is_some()
-        || enable_all
-        || host_flag.is_some();
-    let has_lot_e_flags = mode_raw.is_some() || once_flag;
 
-    if has_lot_d_flags
-        && !matches!(
-            subcmd,
-            "set-keys" | "set-button" | "set-gamemode" | "set-fn-inversion" | "get-fn-inversion"
-        )
-    {
-        return Err(err(format!("Lot D flags are not valid with `{subcmd}`")));
-    }
-    if has_lot_e_flags && !matches!(subcmd, "sync-rgb" | "daemon") {
-        return Err(err(format!(
-            "--mode/--once flags are not valid with `{subcmd}`"
-        )));
+    let flag_rules: &[(&str, bool, &[&str])] = &[
+        ("--lod", lod.is_some(), &["set-dpi"]),
+        ("--period", period_ms.is_some(), &["set-rgb", "sync-rgb"]),
+        (
+            "--brightness",
+            brightness.is_some(),
+            &["set-rgb", "set-keys", "sync-rgb"],
+        ),
+        ("--zone", zone.is_some(), &["set-rgb"]),
+        ("--preset", preset_raw.is_some(), &["set-keys", "set-eq"]),
+        ("--gains", gains_raw.is_some(), &["set-eq"]),
+        ("--slot", slot_flag.is_some(), &["restore-backup"]),
+        ("--base", base.is_some(), &["set-keys"]),
+        ("--accent", accent.is_some(), &["set-keys"]),
+        ("--theme", theme_name.is_some(), &["set-keys"]),
+        ("--save-theme", save_theme_name.is_some(), &["set-keys"]),
+        ("--macro", macro_raw.is_some(), &["set-button"]),
+        ("--sector", sector_flag.is_some(), &["set-button"]),
+        ("--disable", disable_raw.is_some(), &["set-gamemode"]),
+        ("--enable-all", enable_all, &["set-gamemode"]),
+        (
+            "--host",
+            host_flag.is_some(),
+            &["set-fn-inversion", "get-fn-inversion"],
+        ),
+        ("--mode", mode_raw.is_some(), &["sync-rgb"]),
+        ("--once", once_flag, &["daemon"]),
+        ("--threshold", threshold_flag.is_some(), &["set-smartshift"]),
+        ("--direction", direction_flag.is_some(), &["set-rgb"]),
+        ("--sky", sky_color.is_some(), &["set-rgb"]),
+        ("--out", out_flag.is_some(), &["export-apo"]),
+        ("--target", target_flag.is_some(), &["export-apo"]),
+    ];
+    for &(flag, present, allowed) in flag_rules {
+        if present && !allowed.contains(&subcmd) {
+            return Err(err(format!("{flag} is not valid with `{subcmd}`")));
+        }
     }
 
     let command = match subcmd {
@@ -665,12 +777,127 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
             if lod.is_some() {
                 return Err(err("--lod is only valid with `set-dpi`".to_string()));
             }
-            let effect = parse_rgb_args(rest, period_ms).map_err(err)?;
-            CliCommand::SetRgb {
-                effect,
-                brightness,
-                zone,
+            if let Some(ext) =
+                parse_extended_rgb_args(rest, period_ms, direction_flag, sky_color).map_err(err)?
+            {
+                CliCommand::SetExtendedRgb {
+                    effect: ext,
+                    brightness,
+                    zone,
+                }
+            } else {
+                if direction_flag.is_some() {
+                    return Err(err(
+                        "--direction is only valid with `set-rgb wave`".to_string()
+                    ));
+                }
+                if sky_color.is_some() {
+                    return Err(err(
+                        "--sky is only valid with `set-rgb starlight`".to_string()
+                    ));
+                }
+                let effect = parse_rgb_args(rest, period_ms).map_err(err)?;
+                CliCommand::SetRgb {
+                    effect,
+                    brightness,
+                    zone,
+                }
             }
+        }
+        "profiles" => {
+            if !rest.is_empty() {
+                return Err(err(format!(
+                    "unexpected argument '{}' for `profiles`",
+                    rest[0]
+                )));
+            }
+            CliCommand::Profiles
+        }
+        "apply-profile" => {
+            if rest.len() != 1 || rest[0].trim().is_empty() {
+                return Err(err("usage: apply-profile <id>".to_string()));
+            }
+            CliCommand::ApplyProfile {
+                id: rest[0].trim().to_string(),
+            }
+        }
+        "copy-to-onboard" => {
+            if rest.len() != 2 || rest[0].trim().is_empty() {
+                return Err(err(format!(
+                    "usage: copy-to-onboard <id> <{CLI_MIN_PROFILE_SLOT}..={CLI_MAX_PROFILE_SLOT}>"
+                )));
+            }
+            let slot = parse_profile_slot(rest[1]).map_err(err)?;
+            CliCommand::CopyToOnboard {
+                id: rest[0].trim().to_string(),
+                slot,
+            }
+        }
+        "set-angle-snapping" => {
+            if rest.len() != 1 {
+                return Err(err("usage: set-angle-snapping <on|off>".to_string()));
+            }
+            let enabled = match rest[0].trim().to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" | "enable" => true,
+                "off" | "false" | "0" | "disable" => false,
+                other => {
+                    return Err(err(format!(
+                        "invalid angle snapping value '{other}' (expected on or off)"
+                    )));
+                }
+            };
+            CliCommand::SetAngleSnapping { enabled }
+        }
+        "set-smartshift" => {
+            if rest.len() != 1 {
+                return Err(err(
+                    "usage: set-smartshift <ratchet|freespin> [--threshold <1..=255>]".to_string(),
+                ));
+            }
+            let mode = SmartShiftMode::parse(rest[0]).map_err(|e| err(e.to_string()))?;
+            let threshold = threshold_flag.unwrap_or(10);
+            let config = SmartShiftConfig::new(mode, threshold).map_err(|e| err(e.to_string()))?;
+            CliCommand::SetSmartShift { config }
+        }
+        "export-apo" => {
+            if rest.len() != 1 || rest[0].trim().is_empty() {
+                return Err(err(
+                    "usage: export-apo <preset> --out <path> [--target apo|pipewire|coreaudio]"
+                        .to_string(),
+                ));
+            }
+            let Some(out) = out_flag else {
+                return Err(err("`export-apo` requires --out <path>".to_string()));
+            };
+            let target = match target_flag
+                .unwrap_or("apo")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "apo" | "equalizer-apo" | "equalizer_apo" => AudioBridgeTarget::EqualizerApo,
+                "pipewire" | "pw" => AudioBridgeTarget::PipeWire,
+                "coreaudio" | "core-audio" | "au" => AudioBridgeTarget::CoreAudioAu,
+                other => {
+                    return Err(err(format!(
+                        "invalid --target '{other}' (expected apo, pipewire, or coreaudio)"
+                    )));
+                }
+            };
+            CliCommand::ExportApo {
+                preset: rest[0].trim().to_string(),
+                out,
+                target,
+            }
+        }
+        "battery-estimate" => {
+            if !rest.is_empty() {
+                return Err(err(format!(
+                    "unexpected argument '{}' for `battery-estimate`",
+                    rest[0]
+                )));
+            }
+            CliCommand::BatteryEstimate
         }
         "set-sidetone" => {
             reject_lot_b_flags(subcmd, has_lot_b_flags).map_err(err)?;
@@ -1341,6 +1568,112 @@ fn parse_period_ms(raw: &str) -> Result<u16, String> {
         ));
     }
     Ok(val)
+}
+
+fn parse_extended_rgb_args(
+    rest: &[&str],
+    period_ms: Option<u16>,
+    direction_raw: Option<&str>,
+    sky_color: Option<RgbColor>,
+) -> Result<Option<ExtendedLightingEffect>, String> {
+    let Some(&mode) = rest.first() else {
+        return Ok(None);
+    };
+    match mode.to_ascii_lowercase().as_str() {
+        "wave" => {
+            if rest.len() != 1 {
+                return Err(format!(
+                    "unexpected argument '{}' for `set-rgb wave`",
+                    rest[1]
+                ));
+            }
+            if sky_color.is_some() {
+                return Err("--sky is only valid with `set-rgb starlight`".to_string());
+            }
+            let direction = match direction_raw {
+                Some(raw) => WaveDirection::parse(raw).map_err(|e| e.to_string())?,
+                None => WaveDirection::LeftToRight,
+            };
+            let speed_ms = period_ms.unwrap_or(1_500);
+            Ok(Some(ExtendedLightingEffect::Wave {
+                direction,
+                speed_ms,
+            }))
+        }
+        "starlight" => {
+            if rest.len() > 2 {
+                return Err(format!(
+                    "unexpected argument '{}' for `set-rgb starlight`",
+                    rest[2]
+                ));
+            }
+            if direction_raw.is_some() {
+                return Err("--direction is only valid with `set-rgb wave`".to_string());
+            }
+            let color = match rest.get(1) {
+                Some(hex) => RgbColor::parse_hex(hex).map_err(|e| e.to_string())?,
+                None => RgbColor::new(0xFF, 0xFF, 0xFF),
+            };
+            let sky = sky_color.unwrap_or(RgbColor::new(0x00, 0x10, 0x30));
+            let speed_ms = period_ms.unwrap_or(2_000);
+            Ok(Some(ExtendedLightingEffect::Starlight {
+                color,
+                sky_color: sky,
+                speed_ms,
+            }))
+        }
+        "ripple" => {
+            if rest.len() > 2 {
+                return Err(format!(
+                    "unexpected argument '{}' for `set-rgb ripple`",
+                    rest[2]
+                ));
+            }
+            if direction_raw.is_some() {
+                return Err("--direction is only valid with `set-rgb wave`".to_string());
+            }
+            if sky_color.is_some() {
+                return Err("--sky is only valid with `set-rgb starlight`".to_string());
+            }
+            let color = match rest.get(1) {
+                Some(hex) => RgbColor::parse_hex(hex).map_err(|e| e.to_string())?,
+                None => RgbColor::new(0x38, 0xBD, 0xF8),
+            };
+            let speed_ms = period_ms.unwrap_or(1_000);
+            Ok(Some(ExtendedLightingEffect::Ripple { color, speed_ms }))
+        }
+        "screen-sampler" | "screen_sampler" => {
+            if rest.len() != 1 {
+                return Err(format!(
+                    "unexpected argument '{}' for `set-rgb screen-sampler`",
+                    rest[1]
+                ));
+            }
+            if period_ms.is_some() || direction_raw.is_some() || sky_color.is_some() {
+                return Err(
+                    "--period, --direction, and --sky are not valid with `set-rgb screen-sampler`"
+                        .to_string(),
+                );
+            }
+            Ok(Some(ExtendedLightingEffect::ScreenSampler))
+        }
+        "audio-viz" | "audio-visualizer" | "audio_visualizer" => {
+            if rest.len() != 1 {
+                return Err(format!(
+                    "unexpected argument '{}' for `set-rgb audio-viz`",
+                    rest[1]
+                ));
+            }
+            if period_ms.is_some() || direction_raw.is_some() || sky_color.is_some() {
+                return Err(
+                    "--period, --direction, and --sky are not valid with `set-rgb audio-viz`"
+                        .to_string(),
+                );
+            }
+            Ok(Some(ExtendedLightingEffect::AudioVisualizer))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn parse_rgb_args(rest: &[&str], period_ms: Option<u16>) -> Result<LightingEffect, String> {

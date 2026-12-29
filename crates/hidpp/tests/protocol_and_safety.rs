@@ -66,11 +66,11 @@ fn device_catalog_contains_priority_v1_devices_and_receivers() {
 }
 
 #[test]
-fn device_catalog_supports_all_26_verified_models_and_round_trip_lookups() {
+fn device_catalog_supports_all_43_verified_models_and_round_trip_lookups() {
     use std::collections::HashSet;
 
     let all = DeviceCatalog::all_supported_devices();
-    assert_eq!(all.len(), 26);
+    assert_eq!(all.len(), 43);
 
     let mut seen_ids = HashSet::new();
     for dev in &all {
@@ -1226,4 +1226,223 @@ fn lot_d_game_mode_4522_4521_fn_inversion_and_macro_session_safety() {
         mouse.write_onboard_macro_sector(7, &[MacroStep::DelayMs(10)], &mut backups, 102),
         Err(DomainError::ReadOnlyMode { .. })
     ));
+}
+
+#[test]
+fn wave2_codecs_roundtrip_and_fail_closed() {
+    use domain::{
+        ExtendedLightingEffect, SmartShiftConfig, SmartShiftMode, WaveDirection, ZoneLightingConfig,
+    };
+    use hidpp::codec::{controls, gkey, lighting};
+
+    let mut mouse = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+    mouse.discover().unwrap();
+    assert!(!mouse.read_angle_snapping().unwrap());
+    mouse.set_angle_snapping(true).unwrap();
+    assert!(mouse.read_angle_snapping().unwrap());
+    mouse.set_angle_snapping(false).unwrap();
+    assert!(!mouse.read_angle_snapping().unwrap());
+
+    let cfg = SmartShiftConfig::new(SmartShiftMode::FreeSpin, 24).unwrap();
+    mouse.set_smart_shift(cfg).unwrap();
+    assert_eq!(mouse.read_smart_shift().unwrap(), cfg);
+    let ratchet = SmartShiftConfig::new(SmartShiftMode::Ratchet, 15).unwrap();
+    mouse.set_smart_shift(ratchet).unwrap();
+    assert_eq!(mouse.read_smart_shift().unwrap(), ratchet);
+
+    let mode = mouse.read_mode_status().unwrap();
+    assert!(mode.gaming_mode_active);
+    assert!(!FeatureSafetyPolicy::is_writable(FeatureId::MODE_STATUS));
+    assert!(matches!(
+        mouse.write_feature_checked(FeatureId::MODE_STATUS, ReportId::Long, 0x01, &[0x01]),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+
+    let mut kb = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
+    kb.discover().unwrap();
+    assert_eq!(kb.read_gkey_count().unwrap(), 5);
+    kb.set_gkey_software_mode(true).unwrap();
+    assert!(kb.transport().state().gkey_software_mode);
+    assert_eq!(kb.read_mkey_count().unwrap(), 3);
+    kb.set_mkey_leds(gkey::MkeyBank::M2).unwrap();
+    assert_eq!(
+        kb.transport().state().mkey_led_mask,
+        gkey::MkeyBank::M2.to_led_mask()
+    );
+    assert!(matches!(
+        kb.read_angle_snapping(),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    assert!(matches!(
+        kb.set_smart_shift(cfg),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+
+    let wave = ZoneLightingConfig::new(
+        0,
+        ExtendedLightingEffect::Wave {
+            direction: WaveDirection::RadialOut,
+            speed_ms: 1500,
+        },
+        80,
+        None,
+    )
+    .unwrap();
+    let starlight = ZoneLightingConfig::new(
+        1,
+        ExtendedLightingEffect::Starlight {
+            color: RgbColor::new(0xFF, 0xEE, 0xAA),
+            sky_color: RgbColor::new(0x00, 0x10, 0x30),
+            speed_ms: 2200,
+        },
+        100,
+        None,
+    )
+    .unwrap();
+    let ripple = ZoneLightingConfig::new(
+        0,
+        ExtendedLightingEffect::Ripple {
+            color: RgbColor::new(0x00, 0xFF, 0x88),
+            speed_ms: 900,
+        },
+        75,
+        None,
+    )
+    .unwrap();
+    for zone_cfg in [&wave, &starlight, &ripple] {
+        let params = lighting::encode_extended_effect_params(zone_cfg).unwrap();
+        let eid = lighting::extended_effect_id_for(zone_cfg.effect).unwrap();
+        assert_eq!(
+            lighting::decode_extended_effect_params(eid, &params).unwrap(),
+            zone_cfg.effect
+        );
+        kb.set_zone_lighting(zone_cfg).unwrap();
+    }
+    let screen_sampler =
+        ZoneLightingConfig::new(0, ExtendedLightingEffect::ScreenSampler, 100, None).unwrap();
+    assert!(matches!(
+        kb.set_zone_lighting(&screen_sampler),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+
+    let diverted = HidppPacket::new(
+        ReportId::Long,
+        0x01,
+        0x05,
+        0x00,
+        0x00,
+        &[0x00, 0x53, 0x00, 0x56, 0x00, 0x00],
+    )
+    .unwrap();
+    assert_eq!(
+        controls::decode_diverted_buttons_event(&diverted).unwrap(),
+        vec![0x0053, 0x0056]
+    );
+    let gkey_evt =
+        HidppPacket::new(ReportId::Long, 0x02, 0x09, 0x00, 0x00, &[0b0000_1010]).unwrap();
+    assert_eq!(
+        gkey::gkey_mask_to_indices(gkey::decode_gkey_event_mask(&gkey_evt).unwrap()),
+        vec![2, 4]
+    );
+
+    let mut v0_mock = MockTransport::g_pro_x_lightspeed();
+    for fid in v0_mock.state_mut().features.iter_mut() {
+        if *fid == FeatureId::SMART_SHIFT_ENHANCED {
+            *fid = FeatureId::SMART_SHIFT;
+        }
+    }
+    let mut mouse_v0 = DeviceSession::new(v0_mock);
+    mouse_v0.discover().unwrap();
+    let v0_free = SmartShiftConfig::new(SmartShiftMode::FreeSpin, 28).unwrap();
+    mouse_v0.set_smart_shift(v0_free).unwrap();
+    assert_eq!(mouse_v0.read_smart_shift().unwrap(), v0_free);
+    let v0_ratchet = SmartShiftConfig::new(SmartShiftMode::Ratchet, 12).unwrap();
+    mouse_v0.set_smart_shift(v0_ratchet).unwrap();
+    assert_eq!(mouse_v0.read_smart_shift().unwrap(), v0_ratchet);
+}
+
+#[test]
+fn wave2_eng_hidden_and_obsolete_flags_block_2230_2110_2111_with_zero_tx() {
+    use domain::{SmartShiftConfig, SmartShiftMode};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct FlaggedMock {
+        inner: Rc<RefCell<MockTransport>>,
+        info: domain::DeviceInfo,
+        flag_mask: u8,
+        target_feature: FeatureId,
+    }
+
+    impl hidpp::HidTransport for FlaggedMock {
+        fn device_info(&self) -> &domain::DeviceInfo {
+            &self.info
+        }
+
+        fn device_index(&self) -> u8 {
+            self.inner.borrow().device_index()
+        }
+
+        fn exchange(&mut self, request: &HidppPacket) -> Result<HidppPacket, DomainError> {
+            let resp = self.inner.borrow_mut().exchange(request)?;
+            if request.feature_index() == 0x01 && request.function_id() == 0x01 {
+                let p = resp.payload();
+                if p.len() >= 4 {
+                    let fid = FeatureId(u16::from_be_bytes([p[0], p[1]]));
+                    if fid == self.target_feature {
+                        let mut patched = p.to_vec();
+                        patched[2] |= self.flag_mask;
+                        return HidppPacket::new_exact(
+                            resp.report_id(),
+                            resp.device_index(),
+                            resp.feature_index(),
+                            resp.function_id(),
+                            resp.software_id(),
+                            &patched,
+                        );
+                    }
+                }
+            }
+            Ok(resp)
+        }
+    }
+
+    for target in [
+        FeatureId::ANGLE_SNAPPING,
+        FeatureId::SMART_SHIFT,
+        FeatureId::SMART_SHIFT_ENHANCED,
+    ] {
+        for flag in [
+            hidpp::feature_entry::FEATURE_FLAG_ENG_HIDDEN,
+            hidpp::feature_entry::FEATURE_FLAG_OBSOLETE,
+        ] {
+            let mut inner = MockTransport::g_pro_x_lightspeed();
+            inner.state_mut().features = vec![FeatureId::FEATURE_SET, target];
+            let info = hidpp::HidTransport::device_info(&inner).clone();
+            let shared = Rc::new(RefCell::new(inner));
+            let mut session = DeviceSession::new(FlaggedMock {
+                inner: Rc::clone(&shared),
+                info,
+                flag_mask: flag,
+                target_feature: target,
+            });
+            session.discover().unwrap();
+            shared.borrow_mut().clear_recorded_requests();
+            let err = match target {
+                FeatureId::ANGLE_SNAPPING => session.set_angle_snapping(true),
+                FeatureId::SMART_SHIFT | FeatureId::SMART_SHIFT_ENHANCED => session
+                    .set_smart_shift(SmartShiftConfig::new(SmartShiftMode::FreeSpin, 20).unwrap()),
+                _ => unreachable!(),
+            };
+            assert!(
+                matches!(err, Err(DomainError::ReadOnlyMode { .. })),
+                "expected ReadOnlyMode for {target} flag 0x{flag:02X}, got {err:?}"
+            );
+            assert!(session.is_read_only());
+            assert!(
+                shared.borrow().recorded_requests().is_empty(),
+                "expected 0 TX for {target} flag 0x{flag:02X}"
+            );
+        }
+    }
 }
