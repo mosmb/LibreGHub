@@ -3,7 +3,7 @@
 use core_designsystem::{ColorToken, DesignTheme};
 use domain::{AppProfileRule, AutoSwitchConfig, LightingConfig, LightingEffect};
 
-use crate::human_color_name;
+use crate::{full_payload_rule_summary, human_color_name};
 
 /// View model for a single auto-switch rule row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +35,8 @@ pub struct AutoSwitchViewState {
     pub restore_default_on_exit: bool,
     /// Whether LibreGHub is configured to launch at Windows sign-in.
     pub start_with_windows: bool,
+    /// Whether corner On-Screen Display (OSD) switch notifications are enabled.
+    pub osd_enabled: bool,
     /// Most recently observed foreground executable basename, if any.
     pub foreground_process: Option<String>,
     /// Active matched rule identifier when enabled and matching an enabled rule.
@@ -113,12 +115,31 @@ impl AutoSwitchViewState {
             enabled: config.enabled,
             restore_default_on_exit: config.restore_default_on_exit,
             start_with_windows,
+            osd_enabled: false,
             foreground_process: foreground_process.map(str::to_string),
             active_rule_id: resolved_active_id,
             status_label,
             status_color,
             rules,
         }
+    }
+
+    /// Builder setting whether corner OSD switch notifications are enabled.
+    #[must_use]
+    pub const fn with_osd_enabled(mut self, enabled: bool) -> Self {
+        self.osd_enabled = enabled;
+        self
+    }
+
+    /// Updates the OSD switch notification preference.
+    pub fn set_osd_enabled(&mut self, enabled: bool) {
+        self.osd_enabled = enabled;
+    }
+
+    /// Toggles the OSD switch notification preference and returns the new value.
+    pub fn toggle_osd(&mut self) -> bool {
+        self.osd_enabled = !self.osd_enabled;
+        self.osd_enabled
     }
 }
 
@@ -139,6 +160,13 @@ fn format_rule_summary(rule: &AppProfileRule) -> String {
     }
     if let Some(lighting) = rule.target_lighting {
         parts.push(format_lighting_summary(lighting));
+    }
+    if rule.target_software_profile_id.is_some()
+        || rule.target_per_key_theme.is_some()
+        || rule.target_eq_preset.is_some()
+        || rule.target_game_mode == Some(true)
+    {
+        parts.push(full_payload_rule_summary(rule, None));
     }
     parts.join(" · ")
 }

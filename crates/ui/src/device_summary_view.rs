@@ -1,7 +1,12 @@
 //! Summary card view model for a single connected or cataloged device.
 
 use core_designsystem::{ColorToken, DesignTheme};
-use domain::{BatteryStatus, ChargingState, ConnectionMode, DeviceInfo, DeviceKind, SidetoneLevel};
+use domain::{
+    BatteryStatus, BatteryTimeEstimate, ChargingState, ConnectionMode, DeviceInfo, DeviceKind,
+    SidetoneLevel,
+};
+
+use crate::BatteryBadgeView;
 
 /// Presentation snapshot for a device entry in the left rail or System Tray popover.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +82,16 @@ impl DeviceSummaryView {
             }
         }
         self
+    }
+
+    /// Formats the single-location top-bar battery hours-remaining badge for this device.
+    #[must_use]
+    pub fn battery_badge(
+        &self,
+        estimate: Option<BatteryTimeEstimate>,
+        theme: &DesignTheme,
+    ) -> BatteryBadgeView {
+        BatteryBadgeView::from_percentage(self.battery_percentage, estimate, theme)
     }
 }
 
