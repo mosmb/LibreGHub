@@ -1057,6 +1057,166 @@ mod tests {
     }
 
     #[test]
+    fn fill_rounded_rect_gradient_matches_reference_sdf_with_fractional_zero_radius() {
+        let bg = ShellColor::rgb(10, 15, 25);
+        let top = ShellColor::rgba(56, 189, 248, 220);
+        let bottom = ShellColor::rgba(14, 165, 233, 180);
+        let rect = ShellRect::new(4.1, 4.1, 28.3, 18.6);
+        let r = 0.0;
+
+        let mut fast = Canvas::new(40, 32, bg);
+        fast.fill_rounded_rect_gradient(rect, r, top, bottom);
+
+        let mut ref_fb = FrameBuffer::new(40, 32, bg);
+        let cx = rect.x + rect.w * 0.5;
+        let cy = rect.y + rect.h * 0.5;
+        let hx = rect.w * 0.5 - r;
+        let hy = rect.h * 0.5 - r;
+        let inv_h = 1.0 / rect.h.max(1.0);
+        for y in 0..32usize {
+            let fy = y as f32 + 0.5;
+            let t = ((fy - rect.y) * inv_h).clamp(0.0, 1.0);
+            let col = super::lerp_color(top, bottom, t);
+            for x in 0..40usize {
+                let fx = x as f32 + 0.5;
+                let d = rounded_rect_sdf(fx - cx, fy - cy, hx, hy, r);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    let a = (f32::from(col.a) / 255.0) * cov;
+                    let idx = (y * 40 + x) * 4;
+                    ref_fb.pixels[idx] = (f32::from(col.r) * a
+                        + f32::from(ref_fb.pixels[idx]) * (1.0 - a))
+                        .round() as u8;
+                    ref_fb.pixels[idx + 1] = (f32::from(col.g) * a
+                        + f32::from(ref_fb.pixels[idx + 1]) * (1.0 - a))
+                        .round() as u8;
+                    ref_fb.pixels[idx + 2] = (f32::from(col.b) * a
+                        + f32::from(ref_fb.pixels[idx + 2]) * (1.0 - a))
+                        .round() as u8;
+                }
+            }
+        }
+
+        let max_diff = fast
+            .fb
+            .pixels
+            .iter()
+            .zip(ref_fb.pixels.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "max channel diff {max_diff} exceeded 1 LSB");
+    }
+
+    #[test]
+    fn fill_rounded_rect_small_radius_matches_reference_sdf() {
+        let bg = ShellColor::rgb(10, 15, 25);
+        let fg = ShellColor::rgba(56, 189, 248, 210);
+        let rect = ShellRect::new(4.1, 4.1, 24.3, 16.6);
+        let r = 0.4;
+
+        let mut fast = Canvas::new(36, 28, bg);
+        fast.fill_rounded_rect(rect, r, fg);
+
+        let mut ref_fb = FrameBuffer::new(36, 28, bg);
+        let cx = rect.x + rect.w * 0.5;
+        let cy = rect.y + rect.h * 0.5;
+        let hx = rect.w * 0.5 - r;
+        let hy = rect.h * 0.5 - r;
+        for y in 0..28usize {
+            let fy = y as f32 + 0.5;
+            for x in 0..36usize {
+                let fx = x as f32 + 0.5;
+                let d = rounded_rect_sdf(fx - cx, fy - cy, hx, hy, r);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.002 {
+                    let a = (f32::from(fg.a) / 255.0) * cov;
+                    let idx = (y * 36 + x) * 4;
+                    ref_fb.pixels[idx] = (f32::from(fg.r) * a
+                        + f32::from(ref_fb.pixels[idx]) * (1.0 - a))
+                        .round() as u8;
+                    ref_fb.pixels[idx + 1] = (f32::from(fg.g) * a
+                        + f32::from(ref_fb.pixels[idx + 1]) * (1.0 - a))
+                        .round() as u8;
+                    ref_fb.pixels[idx + 2] = (f32::from(fg.b) * a
+                        + f32::from(ref_fb.pixels[idx + 2]) * (1.0 - a))
+                        .round() as u8;
+                }
+            }
+        }
+
+        let max_diff = fast
+            .fb
+            .pixels
+            .iter()
+            .zip(ref_fb.pixels.iter())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "max channel diff {max_diff} exceeded 1 LSB");
+    }
+
+    #[test]
+    fn stroke_rounded_rect_matches_reference_sdf() {
+        let bg = ShellColor::rgb(10, 15, 25);
+        let fg = ShellColor::rgba(56, 189, 248, 220);
+        let cases = [
+            (ShellRect::new(4.2, 4.3, 56.0, 44.0), 12.0, 1.5, 68u32, 56u32),
+            (ShellRect::new(4.5, 4.5, 80.0, 40.0), 20.0, 2.0, 92, 52),
+            (ShellRect::new(6.0, 6.0, 40.0, 32.0), 0.0, 4.0, 56, 48),
+        ];
+
+        for (rect, radius, thickness, w, h) in cases {
+            let mut fast = Canvas::new(w, h, bg);
+            fast.stroke_rounded_rect(rect, radius, thickness, fg);
+
+            let r = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+            let half_t = thickness * 0.5;
+            let inner_r = (r - half_t).max(0.0);
+            let cx = rect.x + rect.w * 0.5;
+            let cy = rect.y + rect.h * 0.5;
+            let hx = ((rect.w - thickness) * 0.5 - inner_r).max(0.0);
+            let hy = ((rect.h - thickness) * 0.5 - inner_r).max(0.0);
+
+            let mut ref_fb = FrameBuffer::new(w, h, bg);
+            for y in 0..h as usize {
+                let fy = y as f32 + 0.5;
+                for x in 0..w as usize {
+                    let fx = x as f32 + 0.5;
+                    let d = rounded_rect_sdf(fx - cx, fy - cy, hx, hy, inner_r).abs() - half_t;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.002 {
+                        let a = (f32::from(fg.a) / 255.0) * cov;
+                        let idx = (y * w as usize + x) * 4;
+                        ref_fb.pixels[idx] = (f32::from(fg.r) * a
+                            + f32::from(ref_fb.pixels[idx]) * (1.0 - a))
+                            .round() as u8;
+                        ref_fb.pixels[idx + 1] = (f32::from(fg.g) * a
+                            + f32::from(ref_fb.pixels[idx + 1]) * (1.0 - a))
+                            .round() as u8;
+                        ref_fb.pixels[idx + 2] = (f32::from(fg.b) * a
+                            + f32::from(ref_fb.pixels[idx + 2]) * (1.0 - a))
+                            .round() as u8;
+                    }
+                }
+            }
+
+            let max_diff = fast
+                .fb
+                .pixels
+                .iter()
+                .zip(ref_fb.pixels.iter())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "case r={radius} t={thickness}: max channel diff {max_diff} exceeded 1 LSB"
+            );
+        }
+    }
+
+    #[test]
     fn canvas_reuse_reuses_backing_buffer_allocation() {
         let fb = FrameBuffer::new(32, 24, ShellColor::rgb(0, 0, 0));
         let cap = fb.pixels.capacity();

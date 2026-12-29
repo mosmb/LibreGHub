@@ -183,7 +183,7 @@ fn adler32_accumulate(mut s1: u32, mut s2: u32, bytes: &[u8]) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{adler32_accumulate, crc32_update, encode_png, ADLER_MOD};
+    use super::{adler32_accumulate, crc32_update, encode_png, ADLER_MOD, MAX_STORED_BLOCK};
     use win32_shell::{FrameBuffer, ShellColor};
 
     fn ref_crc32(bytes: &[u8]) -> u32 {
@@ -243,7 +243,6 @@ mod tests {
 
     #[test]
     fn encode_png_multi_block_checksums_match_reference() {
-        // 300x100 RGBA => 120,100 raw bytes (spans 2 zlib stored blocks).
         let mut fb = FrameBuffer::new(300, 100, ShellColor::rgba(17, 42, 99, 255));
         for (i, byte) in fb.pixels.iter_mut().enumerate() {
             *byte = (i.wrapping_mul(31) % 256) as u8;
@@ -253,6 +252,7 @@ mod tests {
 
         let idat_pos = 8 + 25;
         let idat_len = u32::from_be_bytes(png[idat_pos..idat_pos + 4].try_into().unwrap()) as usize;
+        assert!(idat_len > MAX_STORED_BLOCK);
         let idat_type_and_data = &png[idat_pos + 4..idat_pos + 8 + idat_len];
         let stored_crc = u32::from_be_bytes(
             png[idat_pos + 8 + idat_len..idat_pos + 12 + idat_len]
@@ -272,5 +272,93 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(stored_adler, ref_adler32(&raw));
+    }
+
+    fn verify_png_structure(png: &[u8], w: u32, h: u32, expected_raw: &[u8]) {
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut pos = 8usize;
+
+        let ihdr_len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+        assert_eq!(ihdr_len, 13);
+        assert_eq!(&png[pos + 4..pos + 8], b"IHDR");
+        let ihdr = &png[pos + 8..pos + 8 + ihdr_len];
+        assert_eq!(u32::from_be_bytes(ihdr[0..4].try_into().unwrap()), w);
+        assert_eq!(u32::from_be_bytes(ihdr[4..8].try_into().unwrap()), h);
+        let ihdr_crc = u32::from_be_bytes(png[pos + 21..pos + 25].try_into().unwrap());
+        assert_eq!(ihdr_crc, ref_crc32(&png[pos + 4..pos + 21]));
+        pos += 25;
+
+        let idat_len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+        assert_eq!(&png[pos + 4..pos + 8], b"IDAT");
+        let zlib = &png[pos + 8..pos + 8 + idat_len];
+        let idat_crc = u32::from_be_bytes(
+            png[pos + 8 + idat_len..pos + 12 + idat_len]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(idat_crc, ref_crc32(&png[pos + 4..pos + 8 + idat_len]));
+        pos += 12 + idat_len;
+
+        assert_eq!(&zlib[0..2], &[0x78, 0x01]);
+        let mut zpos = 2usize;
+        let mut decoded = Vec::new();
+        let mut saw_final = false;
+        while zpos < zlib.len() - 4 {
+            let hdr = zlib[zpos];
+            assert!(hdr == 0 || hdr == 1);
+            let blen = u16::from_le_bytes(zlib[zpos + 1..zpos + 3].try_into().unwrap());
+            let nlen = u16::from_le_bytes(zlib[zpos + 3..zpos + 5].try_into().unwrap());
+            assert_eq!(blen, !nlen);
+            zpos += 5;
+            decoded.extend_from_slice(&zlib[zpos..zpos + blen as usize]);
+            zpos += blen as usize;
+            if hdr == 1 {
+                saw_final = true;
+                break;
+            }
+        }
+        assert!(saw_final);
+        assert_eq!(zpos, zlib.len() - 4);
+        assert_eq!(decoded, expected_raw);
+        let stored_adler = u32::from_be_bytes(zlib[zpos..zpos + 4].try_into().unwrap());
+        assert_eq!(stored_adler, ref_adler32(&decoded));
+
+        assert_eq!(u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()), 0);
+        assert_eq!(&png[pos + 4..pos + 8], b"IEND");
+        let iend_crc = u32::from_be_bytes(png[pos + 8..pos + 12].try_into().unwrap());
+        assert_eq!(iend_crc, ref_crc32(b"IEND"));
+        assert_eq!(pos + 12, png.len());
+    }
+
+    #[test]
+    fn encode_png_handles_truncated_empty_and_zero_dimension_buffers() {
+        let mut truncated = FrameBuffer::new(8, 5, ShellColor::rgba(9, 20, 30, 255));
+        for (i, b) in truncated.pixels.iter_mut().enumerate() {
+            *b = (i * 7) as u8;
+        }
+        truncated.pixels.truncate(32 + 10);
+        let mut expected_trunc = Vec::new();
+        for row in 0..5usize {
+            expected_trunc.push(0);
+            for off in 0..32usize {
+                let idx = row * 32 + off;
+                expected_trunc.push(truncated.pixels.get(idx).copied().unwrap_or(0));
+            }
+        }
+        verify_png_structure(&encode_png(&truncated), 8, 5, &expected_trunc);
+
+        let mut empty_pixels = FrameBuffer::new(4, 3, ShellColor::rgba(1, 2, 3, 4));
+        empty_pixels.pixels.clear();
+        let expected_empty = vec![0u8; 3 * (4 * 4 + 1)];
+        verify_png_structure(&encode_png(&empty_pixels), 4, 3, &expected_empty);
+
+        let z00 = FrameBuffer::new(0, 0, ShellColor::rgb(0, 0, 0));
+        verify_png_structure(&encode_png(&z00), 0, 0, &[]);
+
+        let z03 = FrameBuffer::new(0, 3, ShellColor::rgb(0, 0, 0));
+        verify_png_structure(&encode_png(&z03), 0, 3, &[0, 0, 0]);
+
+        let z40 = FrameBuffer::new(4, 0, ShellColor::rgb(0, 0, 0));
+        verify_png_structure(&encode_png(&z40), 4, 0, &[]);
     }
 }
