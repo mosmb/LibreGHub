@@ -17,12 +17,12 @@ use crate::codec::lighting::{
     LightingEffectInfo, LightingZoneInfo, EFFECT_ID_BREATHING, EFFECT_ID_CYCLE, EFFECT_ID_FIXED,
     EFFECT_ID_OFF, EFFECT_ID_RIPPLE, EFFECT_ID_STARLIGHT, EFFECT_ID_WAVE,
 };
-use crate::codec::smart_shift::{wheel_mode_from_wire, wheel_mode_to_wire};
 use crate::codec::onboard_profiles::{
     update_sector_crc, OnboardMode, OnboardProfilesDescription, PROFILE_FORMAT_G900,
     PROFILE_FORMAT_G915,
 };
 use crate::codec::polling_rate::{rate_from_index_8061, rate_to_index_8061};
+use crate::codec::smart_shift::{wheel_mode_from_wire, wheel_mode_to_wire};
 use crate::packet::HIDPP_ERROR_INDEX;
 use crate::{DeviceCatalog, FeatureId, HidTransport, HidppPacket, ProtocolVersion, ReportId};
 

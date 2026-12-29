@@ -23,11 +23,10 @@ pub fn encode_get_angle_snapping(
 /// Decodes `AngleSnapping::getAngleSnapping` (`0x2230` fn `0`) boolean state.
 pub fn decode_angle_snapping(packet: &HidppPacket) -> Result<bool, DomainError> {
     packet.check_error()?;
-    let state = packet
-        .payload()
-        .first()
-        .copied()
-        .ok_or_else(|| DomainError::InvalidPacket("missing 0x2230 angle snapping byte".into()))?;
+    let state =
+        packet.payload().first().copied().ok_or_else(|| {
+            DomainError::InvalidPacket("missing 0x2230 angle snapping byte".into())
+        })?;
     Ok((state & 0x01) != 0)
 }
 

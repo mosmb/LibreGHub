@@ -181,9 +181,12 @@ impl MacroScheduler {
             return false;
         }
         let (kind, start_empty_check) = match &mac.playback_mode {
-            MacroPlaybackMode::NoRepeat => {
-                (PlaybackKind::NoRepeat { steps: mac.steps.clone() }, mac.steps.is_empty())
-            }
+            MacroPlaybackMode::NoRepeat => (
+                PlaybackKind::NoRepeat {
+                    steps: mac.steps.clone(),
+                },
+                mac.steps.is_empty(),
+            ),
             MacroPlaybackMode::RepeatWhileHolding => (
                 PlaybackKind::RepeatWhileHolding {
                     steps: mac.steps.clone(),
@@ -192,7 +195,9 @@ impl MacroScheduler {
                 mac.steps.is_empty(),
             ),
             MacroPlaybackMode::Toggle => (
-                PlaybackKind::Toggle { steps: mac.steps.clone() },
+                PlaybackKind::Toggle {
+                    steps: mac.steps.clone(),
+                },
                 mac.steps.is_empty(),
             ),
             MacroPlaybackMode::Sequence {
@@ -281,14 +286,18 @@ impl MacroScheduler {
             let Some(entry) = self.active.get_mut(&id) else {
                 continue;
             };
-            while !entry.finished && entry.next_at_ms <= now_ms && events.len() < MAX_EVENTS_PER_TICK
+            while !entry.finished
+                && entry.next_at_ms <= now_ms
+                && events.len() < MAX_EVENTS_PER_TICK
             {
                 let steps = entry.current_steps();
                 if entry.cursor >= steps.len() {
                     let prev_at = entry.next_at_ms;
                     let prev_iter = entry.iterations;
                     entry.advance_end_of_slice();
-                    if !entry.finished && entry.next_at_ms == prev_at && entry.iterations > prev_iter
+                    if !entry.finished
+                        && entry.next_at_ms == prev_at
+                        && entry.iterations > prev_iter
                     {
                         break;
                     }

@@ -64,7 +64,10 @@ pub fn apply_software_profile_to_session<T: HidTransport>(
         }
     }
     if let Some(enabled) = profile.angle_snapping {
-        if session.features().index_of(FeatureId::ANGLE_SNAPPING).is_some()
+        if session
+            .features()
+            .index_of(FeatureId::ANGLE_SNAPPING)
+            .is_some()
             && session.set_angle_snapping(enabled).is_ok()
         {
             summary.angle_snapping_applied = true;
@@ -75,7 +78,10 @@ pub fn apply_software_profile_to_session<T: HidTransport>(
             .features()
             .index_of(FeatureId::SMART_SHIFT_ENHANCED)
             .is_some()
-            || session.features().index_of(FeatureId::SMART_SHIFT).is_some();
+            || session
+                .features()
+                .index_of(FeatureId::SMART_SHIFT)
+                .is_some();
         if has_ss && session.set_smart_shift(smart_shift).is_ok() {
             summary.smart_shift_applied = true;
         }
@@ -101,7 +107,10 @@ pub fn apply_software_profile_to_session<T: HidTransport>(
         }
     }
     if let Some(fn_inv) = &profile.fn_inversion {
-        if session.set_fn_inversion(fn_inv.inverted, fn_inv.host_index).is_ok() {
+        if session
+            .set_fn_inversion(fn_inv.inverted, fn_inv.host_index)
+            .is_ok()
+        {
             summary.fn_inversion_applied = true;
         }
     }

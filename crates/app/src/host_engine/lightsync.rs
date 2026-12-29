@@ -30,7 +30,9 @@ impl ScreenSampler {
         (0..zone_count)
             .map(|zone| {
                 let x_start = (zone * width) / zone_count;
-                let x_end = (((zone + 1) * width) / zone_count).max(x_start + 1).min(width);
+                let x_end = (((zone + 1) * width) / zone_count)
+                    .max(x_start + 1)
+                    .min(width);
                 average_rect_rgba(rgba, width, x_start, 0, x_end, height)
             })
             .collect()
@@ -59,7 +61,9 @@ impl ScreenSampler {
             for col in 0..cols {
                 let x_start = (col * width) / cols;
                 let x_end = (((col + 1) * width) / cols).max(x_start + 1).min(width);
-                out.push(average_rect_rgba(rgba, width, x_start, y_start, x_end, y_end));
+                out.push(average_rect_rgba(
+                    rgba, width, x_start, y_start, x_end, y_end,
+                ));
             }
         }
         out
@@ -91,7 +95,11 @@ fn average_rect_rgba(
     if count == 0 {
         return RgbColor::new(0, 0, 0);
     }
-    RgbColor::new((sum_r / count) as u8, (sum_g / count) as u8, (sum_b / count) as u8)
+    RgbColor::new(
+        (sum_r / count) as u8,
+        (sum_g / count) as u8,
+        (sum_b / count) as u8,
+    )
 }
 
 /// Pure reactive audio peak/band energy mapper producing per-zone or per-key RGB frames.
@@ -244,9 +252,15 @@ impl FrameRateLimiter {
 fn lerp_rgb(a: RgbColor, b: RgbColor, t: f32) -> RgbColor {
     let inv = 1.0 - t;
     RgbColor::new(
-        (f32::from(a.r) * inv + f32::from(b.r) * t).round().clamp(0.0, 255.0) as u8,
-        (f32::from(a.g) * inv + f32::from(b.g) * t).round().clamp(0.0, 255.0) as u8,
-        (f32::from(a.b) * inv + f32::from(b.b) * t).round().clamp(0.0, 255.0) as u8,
+        (f32::from(a.r) * inv + f32::from(b.r) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(a.g) * inv + f32::from(b.g) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(a.b) * inv + f32::from(b.b) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
     )
 }
 

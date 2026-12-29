@@ -1,8 +1,6 @@
 //! Full-payload [`SoftwareProfile`] auto-switch coordinator for daemon ticks.
 
-use domain::{
-    AppProfileRule, AutoSwitchConfig, CustomPerKeyTheme, DomainError, SoftwareProfile,
-};
+use domain::{AppProfileRule, AutoSwitchConfig, CustomPerKeyTheme, DomainError, SoftwareProfile};
 use hidpp::{DeviceSession, HidTransport};
 
 use crate::host_engine::{
@@ -60,8 +58,12 @@ impl SoftwareProfileAutoSwitcher {
         if !self.config.enabled {
             return Ok(Vec::new());
         }
-        let matched = foreground_app
-            .and_then(|app| self.config.matching_rules_for_process(app).into_iter().next());
+        let matched = foreground_app.and_then(|app| {
+            self.config
+                .matching_rules_for_process(app)
+                .into_iter()
+                .next()
+        });
         let next_rule_id = matched.map(|r| r.id.clone());
         if next_rule_id == self.active_rule_id {
             return Ok(Vec::new());

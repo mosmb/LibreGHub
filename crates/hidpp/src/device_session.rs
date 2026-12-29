@@ -1351,20 +1351,16 @@ impl<T: HidTransport> DeviceSession<T> {
             let prev_resp =
                 self.exchange_checked(&smart_shift::encode_get_smart_shift_2111(dev_idx, idx)?)?;
             let prev = smart_shift::decode_smart_shift_2111(&prev_resp)?;
-            let req =
-                smart_shift::encode_set_smart_shift_2111(dev_idx, idx, config, prev.torque)?;
+            let req = smart_shift::encode_set_smart_shift_2111(dev_idx, idx, config, prev.torque)?;
             let resp = self.exchange_checked(&req)?;
             resp.check_error()?;
             let verify_resp =
                 self.exchange_checked(&smart_shift::encode_get_smart_shift_2111(dev_idx, idx)?)?;
             let actual = smart_shift::decode_smart_shift_2111(&verify_resp)?.config;
             if actual != config {
-                if let Ok(rb) = smart_shift::encode_set_smart_shift_2111(
-                    dev_idx,
-                    idx,
-                    prev.config,
-                    prev.torque,
-                ) {
+                if let Ok(rb) =
+                    smart_shift::encode_set_smart_shift_2111(dev_idx, idx, prev.config, prev.torque)
+                {
                     let _ = self.exchange_checked(&rb);
                 }
                 return Err(DomainError::InvalidPacket(

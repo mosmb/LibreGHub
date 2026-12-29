@@ -1230,7 +1230,9 @@ fn lot_d_game_mode_4522_4521_fn_inversion_and_macro_session_safety() {
 
 #[test]
 fn wave2_codecs_roundtrip_and_fail_closed() {
-    use domain::{ExtendedLightingEffect, SmartShiftConfig, SmartShiftMode, WaveDirection, ZoneLightingConfig};
+    use domain::{
+        ExtendedLightingEffect, SmartShiftConfig, SmartShiftMode, WaveDirection, ZoneLightingConfig,
+    };
     use hidpp::codec::{controls, gkey, lighting};
 
     let mut mouse = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
@@ -1263,7 +1265,10 @@ fn wave2_codecs_roundtrip_and_fail_closed() {
     assert!(kb.transport().state().gkey_software_mode);
     assert_eq!(kb.read_mkey_count().unwrap(), 3);
     kb.set_mkey_leds(gkey::MkeyBank::M2).unwrap();
-    assert_eq!(kb.transport().state().mkey_led_mask, gkey::MkeyBank::M2.to_led_mask());
+    assert_eq!(
+        kb.transport().state().mkey_led_mask,
+        gkey::MkeyBank::M2.to_led_mask()
+    );
     assert!(matches!(
         kb.read_angle_snapping(),
         Err(DomainError::UnsupportedFeature(_))
@@ -1313,7 +1318,8 @@ fn wave2_codecs_roundtrip_and_fail_closed() {
         );
         kb.set_zone_lighting(zone_cfg).unwrap();
     }
-    let screen_sampler = ZoneLightingConfig::new(0, ExtendedLightingEffect::ScreenSampler, 100, None).unwrap();
+    let screen_sampler =
+        ZoneLightingConfig::new(0, ExtendedLightingEffect::ScreenSampler, 100, None).unwrap();
     assert!(matches!(
         kb.set_zone_lighting(&screen_sampler),
         Err(DomainError::UnsupportedFeature(_))
@@ -1332,7 +1338,8 @@ fn wave2_codecs_roundtrip_and_fail_closed() {
         controls::decode_diverted_buttons_event(&diverted).unwrap(),
         vec![0x0053, 0x0056]
     );
-    let gkey_evt = HidppPacket::new(ReportId::Long, 0x02, 0x09, 0x00, 0x00, &[0b0000_1010]).unwrap();
+    let gkey_evt =
+        HidppPacket::new(ReportId::Long, 0x02, 0x09, 0x00, 0x00, &[0b0000_1010]).unwrap();
     assert_eq!(
         gkey::gkey_mask_to_indices(gkey::decode_gkey_event_mask(&gkey_evt).unwrap()),
         vec![2, 4]

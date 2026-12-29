@@ -83,7 +83,11 @@ const SPEC_G_PRO_X_SUPERLIGHT_2_DEX: CatalogSpec = CatalogSpec {
     kind: DeviceKind::Mouse,
     alias_pids: &[],
     model_ids: &["40BE"],
-    name_patterns: &["gproxsuperlight2dex", "proxsuperlight2dex", "superlight2dex"],
+    name_patterns: &[
+        "gproxsuperlight2dex",
+        "proxsuperlight2dex",
+        "superlight2dex",
+    ],
     exact_names: &[],
     kind_exact_names: &[],
     compound_all: &["superlight2", "dex"],
@@ -1396,10 +1400,7 @@ impl DeviceCatalog {
             receiver_ids: Vec::new(),
             connection_mode: ConnectionMode::WiredUsb,
             supported_connections: vec![ConnectionMode::WiredUsb],
-            capabilities: vec![
-                DeviceCapability::RgbLighting,
-                DeviceCapability::GameMode,
-            ],
+            capabilities: vec![DeviceCapability::RgbLighting, DeviceCapability::GameMode],
             read_only_reason: None,
         }
     }
