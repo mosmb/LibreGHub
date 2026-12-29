@@ -1227,3 +1227,114 @@ fn lot_d_game_mode_4522_4521_fn_inversion_and_macro_session_safety() {
         Err(DomainError::ReadOnlyMode { .. })
     ));
 }
+
+#[test]
+fn wave2_codecs_roundtrip_and_fail_closed() {
+    use domain::{ExtendedLightingEffect, SmartShiftConfig, SmartShiftMode, WaveDirection, ZoneLightingConfig};
+    use hidpp::codec::{controls, gkey, lighting};
+
+    let mut mouse = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+    mouse.discover().unwrap();
+    assert!(!mouse.read_angle_snapping().unwrap());
+    mouse.set_angle_snapping(true).unwrap();
+    assert!(mouse.read_angle_snapping().unwrap());
+    mouse.set_angle_snapping(false).unwrap();
+    assert!(!mouse.read_angle_snapping().unwrap());
+
+    let cfg = SmartShiftConfig::new(SmartShiftMode::FreeSpin, 24).unwrap();
+    mouse.set_smart_shift(cfg).unwrap();
+    assert_eq!(mouse.read_smart_shift().unwrap(), cfg);
+    let ratchet = SmartShiftConfig::new(SmartShiftMode::Ratchet, 15).unwrap();
+    mouse.set_smart_shift(ratchet).unwrap();
+    assert_eq!(mouse.read_smart_shift().unwrap(), ratchet);
+
+    let mode = mouse.read_mode_status().unwrap();
+    assert!(mode.gaming_mode_active);
+    assert!(!FeatureSafetyPolicy::is_writable(FeatureId::MODE_STATUS));
+    assert!(matches!(
+        mouse.write_feature_checked(FeatureId::MODE_STATUS, ReportId::Long, 0x01, &[0x01]),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+
+    let mut kb = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
+    kb.discover().unwrap();
+    assert_eq!(kb.read_gkey_count().unwrap(), 5);
+    kb.set_gkey_software_mode(true).unwrap();
+    assert!(kb.transport().state().gkey_software_mode);
+    assert_eq!(kb.read_mkey_count().unwrap(), 3);
+    kb.set_mkey_leds(gkey::MkeyBank::M2).unwrap();
+    assert_eq!(kb.transport().state().mkey_led_mask, gkey::MkeyBank::M2.to_led_mask());
+    assert!(matches!(
+        kb.read_angle_snapping(),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+    assert!(matches!(
+        kb.set_smart_shift(cfg),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+
+    let wave = ZoneLightingConfig::new(
+        0,
+        ExtendedLightingEffect::Wave {
+            direction: WaveDirection::RadialOut,
+            speed_ms: 1500,
+        },
+        80,
+        None,
+    )
+    .unwrap();
+    let starlight = ZoneLightingConfig::new(
+        1,
+        ExtendedLightingEffect::Starlight {
+            color: RgbColor::new(0xFF, 0xEE, 0xAA),
+            sky_color: RgbColor::new(0x00, 0x10, 0x30),
+            speed_ms: 2200,
+        },
+        100,
+        None,
+    )
+    .unwrap();
+    let ripple = ZoneLightingConfig::new(
+        0,
+        ExtendedLightingEffect::Ripple {
+            color: RgbColor::new(0x00, 0xFF, 0x88),
+            speed_ms: 900,
+        },
+        75,
+        None,
+    )
+    .unwrap();
+    for zone_cfg in [&wave, &starlight, &ripple] {
+        let params = lighting::encode_extended_effect_params(zone_cfg).unwrap();
+        let eid = lighting::extended_effect_id_for(zone_cfg.effect).unwrap();
+        assert_eq!(
+            lighting::decode_extended_effect_params(eid, &params).unwrap(),
+            zone_cfg.effect
+        );
+        kb.set_zone_lighting(zone_cfg).unwrap();
+    }
+    let screen_sampler = ZoneLightingConfig::new(0, ExtendedLightingEffect::ScreenSampler, 100, None).unwrap();
+    assert!(matches!(
+        kb.set_zone_lighting(&screen_sampler),
+        Err(DomainError::UnsupportedFeature(_))
+    ));
+
+    let diverted = HidppPacket::new(
+        ReportId::Long,
+        0x01,
+        0x05,
+        0x00,
+        0x00,
+        &[0x00, 0x53, 0x00, 0x56, 0x00, 0x00],
+    )
+    .unwrap();
+    assert_eq!(
+        controls::decode_diverted_buttons_event(&diverted).unwrap(),
+        vec![0x0053, 0x0056]
+    );
+    let gkey_evt = HidppPacket::new(ReportId::Long, 0x02, 0x09, 0x00, 0x00, &[0b0000_1010]).unwrap();
+    assert_eq!(
+        gkey::gkey_mask_to_indices(gkey::decode_gkey_event_mask(&gkey_evt).unwrap()),
+        vec![2, 4]
+    );
+}

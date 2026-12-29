@@ -36,18 +36,24 @@ impl FeatureSafetyPolicy {
                 | FeatureId::UNIFIED_BATTERY
                 | FeatureId::REPROG_CONTROLS_V4
                 | FeatureId::ADC_MEASUREMENT
+                | FeatureId::SMART_SHIFT
+                | FeatureId::SMART_SHIFT_ENHANCED
                 | FeatureId::ADJUSTABLE_DPI
                 | FeatureId::EXTENDED_ADJUSTABLE_DPI
+                | FeatureId::ANGLE_SNAPPING
                 | FeatureId::FN_INVERSION
                 | FeatureId::NEW_FN_INVERSION
                 | FeatureId::FN_INVERSION_MULTI_HOST
                 | FeatureId::DISABLE_KEYS
                 | FeatureId::DISABLE_KEYS_BY_USAGE
+                | FeatureId::GKEY
+                | FeatureId::MKEYS
                 | FeatureId::REPORT_RATE
                 | FeatureId::EXTENDED_REPORT_RATE
                 | FeatureId::COLOR_LEDS
                 | FeatureId::RGB_EFFECTS
                 | FeatureId::PER_KEY_LIGHTING
+                | FeatureId::MODE_STATUS
                 | FeatureId::ONBOARD_PROFILES
                 | FeatureId::SIDETONE
                 | FeatureId::EQUALIZER
@@ -67,13 +73,18 @@ impl FeatureSafetyPolicy {
             id,
             FeatureId::REPROG_CONTROLS_V4
                 | FeatureId::ADC_MEASUREMENT
+                | FeatureId::SMART_SHIFT
+                | FeatureId::SMART_SHIFT_ENHANCED
                 | FeatureId::ADJUSTABLE_DPI
                 | FeatureId::EXTENDED_ADJUSTABLE_DPI
+                | FeatureId::ANGLE_SNAPPING
                 | FeatureId::FN_INVERSION
                 | FeatureId::NEW_FN_INVERSION
                 | FeatureId::FN_INVERSION_MULTI_HOST
                 | FeatureId::DISABLE_KEYS
                 | FeatureId::DISABLE_KEYS_BY_USAGE
+                | FeatureId::GKEY
+                | FeatureId::MKEYS
                 | FeatureId::REPORT_RATE
                 | FeatureId::EXTENDED_REPORT_RATE
                 | FeatureId::COLOR_LEDS

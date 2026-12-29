@@ -6,8 +6,9 @@ use hidpp::codec::onboard_profiles::{
     update_sector_crc, verify_sector_crc, OnboardProfilesDescription,
 };
 use hidpp::codec::{
-    auto_power_off, battery, controls, device_info, device_name, disable_keys, dpi, equalizer,
-    fn_inversion, lighting, onboard_macros, onboard_profiles, polling_rate, root, sidetone,
+    angle_snapping, auto_power_off, battery, controls, device_info, device_name, disable_keys, dpi,
+    equalizer, fn_inversion, gkey, lighting, mode_status, onboard_macros, onboard_profiles,
+    polling_rate, root, sidetone, smart_shift,
 };
 use hidpp::{FeatureId, FeatureSafetyPolicy, HidppPacket, ReportId};
 
@@ -123,9 +124,25 @@ fn fuzz_all_hidpp_codec_decoders_never_panic() {
         let _ = battery::decode_adc_1f20(&pkt);
         let _ = auto_power_off::decode_auto_power_off(&pkt);
 
+        let _ = angle_snapping::decode_angle_snapping(&pkt);
+
         let _ = controls::decode_count(&pkt);
         let _ = controls::decode_cid_info(&pkt);
         let _ = controls::decode_cid_reporting(&pkt);
+        let _ = controls::decode_diverted_buttons_event(&pkt);
+
+        let _ = gkey::decode_gkey_count(&pkt);
+        let _ = gkey::decode_gkey_event_mask(&pkt);
+        let _ = gkey::decode_mkey_count(&pkt);
+        let _ = gkey::decode_mkey_bank(&pkt);
+        let _ = gkey::MkeyBank::from_led_mask(rng.next_u8());
+
+        let _ = mode_status::decode_mode_status(&pkt);
+
+        let _ = smart_shift::wheel_mode_from_wire(rng.next_u8());
+        let _ = smart_shift::decode_smart_shift_2110(&pkt);
+        let _ = smart_shift::decode_capabilities_2111(&pkt);
+        let _ = smart_shift::decode_smart_shift_2111(&pkt);
 
         let _ = disable_keys::decode_capabilities_4521(&pkt);
         let _ = disable_keys::decode_disabled_keys_4521(&pkt);
@@ -152,6 +169,9 @@ fn fuzz_all_hidpp_codec_decoders_never_panic() {
         let _ = lighting::decode_cluster_info_8071(&pkt);
         let _ = lighting::decode_cluster_effect_count_8071(&pkt);
         let _ = lighting::decode_cluster_effect_id_8071(&pkt);
+        let _ = lighting::decode_cluster_effect_8071(&pkt);
+        let _ = lighting::wave_direction_from_wire(rng.next_u8());
+        let _ = lighting::decode_extended_effect_params(rng.next_u16(), pkt.payload());
 
         let _ = onboard_profiles::decode_description(&pkt);
         let _ = onboard_profiles::decode_onboard_mode(&pkt);

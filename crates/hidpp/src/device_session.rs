@@ -5,18 +5,21 @@ use domain::{
     DeviceInfo, DeviceKind, DomainError, DpiConfig, DpiStage, FnInversionState, GameModeConfig,
     HeadsetEqConfig, HeadsetEqInfo, LiftOffDistance, LightingConfig, MacroStep, OnboardBackupStore,
     OnboardProfile, PerKeyLightingFrame, PollingRate, ProfileBackup, SidetoneLevel,
+    SmartShiftConfig, ZoneLightingConfig,
 };
 
 use crate::codec::device_info::DeviceHardwareIdentity;
 use crate::codec::device_name::HidppDeviceType;
 use crate::codec::disable_keys::GameModeCapabilities;
 use crate::codec::dpi::{ExtendedDpiCapabilities, ExtendedDpiState};
+use crate::codec::gkey::MkeyBank;
 use crate::codec::lighting::{LightingEffectInfo, LightingZoneInfo};
+use crate::codec::mode_status::ModeStatus;
 use crate::codec::onboard_profiles::{OnboardMode, OnboardProfilesDescription};
 use crate::codec::{
-    auto_power_off, battery, controls, device_info, device_name, disable_keys, dpi, equalizer,
-    fn_inversion, lighting, onboard_macros, onboard_profiles, per_key_lighting, polling_rate, root,
-    sidetone,
+    angle_snapping, auto_power_off, battery, controls, device_info, device_name, disable_keys, dpi,
+    equalizer, fn_inversion, gkey, lighting, mode_status, onboard_macros, onboard_profiles,
+    per_key_lighting, polling_rate, root, sidetone, smart_shift,
 };
 use crate::packet::DEFAULT_SOFTWARE_ID;
 use crate::{
@@ -1226,6 +1229,218 @@ impl<T: HidTransport> DeviceSession<T> {
             resp.check_error()?;
         }
         Ok(())
+    }
+
+    /// Configures extended per-zone RAM-only LIGHTSYNC lighting (`Wave`, `Starlight`, `Ripple`,
+    /// or basic effects) via `0x8071`/`0x8070`. Fails closed if zone or effect is unadvertised.
+    pub fn set_zone_lighting(&mut self, config: &ZoneLightingConfig) -> Result<(), DomainError> {
+        config.validate()?;
+        self.ensure_writable_session()?;
+        let effect_id = lighting::extended_effect_id_for(config.effect).ok_or_else(|| {
+            DomainError::UnsupportedFeature(
+                "screen-sampler and audio-visualizer require RAM frame streaming via host_engine"
+                    .into(),
+            )
+        })?;
+        let dev_idx = self.transport.device_index();
+        let target_feature = if self.features.index_of(FeatureId::RGB_EFFECTS).is_some() {
+            FeatureId::RGB_EFFECTS
+        } else if self.features.index_of(FeatureId::COLOR_LEDS).is_some() {
+            FeatureId::COLOR_LEDS
+        } else {
+            return Err(DomainError::UnsupportedFeature(
+                "no LIGHTSYNC RGB feature discovered".into(),
+            ));
+        };
+        let idx = self.require_writable_feature_index(target_feature)?;
+        let zones = if let Some(cached) = self.lighting_zones.clone() {
+            cached
+        } else {
+            self.discover_lighting_zones()?
+        };
+        let zone = zones
+            .iter()
+            .find(|z| z.zone_id == config.zone_id)
+            .ok_or_else(|| {
+                DomainError::UnsupportedFeature(format!(
+                    "lighting zone {} not advertised by device",
+                    config.zone_id
+                ))
+            })?;
+        let effect_index = zone.find_effect_index(effect_id).ok_or_else(|| {
+            DomainError::UnsupportedFeature(format!(
+                "lighting effect 0x{effect_id:04X} not advertised for zone {}",
+                config.zone_id
+            ))
+        })?;
+
+        if target_feature == FeatureId::RGB_EFFECTS {
+            let sw_resp =
+                self.exchange_checked(&lighting::encode_set_sw_control_8071(dev_idx, idx)?)?;
+            sw_resp.check_error()?;
+            let req =
+                lighting::encode_set_cluster_lighting_8071(dev_idx, idx, config, effect_index)?;
+            let resp = self.exchange_checked(&req)?;
+            resp.check_error()?;
+        } else {
+            let sw_resp =
+                self.exchange_checked(&lighting::encode_set_sw_control_8070(dev_idx, idx)?)?;
+            sw_resp.check_error()?;
+            let req = lighting::encode_set_zone_lighting_8070(dev_idx, idx, config, effect_index)?;
+            let resp = self.exchange_checked(&req)?;
+            resp.check_error()?;
+        }
+        Ok(())
+    }
+
+    /// Reads optical sensor angle snapping state via `0x2230`.
+    pub fn read_angle_snapping(&mut self) -> Result<bool, DomainError> {
+        let idx = self.require_feature_index(FeatureId::ANGLE_SNAPPING)?;
+        let dev_idx = self.transport.device_index();
+        let resp =
+            self.exchange_checked(&angle_snapping::encode_get_angle_snapping(dev_idx, idx)?)?;
+        angle_snapping::decode_angle_snapping(&resp)
+    }
+
+    /// Writes optical sensor angle snapping via `0x2230` with post-write readback and rollback.
+    pub fn set_angle_snapping(&mut self, enabled: bool) -> Result<(), DomainError> {
+        let idx = self.require_writable_feature_index(FeatureId::ANGLE_SNAPPING)?;
+        let dev_idx = self.transport.device_index();
+        let prev = self.read_angle_snapping()?;
+        let req = angle_snapping::encode_set_angle_snapping(dev_idx, idx, enabled)?;
+        let resp = self.exchange_checked(&req)?;
+        resp.check_error()?;
+        let actual = self.read_angle_snapping()?;
+        if actual != enabled {
+            let rollback = angle_snapping::encode_set_angle_snapping(dev_idx, idx, prev)?;
+            let _ = self.exchange_checked(&rollback);
+            return Err(DomainError::InvalidPacket(format!(
+                "angle snapping readback mismatch: requested {enabled}, read {actual}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reads dual-mode scroll wheel SmartShift state via `0x2111` (preferred) or `0x2110`.
+    pub fn read_smart_shift(&mut self) -> Result<SmartShiftConfig, DomainError> {
+        let dev_idx = self.transport.device_index();
+        if let Some(idx) = self.features.index_of(FeatureId::SMART_SHIFT_ENHANCED) {
+            FeatureSafetyPolicy::require_readable(FeatureId::SMART_SHIFT_ENHANCED)?;
+            let resp =
+                self.exchange_checked(&smart_shift::encode_get_smart_shift_2111(dev_idx, idx)?)?;
+            return Ok(smart_shift::decode_smart_shift_2111(&resp)?.config);
+        }
+        let idx = self.require_feature_index(FeatureId::SMART_SHIFT)?;
+        let resp =
+            self.exchange_checked(&smart_shift::encode_get_smart_shift_2110(dev_idx, idx)?)?;
+        smart_shift::decode_smart_shift_2110(&resp)
+    }
+
+    /// Writes dual-mode scroll wheel SmartShift state via `0x2111` (preferred) or `0x2110`
+    /// with post-write readback verification and rollback on mismatch.
+    pub fn set_smart_shift(&mut self, config: SmartShiftConfig) -> Result<(), DomainError> {
+        config.validate()?;
+        self.ensure_writable_session()?;
+        let dev_idx = self.transport.device_index();
+        if self
+            .features
+            .index_of(FeatureId::SMART_SHIFT_ENHANCED)
+            .is_some()
+        {
+            let idx = self.require_writable_feature_index(FeatureId::SMART_SHIFT_ENHANCED)?;
+            let prev_resp =
+                self.exchange_checked(&smart_shift::encode_get_smart_shift_2111(dev_idx, idx)?)?;
+            let prev = smart_shift::decode_smart_shift_2111(&prev_resp)?;
+            let req =
+                smart_shift::encode_set_smart_shift_2111(dev_idx, idx, config, prev.torque)?;
+            let resp = self.exchange_checked(&req)?;
+            resp.check_error()?;
+            let verify_resp =
+                self.exchange_checked(&smart_shift::encode_get_smart_shift_2111(dev_idx, idx)?)?;
+            let actual = smart_shift::decode_smart_shift_2111(&verify_resp)?.config;
+            if actual != config {
+                if let Ok(rb) = smart_shift::encode_set_smart_shift_2111(
+                    dev_idx,
+                    idx,
+                    prev.config,
+                    prev.torque,
+                ) {
+                    let _ = self.exchange_checked(&rb);
+                }
+                return Err(DomainError::InvalidPacket(
+                    "SmartShift 0x2111 readback mismatch".into(),
+                ));
+            }
+            return Ok(());
+        }
+        if self.features.index_of(FeatureId::SMART_SHIFT).is_some() {
+            let idx = self.require_writable_feature_index(FeatureId::SMART_SHIFT)?;
+            let prev_resp =
+                self.exchange_checked(&smart_shift::encode_get_smart_shift_2110(dev_idx, idx)?)?;
+            let prev = smart_shift::decode_smart_shift_2110(&prev_resp)?;
+            let req = smart_shift::encode_set_smart_shift_2110(dev_idx, idx, config)?;
+            let resp = self.exchange_checked(&req)?;
+            resp.check_error()?;
+            let verify_resp =
+                self.exchange_checked(&smart_shift::encode_get_smart_shift_2110(dev_idx, idx)?)?;
+            let actual = smart_shift::decode_smart_shift_2110(&verify_resp)?;
+            if actual != config {
+                if let Ok(rb) = smart_shift::encode_set_smart_shift_2110(dev_idx, idx, prev) {
+                    let _ = self.exchange_checked(&rb);
+                }
+                return Err(DomainError::InvalidPacket(
+                    "SmartShift 0x2110 readback mismatch".into(),
+                ));
+            }
+            return Ok(());
+        }
+        Err(DomainError::UnsupportedFeature(
+            "no SmartShift feature (0x2110/0x2111) discovered".into(),
+        ))
+    }
+
+    /// Reads the number of programmable G-keys via `0x8010`.
+    pub fn read_gkey_count(&mut self) -> Result<u8, DomainError> {
+        let idx = self.require_feature_index(FeatureId::GKEY)?;
+        let dev_idx = self.transport.device_index();
+        let resp = self.exchange_checked(&gkey::encode_get_gkey_count(dev_idx, idx)?)?;
+        gkey::decode_gkey_count(&resp)
+    }
+
+    /// Enables or disables RAM-only software G-key reporting via `0x8010` fn `2`.
+    pub fn set_gkey_software_mode(&mut self, enabled: bool) -> Result<(), DomainError> {
+        let idx = self.require_writable_feature_index(FeatureId::GKEY)?;
+        let dev_idx = self.transport.device_index();
+        let req = gkey::encode_set_gkey_software_mode(dev_idx, idx, enabled)?;
+        let resp = self.exchange_checked(&req)?;
+        resp.check_error()?;
+        Ok(())
+    }
+
+    /// Reads the number of M-key macro bank buttons via `0x8020`.
+    pub fn read_mkey_count(&mut self) -> Result<u8, DomainError> {
+        let idx = self.require_feature_index(FeatureId::MKEYS)?;
+        let dev_idx = self.transport.device_index();
+        let resp = self.exchange_checked(&gkey::encode_get_mkey_count(dev_idx, idx)?)?;
+        gkey::decode_mkey_count(&resp)
+    }
+
+    /// Updates RAM-only M1/M2/M3 bank LED indicators via `0x8020` fn `2`.
+    pub fn set_mkey_leds(&mut self, bank: MkeyBank) -> Result<(), DomainError> {
+        let idx = self.require_writable_feature_index(FeatureId::MKEYS)?;
+        let dev_idx = self.transport.device_index();
+        let req = gkey::encode_set_mkey_leds(dev_idx, idx, bank)?;
+        let resp = self.exchange_checked(&req)?;
+        resp.check_error()?;
+        Ok(())
+    }
+
+    /// Reads strictly read-only power / gaming surface mode status flags via `0x8090`.
+    pub fn read_mode_status(&mut self) -> Result<ModeStatus, DomainError> {
+        let idx = self.require_feature_index(FeatureId::MODE_STATUS)?;
+        let dev_idx = self.transport.device_index();
+        let resp = self.exchange_checked(&mode_status::encode_get_mode_status(dev_idx, idx)?)?;
+        mode_status::decode_mode_status(&resp)
     }
 
     /// Returns `true` when the discovered feature table exposes `0x8081` (`PerKeyLightingV2`).

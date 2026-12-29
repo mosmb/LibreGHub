@@ -5,17 +5,19 @@ use std::collections::BTreeMap;
 use domain::{
     AutoPowerOffTimeout, BatteryStatus, ButtonAction, ButtonMapping, ChargingState, DeviceInfo,
     DomainError, DpiStage, HeadsetEqConfig, HeadsetEqInfo, LightingConfig, PollingRate, RgbColor,
-    SidetoneLevel,
+    SidetoneLevel, SmartShiftConfig, SmartShiftMode,
 };
 
 use crate::codec::auto_power_off::MIN_AUTO_POWER_OFF_VERSION;
 use crate::codec::device_info::{TRANSPORT_BLE, TRANSPORT_EQUAD, TRANSPORT_USB};
 use crate::codec::device_name::HidppDeviceType;
 use crate::codec::equalizer::EQ_WRITE_PREFIX;
+use crate::codec::gkey::MkeyBank;
 use crate::codec::lighting::{
     LightingEffectInfo, LightingZoneInfo, EFFECT_ID_BREATHING, EFFECT_ID_CYCLE, EFFECT_ID_FIXED,
-    EFFECT_ID_OFF,
+    EFFECT_ID_OFF, EFFECT_ID_RIPPLE, EFFECT_ID_STARLIGHT, EFFECT_ID_WAVE,
 };
+use crate::codec::smart_shift::{wheel_mode_from_wire, wheel_mode_to_wire};
 use crate::codec::onboard_profiles::{
     update_sector_crc, OnboardMode, OnboardProfilesDescription, PROFILE_FORMAT_G900,
     PROFILE_FORMAT_G915,
@@ -130,6 +132,22 @@ pub struct MockDeviceState {
     pub fn_inversion_caps: u8,
     /// Host index echoed by `0x40A3` when queried with `0xFF`.
     pub fn_inversion_host_index: u8,
+    /// Optical sensor angle-snapping toggle (`0x2230`).
+    pub angle_snapping: bool,
+    /// Scroll wheel SmartShift configuration (`0x2110`/`0x2111`).
+    pub smart_shift: SmartShiftConfig,
+    /// Enhanced SmartShift torque value (`0x2111`).
+    pub smart_shift_torque: u8,
+    /// Programmable G-key count (`0x8010`).
+    pub gkey_count: u8,
+    /// Whether G-key software reporting mode is enabled (`0x8010` fn `2`).
+    pub gkey_software_mode: bool,
+    /// M-key macro bank count (`0x8020`).
+    pub mkey_count: u8,
+    /// Active M-key LED bitmask (`0x8020` fn `2`).
+    pub mkey_led_mask: u8,
+    /// Read-only `0x8090` ModeStatus flags.
+    pub mode_status_flags: u16,
     /// Optional forced raw response error code.
     pub inject_protocol_error: Option<u8>,
 }
@@ -179,6 +197,18 @@ fn standard_rgb_zones() -> Vec<LightingZoneInfo> {
         LightingEffectInfo {
             index: 3,
             effect_id: EFFECT_ID_BREATHING,
+        },
+        LightingEffectInfo {
+            index: 4,
+            effect_id: EFFECT_ID_WAVE,
+        },
+        LightingEffectInfo {
+            index: 5,
+            effect_id: EFFECT_ID_STARLIGHT,
+        },
+        LightingEffectInfo {
+            index: 6,
+            effect_id: EFFECT_ID_RIPPLE,
         },
     ];
     vec![
@@ -248,6 +278,9 @@ impl MockTransport {
                 FeatureId::EXTENDED_REPORT_RATE,
                 FeatureId::REPROG_CONTROLS_V4,
                 FeatureId::ONBOARD_PROFILES,
+                FeatureId::ANGLE_SNAPPING,
+                FeatureId::SMART_SHIFT_ENHANCED,
+                FeatureId::MODE_STATUS,
             ],
             feature_versions: BTreeMap::new(),
             battery: Some(BatteryStatus {
@@ -298,6 +331,17 @@ impl MockTransport {
             fn_inversion_default: false,
             fn_inversion_caps: 0,
             fn_inversion_host_index: 0,
+            angle_snapping: false,
+            smart_shift: SmartShiftConfig {
+                mode: SmartShiftMode::Ratchet,
+                auto_disengage_threshold: 10,
+            },
+            smart_shift_torque: 128,
+            gkey_count: 0,
+            gkey_software_mode: false,
+            mkey_count: 0,
+            mkey_led_mask: 0,
+            mode_status_flags: 0x0001,
             inject_protocol_error: None,
         })
     }
@@ -358,6 +402,9 @@ impl MockTransport {
                 FeatureId::PER_KEY_LIGHTING,
                 FeatureId::DISABLE_KEYS_BY_USAGE,
                 FeatureId::FN_INVERSION_MULTI_HOST,
+                FeatureId::GKEY,
+                FeatureId::MKEYS,
+                FeatureId::MODE_STATUS,
             ],
             feature_versions: BTreeMap::new(),
             battery: Some(BatteryStatus {
@@ -404,6 +451,14 @@ impl MockTransport {
             fn_inversion_default: false,
             fn_inversion_caps: 0x01,
             fn_inversion_host_index: 0,
+            angle_snapping: false,
+            smart_shift: SmartShiftConfig::default(),
+            smart_shift_torque: 0,
+            gkey_count: 5,
+            gkey_software_mode: false,
+            mkey_count: 3,
+            mkey_led_mask: MkeyBank::M1.to_led_mask(),
+            mode_status_flags: 0x0001,
             inject_protocol_error: None,
         })
     }
@@ -473,6 +528,14 @@ impl MockTransport {
             fn_inversion_default: false,
             fn_inversion_caps: 0,
             fn_inversion_host_index: 0,
+            angle_snapping: false,
+            smart_shift: SmartShiftConfig::default(),
+            smart_shift_torque: 0,
+            gkey_count: 0,
+            gkey_software_mode: false,
+            mkey_count: 0,
+            mkey_led_mask: 0,
+            mode_status_flags: 0x0000,
             inject_protocol_error: None,
         })
     }
@@ -1137,6 +1200,30 @@ impl MockTransport {
                 self.state.lighting.insert(p[0], p.to_vec());
                 Ok(req.clone())
             }
+            0x02 => {
+                let cluster_id = p[0];
+                let Some(saved) = self.state.lighting.get(&cluster_id) else {
+                    return HidppPacket::new(
+                        ReportId::Long,
+                        self.state.device_index,
+                        req.feature_index(),
+                        0x02,
+                        req.software_id(),
+                        &[cluster_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    );
+                };
+                let mut out = [0u8; 12];
+                let take_len = saved.len().min(12);
+                out[..take_len].copy_from_slice(&saved[..take_len]);
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x02,
+                    req.software_id(),
+                    &out,
+                )
+            }
             0x05 => {
                 if p[1] != 0x03 || p[2] != 0x05 {
                     return self.error_packet(req, 0x02);
@@ -1604,7 +1691,149 @@ impl HidTransport for MockTransport {
             FeatureId::FN_INVERSION
             | FeatureId::NEW_FN_INVERSION
             | FeatureId::FN_INVERSION_MULTI_HOST => self.handle_fn_inversion(feature_id, request),
+            FeatureId::ANGLE_SNAPPING => self.handle_angle_snapping(request),
+            FeatureId::SMART_SHIFT => self.handle_smart_shift_2110(request),
+            FeatureId::SMART_SHIFT_ENHANCED => self.handle_smart_shift_2111(request),
+            FeatureId::GKEY => self.handle_gkey(request),
+            FeatureId::MKEYS => self.handle_mkeys(request),
+            FeatureId::MODE_STATUS => self.handle_mode_status(request),
             _ => self.error_packet(request, 0x09),
+        }
+    }
+}
+
+impl MockTransport {
+    fn handle_angle_snapping(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        match req.function_id() {
+            0x00 => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x00,
+                req.software_id(),
+                &[u8::from(self.state.angle_snapping)],
+            ),
+            0x01 => {
+                let raw = req.payload().first().copied().unwrap_or(0);
+                self.state.angle_snapping = (raw & 0x01) != 0;
+                Ok(req.clone())
+            }
+            _ => self.error_packet(req, 0x07),
+        }
+    }
+
+    fn handle_smart_shift_2110(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        match req.function_id() {
+            0x00 => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x00,
+                req.software_id(),
+                &[
+                    wheel_mode_to_wire(self.state.smart_shift.mode),
+                    self.state.smart_shift.auto_disengage_threshold,
+                    10,
+                ],
+            ),
+            0x01 => {
+                let p = req.payload();
+                let mode = wheel_mode_from_wire(p[0])?;
+                let threshold = p[1];
+                self.state.smart_shift = SmartShiftConfig::new(mode, threshold)?;
+                Ok(req.clone())
+            }
+            _ => self.error_packet(req, 0x07),
+        }
+    }
+
+    fn handle_smart_shift_2111(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        match req.function_id() {
+            0x00 => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x00,
+                req.software_id(),
+                &[0x01, 10, 128],
+            ),
+            0x01 => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x01,
+                req.software_id(),
+                &[
+                    wheel_mode_to_wire(self.state.smart_shift.mode),
+                    self.state.smart_shift.auto_disengage_threshold,
+                    self.state.smart_shift_torque,
+                ],
+            ),
+            0x02 => {
+                let p = req.payload();
+                let mode = wheel_mode_from_wire(p[0])?;
+                let threshold = p[1];
+                let torque = p[2];
+                self.state.smart_shift = SmartShiftConfig::new(mode, threshold)?;
+                self.state.smart_shift_torque = torque;
+                Ok(req.clone())
+            }
+            _ => self.error_packet(req, 0x07),
+        }
+    }
+
+    fn handle_gkey(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        match req.function_id() {
+            0x00 => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x00,
+                req.software_id(),
+                &[self.state.gkey_count],
+            ),
+            0x02 => {
+                let raw = req.payload().first().copied().unwrap_or(0);
+                self.state.gkey_software_mode = (raw & 0x01) != 0;
+                Ok(req.clone())
+            }
+            _ => self.error_packet(req, 0x07),
+        }
+    }
+
+    fn handle_mkeys(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        match req.function_id() {
+            0x00 => HidppPacket::new(
+                ReportId::Long,
+                self.state.device_index,
+                req.feature_index(),
+                0x00,
+                req.software_id(),
+                &[self.state.mkey_count],
+            ),
+            0x02 => {
+                let raw = req.payload().first().copied().unwrap_or(0);
+                self.state.mkey_led_mask = raw & 0x07;
+                Ok(req.clone())
+            }
+            _ => self.error_packet(req, 0x07),
+        }
+    }
+
+    fn handle_mode_status(&self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
+        match req.function_id() {
+            0x00 => {
+                let flags = self.state.mode_status_flags.to_be_bytes();
+                HidppPacket::new(
+                    ReportId::Long,
+                    self.state.device_index,
+                    req.feature_index(),
+                    0x00,
+                    req.software_id(),
+                    &[flags[0], flags[1]],
+                )
+            }
+            _ => self.error_packet(req, 0x07),
         }
     }
 }
