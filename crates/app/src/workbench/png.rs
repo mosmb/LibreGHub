@@ -73,9 +73,14 @@ pub fn encode_png(fb: &FrameBuffer) -> Vec<u8> {
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0xFFFFu16.to_le_bytes());
     } else {
+        enum ScanlinePos {
+            Filter,
+            Pixel(usize),
+        }
+
         let mut remaining_raw = raw_len;
         let mut row = 0usize;
-        let mut col = 0usize; // 0 = filter byte, 1..=row_bytes = pixel byte index + 1
+        let mut pos = ScanlinePos::Filter;
         let h_usize = h as usize;
         let pixels = &fb.pixels;
 
@@ -90,44 +95,54 @@ pub fn encode_png(fb: &FrameBuffer) -> Vec<u8> {
 
             let mut left = block_len;
             while left > 0 && row < h_usize {
-                if col == 0 {
-                    out.push(0);
-                    s2 += s1;
-                    if s2 >= ADLER_MOD {
-                        s2 -= ADLER_MOD;
+                match pos {
+                    ScanlinePos::Filter => {
+                        out.push(0);
+                        s2 += s1;
+                        if s2 >= ADLER_MOD {
+                            s2 -= ADLER_MOD;
+                        }
+                        left -= 1;
+                        pos = if row_bytes == 0 {
+                            row += 1;
+                            ScanlinePos::Filter
+                        } else {
+                            ScanlinePos::Pixel(0)
+                        };
                     }
-                    col = 1;
-                    left -= 1;
-                    continue;
-                }
-                let row_off = col - 1;
-                let avail_in_row = row_bytes - row_off;
-                let take = left.min(avail_in_row);
-                let src_start = row.saturating_mul(row_bytes) + row_off;
-                let src_end = src_start + take;
-                if src_end <= pixels.len() {
-                    let slice = &pixels[src_start..src_end];
-                    out.extend_from_slice(slice);
-                    (s1, s2) = adler32_accumulate(s1, s2, slice);
-                } else {
-                    let valid_end = src_end.min(pixels.len());
-                    if src_start < valid_end {
-                        let slice = &pixels[src_start..valid_end];
-                        out.extend_from_slice(slice);
-                        (s1, s2) = adler32_accumulate(s1, s2, slice);
+                    ScanlinePos::Pixel(row_off) => {
+                        let avail_in_row = row_bytes - row_off;
+                        let take = left.min(avail_in_row);
+                        let src_start = row.saturating_mul(row_bytes) + row_off;
+                        let src_end = src_start + take;
+                        if src_end <= pixels.len() {
+                            let slice = &pixels[src_start..src_end];
+                            out.extend_from_slice(slice);
+                            (s1, s2) = adler32_accumulate(s1, s2, slice);
+                        } else {
+                            let valid_end = src_end.min(pixels.len());
+                            let valid_len = valid_end.saturating_sub(src_start);
+                            if valid_len > 0 {
+                                let slice = &pixels[src_start..valid_end];
+                                out.extend_from_slice(slice);
+                                (s1, s2) = adler32_accumulate(s1, s2, slice);
+                            }
+                            let missing = take - valid_len;
+                            if missing > 0 {
+                                let pad_start = out.len();
+                                out.resize(pad_start + missing, 0);
+                                (s1, s2) = adler32_accumulate(s1, s2, &out[pad_start..]);
+                            }
+                        }
+                        left -= take;
+                        let next_off = row_off + take;
+                        pos = if next_off == row_bytes {
+                            row += 1;
+                            ScanlinePos::Filter
+                        } else {
+                            ScanlinePos::Pixel(next_off)
+                        };
                     }
-                    let missing = src_end.saturating_sub(valid_end);
-                    if missing > 0 {
-                        let pad_start = out.len();
-                        out.resize(pad_start + missing, 0);
-                        (s1, s2) = adler32_accumulate(s1, s2, &out[pad_start..]);
-                    }
-                }
-                col += take;
-                left -= take;
-                if col == scanline_len {
-                    col = 0;
-                    row += 1;
                 }
             }
         }

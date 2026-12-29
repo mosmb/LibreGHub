@@ -277,6 +277,8 @@ impl Canvas {
         let inv_h = 1.0 / rect.h.max(1.0);
         let inner_x0 = (cx - hx).ceil().max(x0 as f32).min(x1 as f32) as i32;
         let inner_x1 = (cx + hx).floor().max(inner_x0 as f32).min(x1 as f32) as i32;
+        let mid_x0 = rect.x.ceil().max(x0 as f32).min(x1 as f32) as i32;
+        let mid_x1 = rect.right().floor().max(mid_x0 as f32).min(x1 as f32) as i32;
 
         for y in y0..y1 {
             let fy = y as f32 + 0.5;
@@ -289,28 +291,25 @@ impl Canvas {
             let dy = (fy - cy).abs();
             let qy = dy - hy;
             if qy <= 0.0 {
-                // Interior vertical band: horizontal middle span is fully covered.
-                let mid_x0 = rect.x.ceil().max(x0 as f32).min(x1 as f32) as i32;
-                let mid_x1 = rect.right().floor().max(mid_x0 as f32).min(x1 as f32) as i32;
+                let row_alpha = coverage_alpha(0.5 - (qy - r), col_a);
                 for x in x0..mid_x0 {
                     let fx = x as f32 + 0.5;
-                    let d = (fx - cx).abs() - hx - r;
+                    let d = ((fx - cx).abs() - hx).max(qy) - r;
                     let alpha = coverage_alpha(0.5 - d, col_a);
                     if alpha > 0 {
                         self.blend_pixel_unchecked(x as usize, y as usize, col, alpha);
                     }
                 }
-                self.fill_span_alpha(y as usize, mid_x0 as usize, mid_x1 as usize, col, col_a);
+                self.fill_span_alpha(y as usize, mid_x0 as usize, mid_x1 as usize, col, row_alpha);
                 for x in mid_x1..x1 {
                     let fx = x as f32 + 0.5;
-                    let d = (fx - cx).abs() - hx - r;
+                    let d = ((fx - cx).abs() - hx).max(qy) - r;
                     let alpha = coverage_alpha(0.5 - d, col_a);
                     if alpha > 0 {
                         self.blend_pixel_unchecked(x as usize, y as usize, col, alpha);
                     }
                 }
             } else {
-                // Top/bottom corner bands: flat span across middle, SDF only at corners.
                 let mid_alpha = coverage_alpha(0.5 - (qy - r), col_a);
                 self.fill_span_alpha(
                     y as usize,
@@ -373,16 +372,23 @@ impl Canvas {
             let fy = y as f32 + 0.5;
             let qy = (fy - cy).abs() - hy;
             if qy <= 0.0 {
+                let row_alpha = coverage_alpha(0.5 - (qy - r), col_a);
                 for x in x0..mid_x0 {
-                    let d = (x as f32 + 0.5 - cx).abs() - hx - r;
+                    let d = ((x as f32 + 0.5 - cx).abs() - hx).max(qy) - r;
                     let alpha = coverage_alpha(0.5 - d, col_a);
                     if alpha > 0 {
                         self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
                     }
                 }
-                self.fill_span_alpha(y as usize, mid_x0 as usize, mid_x1 as usize, color, col_a);
+                self.fill_span_alpha(
+                    y as usize,
+                    mid_x0 as usize,
+                    mid_x1 as usize,
+                    color,
+                    row_alpha,
+                );
                 for x in mid_x1..x1 {
-                    let d = (x as f32 + 0.5 - cx).abs() - hx - r;
+                    let d = ((x as f32 + 0.5 - cx).abs() - hx).max(qy) - r;
                     let alpha = coverage_alpha(0.5 - d, col_a);
                     if alpha > 0 {
                         self.blend_pixel_unchecked(x as usize, y as usize, color, alpha);
@@ -446,16 +452,27 @@ impl Canvas {
         let hx = ((rect.w - thickness) * 0.5 - inner_r).max(0.0);
         let hy = ((rect.h - thickness) * 0.5 - inner_r).max(0.0);
         let col_a = u32::from(color.a);
-        let skip_pad = half_t + 1.0;
-        let hole_x0 = (rect.x + skip_pad).ceil() as i32;
-        let hole_x1 = (rect.right() - skip_pad).floor() as i32;
-        let hole_y0 = (rect.y + skip_pad).ceil() as i32;
-        let hole_y1 = (rect.bottom() - skip_pad).floor() as i32;
+        let side_pad = thickness + 1.0;
+        let corner_pad = r.max(thickness) + 1.0;
+        let side_x0 = (rect.x + side_pad).ceil() as i32;
+        let side_x1 = (rect.right() - side_pad).floor() as i32;
+        let corner_x0 = (rect.x + corner_pad).ceil() as i32;
+        let corner_x1 = (rect.right() - corner_pad).floor() as i32;
+        let outer_y0 = (rect.y + side_pad).ceil() as i32;
+        let outer_y1 = (rect.bottom() - side_pad).floor() as i32;
+        let mid_y0 = (rect.y + corner_pad).ceil() as i32;
+        let mid_y1 = (rect.bottom() - corner_pad).floor() as i32;
 
         for y in y0..y1 {
             let fy = y as f32 + 0.5;
-            let skip_mid = y >= hole_y0 && y <= hole_y1 && hole_x0 < hole_x1;
-            if skip_mid {
+            let hole = if y >= mid_y0 && y <= mid_y1 && side_x0 < side_x1 {
+                Some((side_x0, side_x1))
+            } else if y >= outer_y0 && y <= outer_y1 && corner_x0 < corner_x1 {
+                Some((corner_x0, corner_x1))
+            } else {
+                None
+            };
+            if let Some((hole_x0, hole_x1)) = hole {
                 let left_end = hole_x0.clamp(x0, x1);
                 let right_start = hole_x1.clamp(left_end, x1);
                 for x in x0..left_end {
@@ -1161,7 +1178,13 @@ mod tests {
         let bg = ShellColor::rgb(10, 15, 25);
         let fg = ShellColor::rgba(56, 189, 248, 220);
         let cases = [
-            (ShellRect::new(4.2, 4.3, 56.0, 44.0), 12.0, 1.5, 68u32, 56u32),
+            (
+                ShellRect::new(4.2, 4.3, 56.0, 44.0),
+                12.0,
+                1.5,
+                68u32,
+                56u32,
+            ),
             (ShellRect::new(4.5, 4.5, 80.0, 40.0), 20.0, 2.0, 92, 52),
             (ShellRect::new(6.0, 6.0, 40.0, 32.0), 0.0, 4.0, 56, 48),
         ];

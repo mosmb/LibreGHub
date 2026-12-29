@@ -1018,6 +1018,7 @@ impl CachedDibSurface {
         if mem_dc == 0 {
             return None;
         }
+        let mem_dc = MemDcGuard(mem_dc);
         let bmi = BitmapInfo {
             bmi_header: BitmapInfoHeader {
                 bi_size: size_of::<BitmapInfoHeader>() as Dword,
@@ -1034,16 +1035,16 @@ impl CachedDibSurface {
         let mut bits_ptr: *mut c_void = null_mut();
         // SAFETY: `bmi` describes a 32-bit top-down RGB DIB matching `bits_ptr`.
         let dib = unsafe { CreateDIBSection(paint_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, 0, 0) };
-        if dib == 0 || bits_ptr.is_null() {
-            // SAFETY: deletes the mem DC created above since DIB creation failed.
-            unsafe {
-                DeleteDC(mem_dc);
-            }
+        if dib == 0 {
+            return None;
+        }
+        let dib = GdiObjGuard(dib);
+        if bits_ptr.is_null() {
             return None;
         }
         Some(Self {
-            mem_dc: MemDcGuard(mem_dc),
-            dib: GdiObjGuard(dib),
+            mem_dc,
+            dib,
             bits_ptr,
             width,
             height,
@@ -1618,6 +1619,40 @@ fn paint_frame(hwnd: Hwnd, state: &ShellState<'_>, kind: WindowKind) {
     }
 }
 
+fn blit_to_surface(
+    paint_dc: Hdc,
+    surf: &CachedDibSurface,
+    frame: &RenderedFrame,
+    font_cache: &RefCell<FontCache>,
+) {
+    let _bmp_select = SelectObjGuard::select(surf.mem_dc.0, surf.dib.0);
+    let byte_len = (surf.width as usize) * (surf.height as usize) * 4;
+    // SAFETY: CreateDIBSection allocated `width * height * 4` bytes writable until `dib` is deleted.
+    let dst = unsafe { std::slice::from_raw_parts_mut(surf.bits_ptr.cast::<u8>(), byte_len) };
+    frame.framebuffer.copy_to_bgra(dst);
+    // SAFETY: `surf.mem_dc.0` is a live memory DC owned by `CachedDibSurface`.
+    unsafe {
+        SetBkMode(surf.mem_dc.0, TRANSPARENT);
+    }
+    for cmd in &frame.texts {
+        draw_text_cmd(surf.mem_dc.0, cmd, font_cache);
+    }
+    // SAFETY: `paint_dc` and `surf.mem_dc.0` are valid and hold identically sized surfaces.
+    unsafe {
+        BitBlt(
+            paint_dc,
+            0,
+            0,
+            surf.width,
+            surf.height,
+            surf.mem_dc.0,
+            0,
+            0,
+            SRCCOPY,
+        );
+    }
+}
+
 fn blit_frame_with_cleartype(
     paint_dc: Hdc,
     frame: &RenderedFrame,
@@ -1639,49 +1674,14 @@ fn blit_frame_with_cleartype(
                 *slot = CachedDibSurface::create(paint_dc, w, h);
             }
             if let Some(surf) = slot.as_ref() {
-                let _bmp_select = SelectObjGuard::select(surf.mem_dc.0, surf.dib.0);
-                let byte_len = (w as usize) * (h as usize) * 4;
-                // SAFETY: CreateDIBSection allocated `w * h * 4` bytes writable until `dib` is deleted.
-                let dst =
-                    unsafe { std::slice::from_raw_parts_mut(surf.bits_ptr.cast::<u8>(), byte_len) };
-                frame.framebuffer.copy_to_bgra(dst);
-                // SAFETY: `surf.mem_dc.0` is a live memory DC owned by `CachedDibSurface`.
-                unsafe {
-                    SetBkMode(surf.mem_dc.0, TRANSPARENT);
-                }
-                for cmd in &frame.texts {
-                    draw_text_cmd(surf.mem_dc.0, cmd, font_cache);
-                }
-                // SAFETY: `paint_dc` and `surf.mem_dc.0` are valid and hold identically sized surfaces.
-                unsafe {
-                    BitBlt(paint_dc, 0, 0, w, h, surf.mem_dc.0, 0, 0, SRCCOPY);
-                }
+                blit_to_surface(paint_dc, surf, frame, font_cache);
                 return;
             }
         }
     }
 
-    let Some(surf) = CachedDibSurface::create(paint_dc, w, h) else {
-        return;
-    };
-    let _bmp_select = SelectObjGuard::select(surf.mem_dc.0, surf.dib.0);
-    let byte_len = (w as usize) * (h as usize) * 4;
-    // SAFETY: CreateDIBSection allocated `w * h * 4` bytes writable until `dib` is deleted.
-    let dst = unsafe { std::slice::from_raw_parts_mut(surf.bits_ptr.cast::<u8>(), byte_len) };
-    frame.framebuffer.copy_to_bgra(dst);
-
-    // SAFETY: `surf.mem_dc.0` is a live memory DC owned by `surf`.
-    unsafe {
-        SetBkMode(surf.mem_dc.0, TRANSPARENT);
-    }
-
-    for cmd in &frame.texts {
-        draw_text_cmd(surf.mem_dc.0, cmd, font_cache);
-    }
-
-    // SAFETY: `paint_dc` and `surf.mem_dc.0` are valid and hold identically sized surfaces.
-    unsafe {
-        BitBlt(paint_dc, 0, 0, w, h, surf.mem_dc.0, 0, 0, SRCCOPY);
+    if let Some(surf) = CachedDibSurface::create(paint_dc, w, h) {
+        blit_to_surface(paint_dc, &surf, frame, font_cache);
     }
 }
 
