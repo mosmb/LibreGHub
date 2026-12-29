@@ -5,18 +5,25 @@ use data::{
     AudioBridgeTarget as DataBridgeTarget,
 };
 use domain::{
-    estimate_battery_hours, AcousticDspPreset, AppProfileRule, CustomPerKeyTheme, DpiStage,
-    HeadsetEqConfig, HeadsetEqInfo, HeadsetEqPreset, ImportedHeadsetEq, ImportedPerKeyLayout,
-    KeyLedColor, LightingConfig, LightingEffect, MacroPlaybackMode, MacroStep, PollingRate,
-    RgbColor, SmartShiftConfig, SoftwareMacro, SoftwareProfile,
+    estimate_battery_hours, AcousticDspPreset, AppProfileRule, AssignmentBinding,
+    CustomPerKeyTheme, DeviceKind, DomainError, DpiStage, FullImportReport, HeadsetEqConfig,
+    HeadsetEqInfo, HeadsetEqPreset, ImportedHeadsetEq, ImportedPerKeyLayout, KeyLedColor,
+    LightingConfig, LightingEffect, MacroPlaybackMode, MacroStep, PollingRate, RgbColor,
+    SmartShiftConfig, SoftwareMacro, SoftwareProfile,
+};
+use hidpp::{
+    codec::{gkey::MkeyBank, onboard_profiles::OnboardMode},
+    FeatureId,
 };
 use ui::{
-    AudioBridgeTarget, BannerSeverity, BatteryBadgeView, ExpandedImportModalState,
-    FullPayloadRuleEditorState, ImportAssetCategory, OperatingMode, SafetyBanner,
+    AudioBridgeTarget, BannerSeverity, BatteryBadgeView, CommitBarState, ExpandedImportModalState,
+    FullPayloadRuleEditorState, ImportAssetCategory, KeyboardMBank, OperatingMode, SafetyBanner,
 };
 use win32_shell::{ShellAction, ShellRect};
 
-use crate::workbench::controller::{ActiveDrag, ManagedDevice, WorkbenchController};
+use crate::workbench::controller::{
+    format_utc_hhmm, now_epoch_secs, ActiveDrag, ManagedDevice, WorkbenchController,
+};
 use crate::workbench::layout::{ButtonActionPreset, HitTarget, TKL_KEYS};
 
 /// Builds the single-location top-bar [`BatteryBadgeView`] with hours-remaining formatting.
@@ -76,8 +83,11 @@ impl WorkbenchController {
         self.full_import_report = Some(full);
     }
 
-    /// Parses a G HUB `settings.db` or JSON export into both legacy and expanded 5-category modals.
-    pub fn load_expanded_import_path(&mut self, path: &std::path::Path) {
+    /// Parses a G HUB `settings.db` or JSON export into the expanded 5-category modal state.
+    pub fn load_expanded_import_path(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<FullImportReport, DomainError> {
         let ro = self.has_any_read_only();
         let ro_reason = self
             .devices
@@ -89,69 +99,158 @@ impl WorkbenchController {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
         let res = if is_json {
             std::fs::read_to_string(path)
-                .map_err(|e| domain::DomainError::Storage(format!("read {}: {e}", path.display())))
+                .map_err(|e| DomainError::Storage(format!("read {}: {e}", path.display())))
                 .and_then(|raw| import_settings_json_full(&raw))
         } else {
             import_settings_db_full(path)
         };
-        if let Ok(full) = res {
-            self.expanded_import_modal = Some(ExpandedImportModalState::from_full_report(
-                &full, ro, ro_reason,
-            ));
-            self.full_import_report = Some(full);
-        } else {
-            self.expanded_import_modal = None;
-            self.full_import_report = None;
+        match res {
+            Ok(full) => {
+                self.expanded_import_modal = Some(ExpandedImportModalState::from_full_report(
+                    &full, ro, ro_reason,
+                ));
+                self.full_import_report = Some(full.clone());
+                Ok(full)
+            }
+            Err(err) => {
+                self.expanded_import_modal = None;
+                self.full_import_report = None;
+                Err(err)
+            }
         }
     }
 
     /// Executes the expanded 5-category import modal into local Software Profiles (0 flash writes).
     pub fn execute_expanded_import(&mut self) -> usize {
-        let Some(modal) = self.expanded_import_modal.as_ref() else {
+        let Some(modal_items) = self
+            .expanded_import_modal
+            .as_ref()
+            .filter(|m| m.can_import())
+            .map(|m| (m.selected_count(), m.items.clone()))
+        else {
             return 0;
         };
-        if !modal.can_import() {
-            return 0;
-        }
-        let selected_count = modal.selected_count();
+        let (selected_count, items) = modal_items;
         let mut profiles_imported = 0usize;
         if let Some(full) = self.full_import_report.clone() {
-            for item in &modal.items {
+            let mut cat_offsets = [0usize; 5];
+            for item in &items {
+                let offset_slot = match item.category {
+                    ImportAssetCategory::Profiles => &mut cat_offsets[0],
+                    ImportAssetCategory::Macros => &mut cat_offsets[1],
+                    ImportAssetCategory::PerKeyRgb => &mut cat_offsets[2],
+                    ImportAssetCategory::HeadsetEq => &mut cat_offsets[3],
+                    ImportAssetCategory::AppRules => &mut cat_offsets[4],
+                    ImportAssetCategory::All => continue,
+                };
+                let local_idx = *offset_slot;
+                *offset_slot += 1;
                 if !item.selected {
                     continue;
                 }
-                if item.category == ImportAssetCategory::Profiles {
-                    if let Some(src) = full.report.profiles.get(item.index) {
-                        if let Some(dev) = self
-                            .devices
-                            .iter_mut()
-                            .find(|d| d.summary.id == src.device_id)
-                        {
-                            let new_id = dev.parity.next_profile_id("imported");
-                            if let Ok(mut sp) =
-                                SoftwareProfile::new(&new_id, &src.device_id, &src.profile.name)
+                match item.category {
+                    ImportAssetCategory::Profiles => {
+                        if let Some(src) = full.report.profiles.get(local_idx) {
+                            if let Some(dev) = self
+                                .devices
+                                .iter_mut()
+                                .find(|d| d.summary.id == src.device_id)
                             {
-                                sp.dpi = src.profile.dpi.clone();
-                                sp.polling_rate = src.profile.polling_rate;
-                                dev.parity.software_profiles.push(sp);
-                                let _ = dev
-                                    .parity
-                                    .profile_bar
-                                    .create_profile(&new_id, &src.profile.name);
-                                profiles_imported += 1;
+                                let new_id = dev.parity.next_profile_id("imported");
+                                if let Ok(mut sp) =
+                                    SoftwareProfile::new(&new_id, &src.device_id, &src.profile.name)
+                                {
+                                    sp.dpi = src.profile.dpi.clone();
+                                    sp.polling_rate = src.profile.polling_rate;
+                                    sp.primary_assignments = src
+                                        .profile
+                                        .button_mappings
+                                        .iter()
+                                        .filter_map(|bm| {
+                                            AssignmentBinding::new(
+                                                bm.control_id,
+                                                domain::AssignmentAction::from_button_action(
+                                                    &bm.action,
+                                                ),
+                                            )
+                                            .ok()
+                                        })
+                                        .collect();
+                                    dev.parity.software_profiles.push(sp);
+                                    let _ = dev
+                                        .parity
+                                        .profile_bar
+                                        .create_profile(&new_id, &src.profile.name);
+                                    profiles_imported += 1;
+                                }
                             }
                         }
                     }
-                }
-            }
-            for rule in full.auto_switch_rules {
-                if !self
-                    .auto_switch_config
-                    .rules
-                    .iter()
-                    .any(|r| r.id == rule.id)
-                {
-                    let _ = self.auto_switch_config.upsert_rule(rule);
+                    ImportAssetCategory::Macros => {
+                        if let Some(mac) = full.macros.get(local_idx) {
+                            if let Some(dev) = self.active_device_mut() {
+                                if let Some(sp) = dev.parity.active_software_profile_mut() {
+                                    if let Some(existing) =
+                                        sp.software_macros.iter_mut().find(|m| m.id == mac.id)
+                                    {
+                                        *existing = mac.clone();
+                                    } else {
+                                        sp.software_macros.push(mac.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ImportAssetCategory::PerKeyRgb => {
+                        if let Some(layout) = full.per_key_layouts.get(local_idx) {
+                            let _ = self.upsert_custom_per_key_theme(layout.theme.clone());
+                        }
+                    }
+                    ImportAssetCategory::HeadsetEq => {
+                        if let Some(eq_item) = full.headset_eqs.get(local_idx) {
+                            let target_idx = eq_item
+                                .device_id
+                                .as_deref()
+                                .and_then(|hint| {
+                                    let lower = hint.to_ascii_lowercase();
+                                    self.devices.iter().position(|d| {
+                                        d.summary.id.eq_ignore_ascii_case(hint)
+                                            || d.summary.name.to_ascii_lowercase().contains(&lower)
+                                    })
+                                })
+                                .or_else(|| {
+                                    self.devices
+                                        .iter()
+                                        .position(|d| d.summary.kind == DeviceKind::Headset)
+                                })
+                                .or_else(|| {
+                                    self.selected_device_id.as_deref().and_then(|id| {
+                                        self.devices.iter().position(|d| d.summary.id == id)
+                                    })
+                                });
+                            if let Some(idx) = target_idx {
+                                let dev = &mut self.devices[idx];
+                                if let Some(eq) = eq_item.eq.clone() {
+                                    dev.panel.hydrate_headset_eq(eq.clone());
+                                    if let Some(sp) = dev.parity.active_software_profile_mut() {
+                                        sp.headset_eq = Some(eq);
+                                    }
+                                }
+                                if let Some(dsp) = eq_item.acoustic_dsp.clone() {
+                                    dev.parity.mic_dsp.preset = dsp.clone();
+                                    if let Some(sp) = dev.parity.active_software_profile_mut() {
+                                        sp.acoustic_dsp = Some(dsp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ImportAssetCategory::AppRules => {
+                        if let Some(rule) = full.auto_switch_rules.get(local_idx) {
+                            let _ = self.upsert_auto_switch_rule(rule.clone());
+                        }
+                    }
+                    ImportAssetCategory::All => {}
                 }
             }
         }
@@ -217,9 +316,21 @@ impl WorkbenchController {
         let Some(dev) = self.active_device_mut() else {
             return;
         };
-        dev.parity
-            .set_layer_binding(control_id, preset.to_assignment_action());
-        if dev.parity.assignment_layer == ui::AssignmentLayer::Primary
+        let action = preset.to_assignment_action();
+        dev.parity.set_layer_binding(control_id, action.clone());
+        let layer = dev.parity.assignment_layer;
+        if let Some(sp) = dev.parity.active_software_profile_mut() {
+            let list = match layer {
+                ui::AssignmentLayer::Primary => &mut sp.primary_assignments,
+                ui::AssignmentLayer::GShift => &mut sp.gshift_assignments,
+            };
+            if let Some(existing) = list.iter_mut().find(|b| b.control_id == control_id) {
+                existing.action = action;
+            } else if let Ok(binding) = AssignmentBinding::new(control_id, action) {
+                list.push(binding);
+            }
+        }
+        if layer == ui::AssignmentLayer::Primary
             && dev.parity.profile_bar.operating_mode == OperatingMode::Onboard
         {
             let _ = dev.panel.set_button_mapping(domain::ButtonMapping {
@@ -244,9 +355,11 @@ impl WorkbenchController {
                     if dev.parity.profile_bar.select_profile(&id).is_ok() {
                         if let Some(sp) = dev.parity.active_software_profile().cloned() {
                             if let Some(dpi) = sp.dpi {
+                                let max_dpi =
+                                    dev.parity.dpi_editor.as_ref().map_or(32_000, |e| e.max_dpi);
                                 dev.parity.dpi_editor = ui::DpiStageEditorState::new(
                                     dpi.clone(),
-                                    32_000,
+                                    max_dpi,
                                     sp.dpi_shift_stage,
                                 )
                                 .ok();
@@ -314,37 +427,116 @@ impl WorkbenchController {
                 ShellAction::Redraw
             }
             HitTarget::SetOperatingMode(mode) => {
+                let theme = self.theme;
                 if let Some(dev) = self.active_device_mut() {
-                    let _ = dev.parity.profile_bar.set_operating_mode(mode);
-                    dev.parity.macro_builder.host_mode = mode == OperatingMode::Host;
+                    if dev.parity.profile_bar.set_operating_mode(mode).is_ok() {
+                        dev.parity.macro_builder.host_mode = mode == OperatingMode::Host;
+                        if !dev.panel.is_read_only
+                            && dev.backend_has_feature(FeatureId::ONBOARD_PROFILES)
+                        {
+                            let hw_mode = match mode {
+                                OperatingMode::Host => OnboardMode::Host,
+                                OperatingMode::Onboard => OnboardMode::Onboard,
+                            };
+                            match dev.backend_set_onboard_mode(hw_mode) {
+                                Ok(()) => dev.panel.safety_banner = None,
+                                Err(err) => {
+                                    dev.panel.safety_banner = Some(SafetyBanner {
+                                        severity: BannerSeverity::Error,
+                                        title: "Operating mode switch failed".to_string(),
+                                        detail: err.to_string(),
+                                        accent_color: theme.colors.danger,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
                 ShellAction::Redraw
             }
             HitTarget::SyncProfileToOnboard => {
-                let Some(dev_info) = self.active_device().and_then(|dev| {
-                    if !dev.parity.profile_bar.can_sync_to_onboard() {
-                        return None;
-                    }
-                    let name = dev
-                        .parity
-                        .profile_bar
-                        .active_profile()
-                        .map(|p| p.name.clone())?;
-                    let slot = dev.panel.active_slot + 1;
-                    Some((name, slot))
-                }) else {
+                let theme = self.theme;
+                let Some((profile_name, active_slot, onboard_res, editor_dpi)) =
+                    self.active_device().and_then(|dev| {
+                        if !dev.parity.profile_bar.can_sync_to_onboard() || dev.panel.is_read_only {
+                            return None;
+                        }
+                        let sp = dev.parity.active_software_profile()?;
+                        let slot = dev.panel.active_slot;
+                        let editor_dpi = dev.parity.dpi_editor.as_ref().map(|e| e.config.clone());
+                        let mut merged = sp.clone();
+                        if let Some(dpi) = editor_dpi.clone() {
+                            merged.dpi = Some(dpi);
+                        }
+                        if merged.primary_assignments.is_empty()
+                            && !dev.parity.primary_bindings.is_empty()
+                        {
+                            merged.primary_assignments = dev.parity.primary_bindings.clone();
+                        }
+                        Some((
+                            sp.name.clone(),
+                            slot,
+                            merged.to_onboard_profile(slot),
+                            editor_dpi,
+                        ))
+                    })
+                else {
                     return ShellAction::Redraw;
                 };
+                let onboard = match onboard_res {
+                    Ok(profile) => profile,
+                    Err(err) => {
+                        if let Some(dev) = self.active_device_mut() {
+                            dev.panel.safety_banner = Some(SafetyBanner {
+                                severity: BannerSeverity::Error,
+                                title: "Onboard sync failed".to_string(),
+                                detail: err.to_string(),
+                                accent_color: theme.colors.danger,
+                            });
+                        }
+                        return ShellAction::Redraw;
+                    }
+                };
+                let slot_one_based = active_slot + 1;
                 if let Some(dev) = self.active_device_mut() {
-                    let hhmm = "14:32";
-                    dev.parity
-                        .profile_bar
-                        .record_sync_success(&dev_info.0, dev_info.1, hhmm);
+                    if let Some(slot_entry) =
+                        dev.panel.slots.iter_mut().find(|s| s.slot == active_slot)
+                    {
+                        slot_entry.name = profile_name.clone();
+                    }
+                    if let Some(dpi) = onboard.dpi.clone().or(editor_dpi) {
+                        let _ = dev.panel.set_dpi(dpi);
+                    }
+                    if let Some(rate) = onboard.polling_rate {
+                        let _ = dev.panel.set_polling_rate(rate);
+                    }
+                    if !onboard.lighting.is_empty() {
+                        let _ = dev.panel.set_lighting(onboard.lighting.clone());
+                    }
+                    for mapping in onboard.button_mappings {
+                        let _ = dev.panel.set_button_mapping(mapping);
+                    }
+                    if dev.panel.supports_onboard_profiles
+                        && !dev.panel.is_read_only
+                        && !dev.panel.is_dirty
+                    {
+                        dev.panel.is_dirty = true;
+                        dev.panel.commit_bar = CommitBarState::Dirty;
+                    }
                 }
-                self.show_toast(format!(
-                    "Synced \"{}\" to Onboard Slot {} · Verified backup saved",
-                    dev_info.0, dev_info.1
-                ));
+                if self.commit_active_onboard_checked().is_ok() {
+                    let hhmm = format_utc_hhmm(now_epoch_secs());
+                    if let Some(dev) = self.active_device_mut() {
+                        dev.parity.profile_bar.record_sync_success(
+                            &profile_name,
+                            slot_one_based,
+                            &hhmm,
+                        );
+                    }
+                    self.show_toast(format!(
+                        "Synced \"{profile_name}\" to Onboard Slot {slot_one_based} · Verified backup saved"
+                    ));
+                }
                 ShellAction::Redraw
             }
             HitTarget::AddDpiStage => {
@@ -354,7 +546,11 @@ impl WorkbenchController {
                             .current_stage()
                             .map_or(1600, |s| (s.x.saturating_add(400)).min(ed.max_dpi));
                         if ed.add_stage(next_dpi).is_ok() {
-                            let _ = dev.panel.set_dpi(ed.config.clone());
+                            let updated = ed.config.clone();
+                            if let Some(sp) = dev.parity.active_software_profile_mut() {
+                                sp.dpi = Some(updated.clone());
+                            }
+                            let _ = dev.panel.set_dpi(updated);
                         }
                     }
                 }
@@ -364,7 +560,13 @@ impl WorkbenchController {
                 if let Some(dev) = self.active_device_mut() {
                     if let Some(ed) = dev.parity.dpi_editor.as_mut() {
                         if ed.remove_selected_stage().is_ok() {
-                            let _ = dev.panel.set_dpi(ed.config.clone());
+                            let updated = ed.config.clone();
+                            let shift = ed.dpi_shift_stage;
+                            if let Some(sp) = dev.parity.active_software_profile_mut() {
+                                sp.dpi = Some(updated.clone());
+                                sp.dpi_shift_stage = shift;
+                            }
+                            let _ = dev.panel.set_dpi(updated);
                         }
                     }
                 }
@@ -381,20 +583,73 @@ impl WorkbenchController {
             HitTarget::MarkDpiShiftStage => {
                 if let Some(dev) = self.active_device_mut() {
                     if let Some(ed) = dev.parity.dpi_editor.as_mut() {
-                        let _ = ed.mark_dpi_shift_stage(ed.selected_stage);
+                        if ed.mark_dpi_shift_stage(ed.selected_stage).is_ok() {
+                            let shift = ed.dpi_shift_stage;
+                            if let Some(sp) = dev.parity.active_software_profile_mut() {
+                                sp.dpi_shift_stage = shift;
+                            }
+                        }
                     }
                 }
                 ShellAction::Redraw
             }
             HitTarget::ToggleAngleSnapping => {
+                let theme = self.theme;
                 if let Some(dev) = self.active_device_mut() {
-                    let _ = dev.parity.advanced_sensor.toggle_angle_snapping();
+                    if let Ok(enabled) = dev.parity.advanced_sensor.toggle_angle_snapping() {
+                        if let Some(sp) = dev.parity.active_software_profile_mut() {
+                            sp.angle_snapping = Some(enabled);
+                        }
+                        if !dev.panel.is_read_only
+                            && dev.backend_has_feature(FeatureId::ANGLE_SNAPPING)
+                        {
+                            match dev.backend_set_angle_snapping(enabled) {
+                                Ok(()) => dev.panel.safety_banner = None,
+                                Err(err) => {
+                                    dev.panel.safety_banner = Some(SafetyBanner {
+                                        severity: BannerSeverity::Error,
+                                        title: "Angle snapping update failed".to_string(),
+                                        detail: err.to_string(),
+                                        accent_color: theme.colors.danger,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
                 ShellAction::Redraw
             }
             HitTarget::SelectSmartShiftMode(mode) => {
+                let theme = self.theme;
                 if let Some(dev) = self.active_device_mut() {
-                    let _ = dev.parity.advanced_sensor.set_smart_shift_mode(mode);
+                    if dev
+                        .parity
+                        .advanced_sensor
+                        .set_smart_shift_mode(mode)
+                        .is_ok()
+                    {
+                        if let Some(cfg) = dev.parity.advanced_sensor.smart_shift {
+                            if let Some(sp) = dev.parity.active_software_profile_mut() {
+                                sp.smart_shift = Some(cfg);
+                            }
+                            if !dev.panel.is_read_only
+                                && (dev.backend_has_feature(FeatureId::SMART_SHIFT_ENHANCED)
+                                    || dev.backend_has_feature(FeatureId::SMART_SHIFT))
+                            {
+                                match dev.backend_set_smart_shift(cfg) {
+                                    Ok(()) => dev.panel.safety_banner = None,
+                                    Err(err) => {
+                                        dev.panel.safety_banner = Some(SafetyBanner {
+                                            severity: BannerSeverity::Error,
+                                            title: "SmartShift update failed".to_string(),
+                                            detail: err.to_string(),
+                                            accent_color: theme.colors.danger,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 ShellAction::Redraw
             }
@@ -503,8 +758,29 @@ impl WorkbenchController {
                 ShellAction::Redraw
             }
             HitTarget::SelectKeyboardMBank(bank) => {
+                let theme = self.theme;
                 if let Some(dev) = self.active_device_mut() {
-                    let _ = dev.parity.keyboard.set_m_bank(bank);
+                    if dev.parity.keyboard.set_m_bank(bank).is_ok()
+                        && !dev.panel.is_read_only
+                        && dev.backend_has_feature(FeatureId::MKEYS)
+                    {
+                        let hw_bank = match bank {
+                            KeyboardMBank::M1 => MkeyBank::M1,
+                            KeyboardMBank::M2 => MkeyBank::M2,
+                            KeyboardMBank::M3 => MkeyBank::M3,
+                        };
+                        match dev.backend_set_mkey_leds(hw_bank) {
+                            Ok(()) => dev.panel.safety_banner = None,
+                            Err(err) => {
+                                dev.panel.safety_banner = Some(SafetyBanner {
+                                    severity: BannerSeverity::Error,
+                                    title: "Macro bank LED update failed".to_string(),
+                                    detail: err.to_string(),
+                                    accent_color: theme.colors.danger,
+                                });
+                            }
+                        }
+                    }
                 }
                 ShellAction::Redraw
             }
@@ -736,6 +1012,7 @@ impl WorkbenchController {
 
     /// Updates SmartShift or Mic DSP slider state from a horizontal drag ratio (`0.0..=1.0`).
     pub(crate) fn apply_parity_drag(&mut self, drag: ActiveDrag, ratio: f32) -> bool {
+        let theme = self.theme;
         let r = ratio.clamp(0.0, 1.0);
         let Some(dev) = self.active_device_mut() else {
             return false;
@@ -745,7 +1022,40 @@ impl WorkbenchController {
                 let min = f32::from(SmartShiftConfig::MIN_THRESHOLD);
                 let max = f32::from(SmartShiftConfig::MAX_THRESHOLD);
                 let val = (min + r * (max - min)).round() as u8;
-                let _ = dev.parity.advanced_sensor.set_smart_shift_threshold(val);
+                let prev = dev
+                    .parity
+                    .advanced_sensor
+                    .smart_shift
+                    .map(|c| c.auto_disengage_threshold);
+                if dev
+                    .parity
+                    .advanced_sensor
+                    .set_smart_shift_threshold(val)
+                    .is_ok()
+                {
+                    if let Some(cfg) = dev.parity.advanced_sensor.smart_shift {
+                        if let Some(sp) = dev.parity.active_software_profile_mut() {
+                            sp.smart_shift = Some(cfg);
+                        }
+                        if prev != Some(val)
+                            && !dev.panel.is_read_only
+                            && (dev.backend_has_feature(FeatureId::SMART_SHIFT_ENHANCED)
+                                || dev.backend_has_feature(FeatureId::SMART_SHIFT))
+                        {
+                            match dev.backend_set_smart_shift(cfg) {
+                                Ok(()) => dev.panel.safety_banner = None,
+                                Err(err) => {
+                                    dev.panel.safety_banner = Some(SafetyBanner {
+                                        severity: BannerSeverity::Error,
+                                        title: "SmartShift threshold update failed".to_string(),
+                                        detail: err.to_string(),
+                                        accent_color: theme.colors.danger,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
                 true
             }
             ActiveDrag::MicDspGain { .. } => {

@@ -328,7 +328,7 @@ Physical USB hardware latencies (`--live`) have not been benchmarked yet.
 macOS and Linux ([`scripts/bench.sh`](scripts/bench.sh)):
 
 ```sh
-./scripts/bench.sh --bin-dir <dir-with-v0.6.0-binaries> --runs 10 --idle-secs 2 --markdown
+./scripts/bench.sh --bin-dir <dir-with-v1.0.0-binaries> --runs 10 --idle-secs 2 --markdown
 ./scripts/bench.sh --bin-dir target/release --runs 10 --idle-secs 2 --json
 ./scripts/bench.sh --bin-dir target/release --live --runs 5
 ```

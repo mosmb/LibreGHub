@@ -257,7 +257,11 @@ fn dpi_slider_drag_supports_25600_dpi_and_numeric_readouts_disable_ellipsis() {
         .and_then(|dpi| dpi.current())
         .map(|s| s.x)
         .expect("active dpi stage");
-    assert_eq!(active_dpi, 25_600);
+    let expected_max_dpi = controller
+        .active_device()
+        .and_then(|d| d.parity.dpi_editor.as_ref())
+        .map_or(25_600, |ed| ed.max_dpi);
+    assert_eq!(active_dpi, expected_max_dpi);
 }
 
 #[test]
@@ -3816,4 +3820,780 @@ fn v1_parity_zero_brick_guard_locks_onboard_but_keeps_host_mode_writable() {
     assert!(hits
         .iter()
         .any(|r| r.target == app::workbench::HitTarget::AddDpiStage && r.enabled));
+}
+
+#[test]
+fn v1_sync_profile_to_onboard_writes_real_backup_and_fails_closed_on_read_only() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct SharedBackupStore {
+        entries: Arc<Mutex<Vec<domain::ProfileBackup>>>,
+        fail_with: Option<String>,
+    }
+
+    impl domain::OnboardBackupStore for SharedBackupStore {
+        fn save_backup(
+            &mut self,
+            backup: &domain::ProfileBackup,
+        ) -> Result<(), domain::DomainError> {
+            if let Some(msg) = &self.fail_with {
+                return Err(domain::DomainError::Storage(msg.clone()));
+            }
+            self.entries.lock().unwrap().push(backup.clone());
+            Ok(())
+        }
+
+        fn list_backups(
+            &self,
+            device_id: &str,
+        ) -> Result<Vec<domain::ProfileBackup>, domain::DomainError> {
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|b| b.device_id == device_id)
+                .cloned()
+                .collect())
+        }
+
+        fn latest_backup(
+            &self,
+            device_id: &str,
+            slot: u8,
+        ) -> Result<Option<domain::ProfileBackup>, domain::DomainError> {
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|b| b.device_id == device_id && b.slot == slot)
+                .cloned())
+        }
+    }
+
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let click_sync = |ctrl: &mut WorkbenchController| {
+        let (_, hits) = app::workbench::renderer::render_main_window(ctrl, 1280, 800, metrics);
+        let rect = hits
+            .iter()
+            .find(|r| r.target == app::workbench::HitTarget::SyncProfileToOnboard)
+            .expect("SyncProfileToOnboard hit region")
+            .rect;
+        let _ = ctrl.render_main(1280, 800, metrics);
+        let _ = ctrl.handle_event(ShellEvent::PointerDown {
+            window: WindowKind::Main,
+            x: rect.x + rect.w * 0.5,
+            y: rect.y + rect.h * 0.5,
+        });
+    };
+
+    let entries = Arc::new(Mutex::new(Vec::new()));
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.set_backup_store(Box::new(SharedBackupStore {
+        entries: Arc::clone(&entries),
+        fail_with: None,
+    }));
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    if let Some(dev) = ctrl.active_device_mut() {
+        dev.parity.profile_bar.last_backup_time_label = None;
+        let new_dpi = DpiConfig::new(0, vec![DpiStage::symmetric(0, 2400).unwrap()]).unwrap();
+        dev.parity.dpi_editor =
+            Some(ui::DpiStageEditorState::new(new_dpi.clone(), 32_000, None).unwrap());
+        let sp = dev.parity.active_software_profile_mut().unwrap();
+        sp.dpi = Some(new_dpi);
+        sp.polling_rate = Some(PollingRate::Hz2000);
+    }
+    ctrl.clear_mock_recorded_requests("g-pro-x-lightspeed");
+
+    let before_min = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 60;
+    click_sync(&mut ctrl);
+    let after_min = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 60;
+
+    assert!(
+        !entries.lock().unwrap().is_empty(),
+        "writable SyncProfileToOnboard must persist a real backup"
+    );
+    let tx_after_sync = ctrl
+        .mock_recorded_requests("g-pro-x-lightspeed")
+        .unwrap()
+        .len();
+    assert!(
+        tx_after_sync > 0,
+        "writable SyncProfileToOnboard must emit hardware HID++ packets"
+    );
+    let active = ctrl.active_device().unwrap();
+    assert!(!active.panel.is_dirty);
+    assert_eq!(
+        active.panel.dpi.as_ref().unwrap().current().unwrap().x,
+        2400
+    );
+    assert_eq!(active.panel.polling_rate, Some(PollingRate::Hz2000));
+    let hhmm = active
+        .parity
+        .profile_bar
+        .last_backup_time_label
+        .as_deref()
+        .expect("real UTC HH:MM recorded on sync");
+    let valid_times: Vec<String> = (before_min..=after_min)
+        .map(|m| {
+            let day_m = m % 1440;
+            format!("{:02}:{:02}", day_m / 60, day_m % 60)
+        })
+        .collect();
+    assert!(
+        valid_times.iter().any(|t| t == hhmm),
+        "expected live UTC HH:MM in {valid_times:?}, got {hhmm}"
+    );
+    assert!(ctrl
+        .saved_toast
+        .as_deref()
+        .is_some_and(|t| t.contains("Synced") && t.contains("Verified backup saved")));
+
+    let fail_entries = Arc::new(Mutex::new(Vec::new()));
+    let mut fail_ctrl = WorkbenchController::new_mock();
+    fail_ctrl.set_backup_store(Box::new(SharedBackupStore {
+        entries: Arc::clone(&fail_entries),
+        fail_with: Some("disk full".to_string()),
+    }));
+    fail_ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    if let Some(dev) = fail_ctrl.active_device_mut() {
+        dev.parity.profile_bar.last_backup_time_label = None;
+        let new_dpi = DpiConfig::new(0, vec![DpiStage::symmetric(0, 1200).unwrap()]).unwrap();
+        dev.parity.dpi_editor =
+            Some(ui::DpiStageEditorState::new(new_dpi.clone(), 32_000, None).unwrap());
+        dev.parity.active_software_profile_mut().unwrap().dpi = Some(new_dpi);
+    }
+    fail_ctrl.saved_toast = None;
+    click_sync(&mut fail_ctrl);
+
+    let failed_dev = fail_ctrl.active_device().unwrap();
+    assert!(
+        failed_dev.panel.is_dirty,
+        "unsaved edits must remain intact on failure"
+    );
+    assert!(
+        failed_dev
+            .parity
+            .profile_bar
+            .last_backup_time_label
+            .is_none(),
+        "record_sync_success must not run when backup fails"
+    );
+    assert!(failed_dev
+        .panel
+        .safety_banner
+        .as_ref()
+        .is_some_and(|b| b.detail.contains("disk full")));
+    assert!(fail_ctrl.saved_toast.is_none());
+
+    let ro_entries = Arc::new(Mutex::new(Vec::new()));
+    let mut ro_ctrl = WorkbenchController::new_mock();
+    ro_ctrl.set_backup_store(Box::new(SharedBackupStore {
+        entries: Arc::clone(&ro_entries),
+        fail_with: None,
+    }));
+    ro_ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    ro_ctrl.lock_active_read_only("format 4 flash read-only");
+    ro_ctrl.clear_mock_recorded_requests("g-pro-x-lightspeed");
+    click_sync(&mut ro_ctrl);
+
+    assert_eq!(ro_entries.lock().unwrap().len(), 0);
+    assert_eq!(
+        ro_ctrl
+            .mock_recorded_requests("g-pro-x-lightspeed")
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn v1_dpi_and_dpi_y_slider_drags_sync_editor_panel_and_profile_with_max_dpi() {
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let click = |c: &mut WorkbenchController, pred: &dyn Fn(&app::workbench::HitTarget) -> bool| {
+        let (_, hits) = app::workbench::renderer::render_main_window(c, 1280, 1100, metrics);
+        let rect = hits
+            .iter()
+            .find(|r| pred(&r.target))
+            .expect("target hit region")
+            .rect;
+        let _ = c.render_main(1280, 1100, metrics);
+        let _ = c.handle_event(ShellEvent::PointerDown {
+            window: WindowKind::Main,
+            x: rect.x + rect.w * 0.5,
+            y: rect.y + rect.h * 0.5,
+        });
+    };
+
+    let (_, hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 900, metrics);
+    let dpi_track = hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::DpiSlider { track } => Some(track),
+            _ => None,
+        })
+        .expect("DpiSlider track");
+    let _ = ctrl.render_main(1280, 900, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: dpi_track.x + dpi_track.w * 0.5,
+        y: dpi_track.y + dpi_track.h * 0.5,
+    });
+    let _ = ctrl.handle_event(ShellEvent::PointerMove {
+        window: WindowKind::Main,
+        x: dpi_track.x + dpi_track.w,
+        y: dpi_track.y + dpi_track.h * 0.5,
+    });
+    let _ = ctrl.handle_event(ShellEvent::PointerUp {
+        window: WindowKind::Main,
+        x: dpi_track.x + dpi_track.w,
+        y: dpi_track.y + dpi_track.h * 0.5,
+    });
+
+    let dev = ctrl.active_device().unwrap();
+    let max_dpi = dev.parity.dpi_editor.as_ref().unwrap().max_dpi;
+    assert_eq!(max_dpi, 32_000);
+    assert_eq!(
+        dev.parity
+            .dpi_editor
+            .as_ref()
+            .unwrap()
+            .current_stage()
+            .unwrap()
+            .x,
+        32_000
+    );
+    assert_eq!(dev.panel.dpi.as_ref().unwrap().current().unwrap().x, 32_000);
+    assert_eq!(
+        dev.parity
+            .active_software_profile()
+            .unwrap()
+            .dpi
+            .as_ref()
+            .unwrap()
+            .current()
+            .unwrap()
+            .x,
+        32_000
+    );
+
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::ToggleAdvancedSensor)
+    });
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::ToggleLinkXy)
+    });
+    let (_, hits_y) = app::workbench::renderer::render_main_window(&ctrl, 1280, 1100, metrics);
+    let dpi_y_track = hits_y
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::DpiYSlider { track } => Some(track),
+            _ => None,
+        })
+        .expect("DpiYSlider track");
+    let _ = ctrl.render_main(1280, 1100, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: dpi_y_track.x + dpi_y_track.w * 0.25,
+        y: dpi_y_track.y + dpi_y_track.h * 0.5,
+    });
+    let _ = ctrl.handle_event(ShellEvent::PointerMove {
+        window: WindowKind::Main,
+        x: dpi_y_track.x + dpi_y_track.w * 0.5,
+        y: dpi_y_track.y + dpi_y_track.h * 0.5,
+    });
+    let _ = ctrl.handle_event(ShellEvent::PointerUp {
+        window: WindowKind::Main,
+        x: dpi_y_track.x + dpi_y_track.w * 0.5,
+        y: dpi_y_track.y + dpi_y_track.h * 0.5,
+    });
+
+    let dev = ctrl.active_device().unwrap();
+    let ed_stage = dev
+        .parity
+        .dpi_editor
+        .as_ref()
+        .unwrap()
+        .current_stage()
+        .unwrap();
+    let panel_stage = dev.panel.dpi.as_ref().unwrap().current().unwrap();
+    assert_eq!(ed_stage.x, 32_000);
+    assert_eq!(ed_stage.y, panel_stage.y);
+    assert!(
+        ed_stage.y > 10_000 && ed_stage.y < 20_000,
+        "expected mid-range Y DPI near 16000, got {}",
+        ed_stage.y
+    );
+    assert_eq!(
+        dev.parity
+            .active_software_profile()
+            .unwrap()
+            .dpi
+            .as_ref()
+            .unwrap()
+            .current()
+            .unwrap()
+            .y,
+        ed_stage.y
+    );
+}
+
+#[test]
+fn v1_load_import_path_populates_expanded_5_category_modal_and_handles_errors() {
+    let json = r##"{
+      "applications": [
+        { "applicationId": "app-cs2", "name": "Counter-Strike 2", "applicationPath": "C:\\Games\\cs2.exe" },
+        { "applicationId": "app-val", "name": "Valorant", "applicationPath": "C:\\Games\\valorant.exe" }
+      ],
+      "profiles": [
+        {
+          "id": "p-cs2",
+          "name": "CS2 Competitive",
+          "applicationId": "app-cs2",
+          "deviceModel": "G PRO X LIGHTSPEED",
+          "dpi": 800,
+          "reportRate": 1000
+        },
+        {
+          "id": "p-val",
+          "name": "Valorant Precision",
+          "applicationId": "app-val",
+          "deviceModel": "G PRO X LIGHTSPEED",
+          "dpi": 400,
+          "reportRate": 1000
+        }
+      ],
+      "macros": [
+        { "id": "m-seq", "name": "Jump Throw", "type": "SEQUENCE", "sequence": { "press": [{ "keycode": 44 }], "hold": [], "release": [{ "keycode": 44 }] } }
+      ],
+      "keyLighting": [
+        {
+          "id": "rgb-wasd",
+          "name": "Imported WASD Mint",
+          "deviceModel": "G915 X LIGHTSPEED TKL",
+          "keys": [
+            { "keyCode": 26, "color": "#56E6A5" },
+            { "keyCode": 4, "color": "#56E6A5" },
+            { "keyCode": 22, "color": "#56E6A5" },
+            { "keyCode": 7, "color": "#56E6A5" }
+          ]
+        }
+      ],
+      "equalizer": [
+        {
+          "id": "eq-fps",
+          "name": "Imported FPS EQ",
+          "deviceModel": "G PRO X HEADSET",
+          "gains": [2, 1, 0, 4, 3],
+          "frequencies": [125, 250, 1000, 4000, 8000]
+        }
+      ],
+      "acoustic": [
+        {
+          "id": "ac-broadcaster",
+          "name": "Imported Broadcaster DSP",
+          "deviceModel": "G PRO X HEADSET",
+          "micGainDb": 5,
+          "highPassHz": 90,
+          "noiseGateDb": -40,
+          "compressorRatio": 4,
+          "deEsserLevel": 35
+        }
+      ]
+    }"##;
+
+    let temp_dir = std::env::temp_dir().join("libreghub-v1-live-import-test");
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+    let json_path = temp_dir.join("settings.json");
+    fs::write(&json_path, json).unwrap();
+
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.expanded_import_modal = None;
+    ctrl.full_import_report = None;
+    ctrl.load_import_path(&json_path);
+
+    let modal = ctrl
+        .expanded_import_modal
+        .as_ref()
+        .expect("load_import_path must populate expanded 5-category modal");
+    assert_eq!(modal.profile_count, 2);
+    assert_eq!(modal.macro_count, 1);
+    assert_eq!(modal.per_key_rgb_count, 1);
+    assert_eq!(modal.headset_eq_count, 2);
+    assert_eq!(modal.app_rule_count, 2);
+
+    let bad_path = temp_dir.join("does-not-exist.json");
+    ctrl.load_import_path(&bad_path);
+    assert!(ctrl.expanded_import_modal.is_none());
+    assert!(ctrl.full_import_report.is_none());
+    assert!(matches!(
+        ctrl.import_modal.as_ref().map(|m| &m.phase),
+        Some(ui::ImportModalPhase::Error { .. })
+    ));
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn v1_execute_expanded_import_imports_all_selected_categories_and_skips_unchecked_rules() {
+    let json = r##"{
+      "applications": [
+        { "applicationId": "app-cs2", "name": "Counter-Strike 2", "applicationPath": "C:\\Games\\cs2.exe" },
+        { "applicationId": "app-val", "name": "Valorant", "applicationPath": "C:\\Games\\valorant.exe" }
+      ],
+      "profiles": [
+        {
+          "id": "p-cs2",
+          "name": "CS2 Imported Profile",
+          "applicationId": "app-cs2",
+          "deviceModel": "G PRO X LIGHTSPEED",
+          "dpi": 800,
+          "reportRate": 1000
+        },
+        {
+          "id": "p-val",
+          "name": "Valorant Imported Profile",
+          "applicationId": "app-val",
+          "deviceModel": "G PRO X LIGHTSPEED",
+          "dpi": 400,
+          "reportRate": 1000
+        }
+      ],
+      "macros": [
+        { "id": "m-toggle", "name": "Auto Sprint", "type": "TOGGLE", "steps": [{ "keycode": 225 }] }
+      ],
+      "keyLighting": [
+        {
+          "id": "rgb-wasd",
+          "name": "Imported WASD Mint",
+          "deviceModel": "G915 X LIGHTSPEED TKL",
+          "keys": [
+            { "keyCode": 26, "color": "#56E6A5" },
+            { "keyCode": 4, "color": "#56E6A5" },
+            { "keyCode": 22, "color": "#56E6A5" },
+            { "keyCode": 7, "color": "#56E6A5" }
+          ]
+        }
+      ],
+      "equalizer": [
+        {
+          "id": "eq-fps",
+          "name": "Imported FPS EQ",
+          "deviceModel": "G PRO X HEADSET",
+          "gains": [3, 2, 0, 5, 4],
+          "frequencies": [125, 250, 1000, 4000, 8000]
+        }
+      ],
+      "acoustic": [
+        {
+          "id": "ac-broadcaster",
+          "name": "Imported Broadcaster DSP",
+          "deviceModel": "G PRO X HEADSET",
+          "micGainDb": 6,
+          "highPassHz": 100,
+          "noiseGateDb": -38,
+          "compressorRatio": 5,
+          "deEsserLevel": 40
+        }
+      ]
+    }"##;
+
+    let temp_dir = std::env::temp_dir().join("libreghub-v1-exec-import-test");
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+    let json_path = temp_dir.join("settings.json");
+    fs::write(&json_path, json).unwrap();
+
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.auto_switch_config.rules.clear();
+    let start_profiles = ctrl.devices[0].parity.software_profiles.len();
+    ctrl.load_import_path(&json_path);
+
+    let unchecked_rule_idx = ctrl
+        .expanded_import_modal
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter(|i| i.category == ui::ImportAssetCategory::AppRules)
+        .nth(1)
+        .expect("second app rule row")
+        .index;
+    ctrl.expanded_import_modal
+        .as_mut()
+        .unwrap()
+        .toggle_item(unchecked_rule_idx)
+        .expect("toggle second app rule");
+
+    let imported = ctrl.execute_expanded_import();
+    assert!(imported > 0);
+
+    assert_eq!(
+        ctrl.devices[0].parity.software_profiles.len(),
+        start_profiles + 2
+    );
+    assert!(ctrl.devices[0]
+        .parity
+        .active_software_profile()
+        .unwrap()
+        .software_macros
+        .iter()
+        .any(|m| m.id == "m-toggle"));
+    let kb = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.kind == DeviceKind::Keyboard)
+        .unwrap();
+    assert!(kb
+        .panel
+        .custom_themes
+        .iter()
+        .any(|t| t.name() == "Imported WASD Mint"));
+    let hs = ctrl
+        .devices
+        .iter()
+        .find(|d| d.summary.kind == DeviceKind::Headset)
+        .unwrap();
+    assert_eq!(
+        hs.panel.headset_eq.as_ref().unwrap().gains_db,
+        vec![3, 2, 0, 5, 4]
+    );
+    assert_eq!(hs.parity.mic_dsp.preset.mic_gain_db, 6);
+    assert_eq!(hs.parity.mic_dsp.preset.high_pass_hz, 100);
+    assert!(ctrl
+        .auto_switch_config
+        .rules
+        .iter()
+        .any(|r| r.process_name == "cs2.exe"));
+    assert!(
+        !ctrl
+            .auto_switch_config
+            .rules
+            .iter()
+            .any(|r| r.process_name == "valorant.exe"),
+        "unchecked app rule must NOT be imported"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn v1_live_session_hydration_and_hidpp_writes_for_angle_snapping_smart_shift_mkeys_and_mode() {
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.devices.clear();
+    ctrl.selected_device_id = None;
+
+    let mouse_session = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
+    let kb_session = DeviceSession::new(MockTransport::g915_x_lightspeed_tkl());
+
+    ctrl.add_hydrated_mock_session(mouse_session);
+    ctrl.add_hydrated_mock_session(kb_session);
+    assert_eq!(ctrl.devices.len(), 2);
+
+    let mouse_id = ctrl.devices[0].summary.id.clone();
+    let kb_id = ctrl.devices[1].summary.id.clone();
+
+    assert!(
+        ctrl.devices[0]
+            .parity
+            .advanced_sensor
+            .angle_snapping
+            .is_some(),
+        "hydrated mouse must probe ANGLE_SNAPPING"
+    );
+    assert!(
+        ctrl.devices[0].parity.advanced_sensor.smart_shift.is_some(),
+        "hydrated mouse must probe SMART_SHIFT / SMART_SHIFT_ENHANCED"
+    );
+    assert!(
+        ctrl.devices[1].parity.keyboard.supports_m_keys,
+        "hydrated keyboard must probe MKEYS"
+    );
+
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let click = |c: &mut WorkbenchController, pred: &dyn Fn(&app::workbench::HitTarget) -> bool| {
+        let (_, hits) = app::workbench::renderer::render_main_window(c, 1280, 1200, metrics);
+        let rect = hits
+            .iter()
+            .find(|r| pred(&r.target))
+            .expect("target hit region")
+            .rect;
+        let _ = c.render_main(1280, 1200, metrics);
+        let _ = c.handle_event(ShellEvent::PointerDown {
+            window: WindowKind::Main,
+            x: rect.x + rect.w * 0.5,
+            y: rect.y + rect.h * 0.5,
+        });
+    };
+
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: mouse_id.clone(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::ToggleAdvancedSensor)
+    });
+    ctrl.clear_mock_recorded_requests(&mouse_id);
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::ToggleAngleSnapping)
+    });
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SelectSmartShiftMode(domain::SmartShiftMode::FreeSpin)
+        )
+    });
+    let (_, ss_hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 1200, metrics);
+    let ss_track = ss_hits
+        .iter()
+        .find_map(|r| match r.target {
+            app::workbench::HitTarget::SmartShiftThresholdSlider { track } => Some(track),
+            _ => None,
+        })
+        .expect("SmartShiftThresholdSlider track");
+    let _ = ctrl.render_main(1280, 1200, metrics);
+    let _ = ctrl.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: ss_track.x + ss_track.w * 0.2,
+        y: ss_track.y + ss_track.h * 0.5,
+    });
+    let _ = ctrl.handle_event(ShellEvent::PointerMove {
+        window: WindowKind::Main,
+        x: ss_track.x + ss_track.w * 0.8,
+        y: ss_track.y + ss_track.h * 0.5,
+    });
+    let _ = ctrl.handle_event(ShellEvent::PointerUp {
+        window: WindowKind::Main,
+        x: ss_track.x + ss_track.w * 0.8,
+        y: ss_track.y + ss_track.h * 0.5,
+    });
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SetOperatingMode(ui::OperatingMode::Onboard)
+        )
+    });
+    let mouse_tx = ctrl.mock_recorded_requests(&mouse_id).unwrap();
+    assert!(
+        mouse_tx.len() >= 4,
+        "expected writable mouse HID++ packets for Angle Snapping, SmartShift, and Operating Mode, got {}",
+        mouse_tx.len()
+    );
+
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: kb_id.clone(),
+        tab: ui::StudioTab::KeyboardKeys,
+    });
+    ctrl.clear_mock_recorded_requests(&kb_id);
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SelectKeyboardMBank(ui::KeyboardMBank::M2)
+        )
+    });
+    let kb_tx = ctrl.mock_recorded_requests(&kb_id).unwrap();
+    assert!(
+        kb_tx
+            .iter()
+            .any(|p| p.function_id() == 0x02 && p.payload().first() == Some(&0x02)),
+        "expected MKEYS bank M2 LED packet on writable keyboard, got {kb_tx:?}"
+    );
+
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: mouse_id.clone(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    ctrl.lock_active_read_only("read-only test");
+    ctrl.clear_mock_recorded_requests(&mouse_id);
+    let prev_snap = ctrl
+        .active_device()
+        .unwrap()
+        .parity
+        .advanced_sensor
+        .angle_snapping;
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::ToggleAngleSnapping)
+    });
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SelectSmartShiftMode(domain::SmartShiftMode::Ratchet)
+        )
+    });
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SetOperatingMode(ui::OperatingMode::Onboard)
+        )
+    });
+    assert_eq!(
+        ctrl.mock_recorded_requests(&mouse_id).unwrap().len(),
+        0,
+        "read-only mouse must emit 0 TX"
+    );
+    assert_ne!(
+        ctrl.active_device()
+            .unwrap()
+            .parity
+            .advanced_sensor
+            .angle_snapping,
+        prev_snap,
+        "Host Mode local profile edits must remain writable on read-only devices"
+    );
+
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: kb_id.clone(),
+        tab: ui::StudioTab::KeyboardKeys,
+    });
+    ctrl.lock_active_read_only("read-only test");
+    ctrl.clear_mock_recorded_requests(&kb_id);
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SelectKeyboardMBank(ui::KeyboardMBank::M3)
+        )
+    });
+    assert_eq!(
+        ctrl.mock_recorded_requests(&kb_id).unwrap().len(),
+        0,
+        "read-only keyboard must emit 0 TX"
+    );
 }
