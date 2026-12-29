@@ -565,7 +565,11 @@ pub fn decode_memory_read_chunk(packet: &HidppPacket) -> Result<[u8; 16], Domain
     Ok(chunk)
 }
 
-/// Encodes `memoryAddrWrite` (`0x8100` fn `6`).
+/// First ROM sector index (`0x0100`); all sectors at or above this index are immutable.
+pub const FIRST_ROM_SECTOR: u16 = 0x0100;
+
+/// Encodes `memoryAddrWrite` (`0x8100` fn `6`), hard-blocking directory sector `0` and ROM
+/// sectors (`>= 0x0100`) at the wire-encoding boundary.
 pub fn encode_memory_addr_write(
     device_index: u8,
     feature_index: u8,
@@ -573,6 +577,16 @@ pub fn encode_memory_addr_write(
     offset: u16,
     count: u16,
 ) -> Result<HidppPacket, DomainError> {
+    if sector == 0 {
+        return Err(DomainError::ReadOnlyMode {
+            reason: "refusing to write onboard directory sector 0x0000".into(),
+        });
+    }
+    if sector >= FIRST_ROM_SECTOR {
+        return Err(DomainError::ReadOnlyMode {
+            reason: format!("refusing to write read-only onboard ROM sector 0x{sector:04X}"),
+        });
+    }
     let s = sector.to_be_bytes();
     let o = offset.to_be_bytes();
     let c = count.to_be_bytes();
@@ -668,7 +682,7 @@ pub fn decode_profile_sector(
     desc: OnboardProfilesDescription,
     raw: &[u8],
 ) -> OnboardProfile {
-    let mut profile = OnboardProfile::new(slot, format!("Onboard Slot {}", slot + 1));
+    let mut profile = OnboardProfile::new(slot, format!("Onboard Slot {}", u16::from(slot) + 1));
     if !desc.is_writable_format() || raw.len() < 15 || !verify_sector_crc(raw) {
         return profile;
     }

@@ -747,7 +747,7 @@ impl<T: HidTransport> DeviceSession<T> {
         backup_store.save_backup(&backup)?;
 
         let patched = onboard_profiles::patch_profile_sector(desc, &existing_raw, profile)?;
-        self.write_onboard_sector_bytes(idx, sector, &patched)?;
+        self.write_onboard_sector_verified(idx, sector, &existing_raw, &patched, false)?;
 
         if let Some(rate) = high_speed_rate {
             self.set_polling_rate(rate)?;
@@ -798,8 +798,85 @@ impl<T: HidTransport> DeviceSession<T> {
             raw_payload_hex: onboard_profiles::to_lower_hex(&existing_raw),
         };
         backup_store.save_backup(&backup)?;
-        self.write_onboard_sector_bytes(idx, sector, &encoded)?;
+        self.write_onboard_sector_verified(idx, sector, &existing_raw, &encoded, true)?;
         Ok(backup)
+    }
+
+    fn write_onboard_sector_verified(
+        &mut self,
+        idx: u8,
+        sector: u16,
+        existing_raw: &[u8],
+        target: &[u8],
+        allow_erased_existing: bool,
+    ) -> Result<(), DomainError> {
+        let sector_size = u16::try_from(target.len())
+            .map_err(|_| DomainError::Validation("onboard sector length exceeds u16".into()))?;
+        if let Err(write_err) = self.write_onboard_sector_bytes(idx, sector, target) {
+            match self.read_onboard_sector(sector, sector_size) {
+                Ok(after) if after == existing_raw => {}
+                Ok(_) => {
+                    self.latch_read_only(format!(
+                        "onboard sector 0x{sector:04X} contents changed after aborted write"
+                    ));
+                }
+                Err(read_err) => {
+                    self.latch_read_only(format!(
+                        "onboard sector 0x{sector:04X} readback failed after aborted write: {read_err}"
+                    ));
+                }
+            }
+            return Err(write_err);
+        }
+
+        let readback = match self.read_onboard_sector(sector, sector_size) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.latch_read_only(format!(
+                    "onboard sector 0x{sector:04X} readback failed after write: {err}"
+                ));
+                return Err(DomainError::Transport(format!(
+                    "post-write readback failed on onboard sector 0x{sector:04X}: {err}"
+                )));
+            }
+        };
+        if readback == target && onboard_profiles::verify_sector_crc(&readback) {
+            return Ok(());
+        }
+
+        if let Err(rollback_err) = self.write_onboard_sector_bytes(idx, sector, existing_raw) {
+            self.latch_read_only(format!(
+                "onboard sector 0x{sector:04X} rollback write failed: {rollback_err}"
+            ));
+            return Err(DomainError::Transport(format!(
+                "post-write readback mismatch on onboard sector 0x{sector:04X} and rollback write failed: {rollback_err}"
+            )));
+        }
+
+        let rollback_readback = match self.read_onboard_sector(sector, sector_size) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.latch_read_only(format!(
+                    "onboard sector 0x{sector:04X} rollback readback failed: {err}"
+                ));
+                return Err(DomainError::Transport(format!(
+                    "post-write readback mismatch on onboard sector 0x{sector:04X} and rollback readback failed: {err}"
+                )));
+            }
+        };
+        let rollback_crc_ok = onboard_profiles::verify_sector_crc(&rollback_readback)
+            || (allow_erased_existing && onboard_macros::is_erased_sector(&rollback_readback));
+        if rollback_readback != existing_raw || !rollback_crc_ok {
+            self.latch_read_only(format!(
+                "onboard sector 0x{sector:04X} rollback verification failed"
+            ));
+            return Err(DomainError::Transport(format!(
+                "post-write readback mismatch on onboard sector 0x{sector:04X}; rollback verification failed, session locked read-only"
+            )));
+        }
+        Err(DomainError::Transport(format!(
+            "post-write readback mismatch on onboard sector 0x{sector:04X}; rolled back and verified original sector"
+        )))
     }
 
     fn write_onboard_sector_bytes(
@@ -808,29 +885,36 @@ impl<T: HidTransport> DeviceSession<T> {
         sector: u16,
         bytes: &[u8],
     ) -> Result<(), DomainError> {
+        let count = u16::try_from(bytes.len())
+            .map_err(|_| DomainError::Validation("onboard sector length exceeds u16".into()))?;
         let dev_idx = self.transport.device_index();
-        let addr_resp = self.exchange_checked(&onboard_profiles::encode_memory_addr_write(
-            dev_idx,
-            idx,
-            sector,
-            0x0000,
-            bytes.len() as u16,
-        )?)?;
+        let addr_req = onboard_profiles::encode_memory_addr_write(dev_idx, idx, sector, 0, count)?;
+        let addr_resp = self.exchange_non_idempotent_checked(&addr_req)?;
         addr_resp.check_error()?;
 
         for chunk_slice in bytes.chunks(ONBOARD_READ_CHUNK) {
             let mut chunk = [0u8; ONBOARD_READ_CHUNK];
             chunk[..chunk_slice.len()].copy_from_slice(chunk_slice);
-            let write_resp = self.exchange_checked(&onboard_profiles::encode_memory_write(
-                dev_idx, idx, &chunk,
-            )?)?;
-            write_resp.check_error()?;
+            let write_req = onboard_profiles::encode_memory_write(dev_idx, idx, &chunk)?;
+            let write_res = self
+                .exchange_non_idempotent_checked(&write_req)
+                .and_then(|resp| resp.check_error());
+            if let Err(err) = write_res {
+                self.abort_onboard_write_best_effort(dev_idx, idx);
+                return Err(err);
+            }
         }
 
-        let end_resp =
-            self.exchange_checked(&onboard_profiles::encode_memory_write_end(dev_idx, idx)?)?;
+        let end_req = onboard_profiles::encode_memory_write_end(dev_idx, idx)?;
+        let end_resp = self.exchange_non_idempotent_checked(&end_req)?;
         end_resp.check_error()?;
         Ok(())
+    }
+
+    fn abort_onboard_write_best_effort(&mut self, dev_idx: u8, idx: u8) {
+        if let Ok(end_req) = onboard_profiles::encode_memory_write_end(dev_idx, idx) {
+            let _ = self.exchange_non_idempotent_checked(&end_req);
+        }
     }
 
     /// Remaps or diverts a single programmable control via `0x1B04`.
@@ -1344,11 +1428,7 @@ impl<T: HidTransport> DeviceSession<T> {
     }
 
     fn require_feature_index(&self, feature_id: FeatureId) -> Result<u8, DomainError> {
-        if !FeatureSafetyPolicy::is_readable(feature_id) {
-            return Err(DomainError::ReadOnlyMode {
-                reason: format!("feature {feature_id} is not allow-listed"),
-            });
-        }
+        FeatureSafetyPolicy::require_readable(feature_id)?;
         self.features
             .index_of(feature_id)
             .ok_or_else(|| DomainError::UnsupportedFeature(format!("feature {feature_id} absent")))
@@ -1376,18 +1456,38 @@ impl<T: HidTransport> DeviceSession<T> {
             ));
             return Err(err);
         }
+        let entry = self.features.get(feature_id).ok_or_else(|| {
+            DomainError::UnsupportedFeature(format!("feature {feature_id} not discovered"))
+        })?;
+        if entry.is_write_blocked() {
+            let reason = format!(
+                "blocked write to feature {feature_id} with forbidden flags 0x{:02X}",
+                entry.flags
+            );
+            self.latch_read_only(reason.clone());
+            return Err(DomainError::ReadOnlyMode { reason });
+        }
         if feature_id == FeatureId::ADC_MEASUREMENT {
             return Ok(self.require_auto_power_off_entry()?.index);
         }
-        self.features.index_of(feature_id).ok_or_else(|| {
-            DomainError::UnsupportedFeature(format!("feature {feature_id} not discovered"))
-        })
+        Ok(entry.index)
     }
 
     fn exchange_checked(&mut self, request: &HidppPacket) -> Result<HidppPacket, DomainError> {
         let wire = request.to_bytes();
         let validated_req = HidppPacket::from_bytes(&wire)?;
         let response = self.transport.exchange(&validated_req)?;
+        let resp_wire = response.to_bytes();
+        HidppPacket::from_bytes(&resp_wire)
+    }
+
+    fn exchange_non_idempotent_checked(
+        &mut self,
+        request: &HidppPacket,
+    ) -> Result<HidppPacket, DomainError> {
+        let wire = request.to_bytes();
+        let validated_req = HidppPacket::from_bytes(&wire)?;
+        let response = self.transport.exchange_non_idempotent(&validated_req)?;
         let resp_wire = response.to_bytes();
         HidppPacket::from_bytes(&resp_wire)
     }

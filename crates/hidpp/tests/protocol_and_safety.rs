@@ -325,9 +325,10 @@ fn safety_onboard_write_reads_and_backs_up_before_emitting_write_frame() {
     assert_eq!(store.list_backups("g-pro-x-lightspeed").unwrap().len(), 1);
 
     // 0x8100 sector-based sequence:
-    // fn 0 (getProfilesDescription), 16x fn 5 (256-byte sector read),
+    // fn 0 (getProfilesDescription), 16x fn 5 (256-byte pre-write sector read),
     // 0x8061 fn 1 (validate 4 kHz support),
     // fn 6 (memoryAddrWrite), 16x fn 7 (memoryWrite), fn 8 (memoryWriteEnd),
+    // 16x fn 5 (mandatory post-write readback verification),
     // 0x8061 fn 3 (apply 4 kHz via ExtendedReportRate).
     let requests = session.transport().recorded_requests();
     let onboard_idx = session
@@ -344,7 +345,8 @@ fn safety_onboard_write_reads_and_backs_up_before_emitting_write_frame() {
     assert_eq!(onboard_fns[17], 0x06);
     assert_eq!(onboard_fns[18..34], [0x07; 16]);
     assert_eq!(onboard_fns[34], 0x08);
-    assert_eq!(onboard_fns.len(), 35);
+    assert_eq!(onboard_fns[35..51], [0x05; 16]);
+    assert_eq!(onboard_fns.len(), 51);
 
     let (_, stored_after) = session.read_onboard_profile(0).expect("read after write");
     assert_eq!(stored_after.dpi.unwrap().current().unwrap().x, 1600);
@@ -393,25 +395,128 @@ fn safety_onboard_write_aborts_with_zero_writes_if_backup_fails() {
 
 #[test]
 fn safety_unrecognized_and_update_feature_ids_fail_closed_read_only() {
-    let blocked_ids = [0x00C2u16, 0x00C3, 0x00D0, 0x00D1, 0xBEEF];
+    let blocked_ids = [
+        0x00C0u16, 0x00C2, 0x00C3, 0x00D0, 0x00D1, 0x00D9, 0x1800, 0x1855, 0x18FF, 0x1E00, 0x1E22,
+        0x1EFF, 0xBEEF,
+    ];
     for raw in blocked_ids {
+        let fid = FeatureId(raw);
+        if raw != 0xBEEF {
+            assert!(
+                FeatureSafetyPolicy::is_explicitly_forbidden(fid),
+                "expected {fid} to be explicitly forbidden"
+            );
+            assert!(matches!(
+                FeatureSafetyPolicy::require_readable(fid),
+                Err(DomainError::ReadOnlyMode { .. })
+            ));
+        }
+        assert!(!FeatureSafetyPolicy::is_readable(fid));
+        assert!(!FeatureSafetyPolicy::is_writable(fid));
+
         let mut session = DeviceSession::new(MockTransport::g_pro_x_lightspeed());
         session.discover().expect("discover");
         session.transport_mut().clear_recorded_requests();
 
         let err = session
-            .write_feature_checked(FeatureId(raw), ReportId::Long, 0x01, &[0x01])
+            .write_feature_checked(fid, ReportId::Long, 0x01, &[0x01])
             .expect_err("blocked feature must fail closed");
         assert!(matches!(err, DomainError::ReadOnlyMode { .. }));
         assert!(session.is_read_only());
         assert!(session.transport().recorded_requests().is_empty());
 
-        // Subsequent legitimate writes must remain blocked once latched read-only.
         let follow_up = session
             .set_polling_rate(PollingRate::Hz1000)
             .expect_err("session remains read-only after safety trip");
         assert!(matches!(follow_up, DomainError::ReadOnlyMode { .. }));
         assert!(session.transport().recorded_requests().is_empty());
+    }
+}
+
+#[test]
+fn safety_onboard_wire_encoder_blocks_sector_zero_and_rom_sectors() {
+    assert!(matches!(
+        hidpp::codec::onboard_profiles::encode_memory_addr_write(0x01, 0x05, 0, 0, 256),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    for rom_sector in [0x0100u16, 0x0101, 0xFFFF] {
+        assert!(matches!(
+            hidpp::codec::onboard_profiles::encode_memory_addr_write(
+                0x01, 0x05, rom_sector, 0, 256
+            ),
+            Err(DomainError::ReadOnlyMode { .. })
+        ));
+    }
+    let valid = hidpp::codec::onboard_profiles::encode_memory_addr_write(0x01, 0x05, 1, 0, 256)
+        .expect("sector 1 allowed");
+    assert_eq!(valid.function_id(), 0x06);
+}
+
+#[test]
+fn safety_eng_hidden_and_obsolete_feature_flags_block_writes_with_zero_tx() {
+    struct FlaggedFeatureTransport {
+        inner: MockTransport,
+        flag_mask: u8,
+        target_feature: FeatureId,
+    }
+
+    impl hidpp::HidTransport for FlaggedFeatureTransport {
+        fn device_info(&self) -> &domain::DeviceInfo {
+            self.inner.device_info()
+        }
+
+        fn device_index(&self) -> u8 {
+            self.inner.device_index()
+        }
+
+        fn exchange(&mut self, request: &HidppPacket) -> Result<HidppPacket, DomainError> {
+            let resp = self.inner.exchange(request)?;
+            if request.feature_index() == 0x01 && request.function_id() == 0x01 {
+                let p = resp.payload();
+                if p.len() >= 4 {
+                    let fid = FeatureId(u16::from_be_bytes([p[0], p[1]]));
+                    if fid == self.target_feature {
+                        let mut patched = p.to_vec();
+                        patched[2] |= self.flag_mask;
+                        return HidppPacket::new_exact(
+                            resp.report_id(),
+                            resp.device_index(),
+                            resp.feature_index(),
+                            resp.function_id(),
+                            resp.software_id(),
+                            &patched,
+                        );
+                    }
+                }
+            }
+            Ok(resp)
+        }
+    }
+
+    for flag in [
+        hidpp::feature_entry::FEATURE_FLAG_ENG_HIDDEN,
+        hidpp::feature_entry::FEATURE_FLAG_OBSOLETE,
+    ] {
+        let mut inner = MockTransport::g_pro_x_lightspeed();
+        inner.state_mut().features = vec![
+            FeatureId::FEATURE_SET,
+            FeatureId::REPORT_RATE,
+            FeatureId::EXTENDED_REPORT_RATE,
+        ];
+        let mut session = DeviceSession::new(FlaggedFeatureTransport {
+            inner,
+            flag_mask: flag,
+            target_feature: FeatureId::EXTENDED_REPORT_RATE,
+        });
+        session.discover().expect("discover");
+        session.transport_mut().inner.clear_recorded_requests();
+
+        let err = session
+            .set_polling_rate(PollingRate::Hz1000)
+            .expect_err("flagged feature write must fail closed");
+        assert!(matches!(err, DomainError::ReadOnlyMode { .. }));
+        assert!(session.is_read_only());
+        assert!(session.transport().inner.recorded_requests().is_empty());
     }
 }
 

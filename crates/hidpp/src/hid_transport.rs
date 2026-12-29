@@ -14,4 +14,16 @@ pub trait HidTransport {
 
     /// Sends a validated request frame and returns the validated response frame.
     fn exchange(&mut self, request: &HidppPacket) -> Result<HidppPacket, DomainError>;
+
+    /// Sends a non-idempotent validated request frame with zero automatic retries.
+    ///
+    /// Transports that retry transient errors in [`Self::exchange`] must override this
+    /// to emit exactly one wire attempt so stateful flash writes cannot double-advance
+    /// device-side pointers after a dropped or delayed ACK.
+    fn exchange_non_idempotent(
+        &mut self,
+        request: &HidppPacket,
+    ) -> Result<HidppPacket, DomainError> {
+        self.exchange(request)
+    }
 }
