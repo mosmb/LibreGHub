@@ -10,6 +10,8 @@ pub enum ActionCategory {
     Mouse,
     /// Playback and volume controls.
     Media,
+    /// Operating system and launcher actions.
+    System,
     /// Common keyboard shortcuts and function keys.
     Shortcuts,
     /// Onboard macro slots.
@@ -18,10 +20,11 @@ pub enum ActionCategory {
 
 impl ActionCategory {
     /// Ordered list of all action categories.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Standard,
         Self::Mouse,
         Self::Media,
+        Self::System,
         Self::Shortcuts,
         Self::Macros,
     ];
@@ -33,6 +36,7 @@ impl ActionCategory {
             Self::Standard => "Standard",
             Self::Mouse => "Mouse",
             Self::Media => "Media",
+            Self::System => "System",
             Self::Shortcuts => "Shortcuts",
             Self::Macros => "Macros",
         }

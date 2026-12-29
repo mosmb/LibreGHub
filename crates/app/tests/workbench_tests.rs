@@ -1826,6 +1826,12 @@ fn lot_d_workbench_button_macro_gamemode_fn_and_per_key_painter() {
         x: add_key_m.x + add_key_m.w * 0.5,
         y: add_key_m.y + add_key_m.h * 0.5,
     });
+    if let Some(dev) = controller.active_device_mut() {
+        let _ = dev
+            .parity
+            .profile_bar
+            .set_operating_mode(ui::OperatingMode::Onboard);
+    }
     let (_m_frame, m_hits) =
         app::workbench::renderer::render_main_window(&controller, 1280, 800, metrics);
     let save_macro = m_hits
@@ -3251,7 +3257,7 @@ fn review_fix_responsive_layouts_and_macro_keyup() {
     ctrl.selected_action_category = ui::ActionCategory::Mouse;
 
     for (w, h, scale) in [
-        (1040u32, 900u32, 1.0f32),
+        (1040u32, 1260u32, 1.0f32),
         (1040, 2200, 1.5),
         (1040, 2800, 2.0),
     ] {
@@ -3264,7 +3270,7 @@ fn review_fix_responsive_layouts_and_macro_keyup() {
         let title_rect = frame
             .texts
             .iter()
-            .find(|t| t.text == "Macro Builder · Slot 1")
+            .find(|t| t.text == "4-Mode Macro Builder")
             .expect("Macro Builder title")
             .rect;
         let release_btn = hits
@@ -3330,11 +3336,11 @@ fn review_fix_responsive_layouts_and_macro_keyup() {
         preset_hits, 6,
         "all 6 Media presets must render without breaking"
     );
-    let gm_title = keys_frame
+    let fn_title = keys_frame
         .texts
         .iter()
-        .find(|t| t.text == "Game Mode")
-        .expect("Game Mode title")
+        .find(|t| t.text == "Fn Key Inversion")
+        .expect("Fn Key Inversion title")
         .rect;
     for preset in keys_hits.iter().filter(|r| {
         matches!(
@@ -3342,7 +3348,7 @@ fn review_fix_responsive_layouts_and_macro_keyup() {
             app::workbench::HitTarget::SelectKeyActionPreset(_)
         )
     }) {
-        assert!(preset.rect.bottom() <= gm_title.y + 1.0);
+        assert!(preset.rect.bottom() <= fn_title.y + 1.0);
     }
 
     ctrl.navigate(ui::Route::DeviceStudio {
@@ -3350,7 +3356,7 @@ fn review_fix_responsive_layouts_and_macro_keyup() {
         tab: ui::StudioTab::KeyboardLighting,
     });
     ctrl.rail_expanded = true;
-    for (h, scale) in [(900u32, 1.0f32), (2200, 1.5), (2800, 2.0)] {
+    for (h, scale) in [(1050u32, 1.0f32), (2400, 1.5), (3200, 2.0)] {
         let metrics = HostMetrics {
             memory_mb: Some(11.4),
             reduced_motion: true,
@@ -3361,8 +3367,8 @@ fn review_fix_responsive_layouts_and_macro_keyup() {
         let base_color = lt_frame
             .texts
             .iter()
-            .find(|t| t.text.starts_with("Base color:"))
-            .expect("Base color subtitle")
+            .find(|t| t.text.starts_with("Color:"))
+            .expect("Color subtitle")
             .rect;
         for sw in lt_hits
             .iter()
@@ -3423,6 +3429,7 @@ fn review_fix_automation_single_status_cyan_fallback_and_modal_scroll_lock() {
     ctrl.close_quick_find();
 
     ctrl.open_import_modal();
+    ctrl.expanded_import_modal = None;
     if let Some(modal) = ctrl.import_modal.as_mut() {
         if let Some(preview) = modal.preview.as_mut() {
             let extra = preview.rows[0].clone();
@@ -3492,4 +3499,321 @@ fn review_fix_automation_single_status_cyan_fallback_and_modal_scroll_lock() {
             color: RgbColor::new(127, 212, 255)
         })
     );
+}
+
+#[test]
+fn v1_parity_inline_strip_mouse_keyboard_headset_automation_and_import() {
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+
+    let _ = ctrl.render_main(1280, 800, metrics);
+    let (_, hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    let click = |c: &mut WorkbenchController, pred: &dyn Fn(&app::workbench::HitTarget) -> bool| {
+        let (_, hs) = app::workbench::renderer::render_main_window(c, 1280, 800, metrics);
+        let rect = hs
+            .iter()
+            .find(|r| r.enabled && pred(&r.target))
+            .map(|r| r.rect)
+            .expect("enabled hit target");
+        let _ = c.render_main(1280, 800, metrics);
+        let _ = c.handle_event(ShellEvent::PointerDown {
+            window: WindowKind::Main,
+            x: rect.x + rect.w * 0.5,
+            y: rect.y + rect.h * 0.5,
+        });
+    };
+
+    assert!(hits
+        .iter()
+        .any(|r| matches!(r.target, app::workbench::HitTarget::ToggleProfilePopover)));
+    let start_profiles = ctrl.active_device().unwrap().parity.software_profiles.len();
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::CreateSoftwareProfile)
+    });
+    assert_eq!(
+        ctrl.active_device().unwrap().parity.software_profiles.len(),
+        start_profiles + 1
+    );
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::ToggleProfilePopover)
+    });
+    assert!(
+        ctrl.active_device()
+            .unwrap()
+            .parity
+            .profile_bar
+            .popover_open
+    );
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::DeleteSoftwareProfile)
+    });
+    assert_eq!(
+        ctrl.active_device().unwrap().parity.software_profiles.len(),
+        start_profiles
+    );
+
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::AddDpiStage)
+    });
+    assert_eq!(
+        ctrl.active_device()
+            .unwrap()
+            .parity
+            .dpi_editor
+            .as_ref()
+            .unwrap()
+            .config
+            .stages
+            .len(),
+        5
+    );
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::MarkDpiShiftStage)
+    });
+    assert_eq!(
+        ctrl.active_device()
+            .unwrap()
+            .parity
+            .dpi_editor
+            .as_ref()
+            .unwrap()
+            .dpi_shift_stage,
+        Some(4)
+    );
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::RemoveDpiStage)
+    });
+    assert_eq!(
+        ctrl.active_device()
+            .unwrap()
+            .parity
+            .dpi_editor
+            .as_ref()
+            .unwrap()
+            .config
+            .stages
+            .len(),
+        4
+    );
+
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::ToggleAdvancedSensor)
+    });
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::ToggleAngleSnapping)
+    });
+    assert_eq!(
+        ctrl.active_device()
+            .unwrap()
+            .parity
+            .advanced_sensor
+            .angle_snapping,
+        Some(true)
+    );
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SelectSmartShiftMode(domain::SmartShiftMode::FreeSpin)
+        )
+    });
+    assert_eq!(
+        ctrl.active_device()
+            .unwrap()
+            .parity
+            .advanced_sensor
+            .smart_shift
+            .unwrap()
+            .mode,
+        domain::SmartShiftMode::FreeSpin
+    );
+
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseButtons,
+    });
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SelectAssignmentLayer(ui::AssignmentLayer::GShift)
+        )
+    });
+    assert_eq!(
+        ctrl.active_device().unwrap().parity.assignment_layer,
+        ui::AssignmentLayer::GShift
+    );
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SelectActionCategory(ui::ActionCategory::System)
+        )
+    });
+    assert_eq!(ctrl.selected_action_category, ui::ActionCategory::System);
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SelectMacroSequenceLane(ui::MacroSequenceLane::Release)
+        )
+    });
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::SaveSoftwareMacro)
+    });
+    assert!(ctrl
+        .saved_toast
+        .as_deref()
+        .is_some_and(|m| m.contains("Saved macro")));
+
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardLighting,
+    });
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SelectExtendedLightingEffect(
+                ui::ExtendedLightingEffectChoice::AudioVisualizer
+            )
+        )
+    });
+    assert_eq!(
+        ctrl.active_device().unwrap().parity.keyboard.effect,
+        ui::ExtendedLightingEffectChoice::AudioVisualizer
+    );
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SelectKeyboardLayout(domain::KeyboardLayout::Azerty)
+        )
+    });
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g915-x-lightspeed-tkl".to_string(),
+        tab: ui::StudioTab::KeyboardKeys,
+    });
+    assert_eq!(
+        ctrl.active_device().unwrap().parity.keyboard.layout,
+        domain::KeyboardLayout::Azerty
+    );
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SelectKeyboardMBank(ui::KeyboardMBank::M2)
+        )
+    });
+    assert_eq!(
+        ctrl.active_device().unwrap().parity.keyboard.m_bank,
+        ui::KeyboardMBank::M2
+    );
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::EnableAllGameModeKeys)
+    });
+    assert_eq!(
+        ctrl.active_device()
+            .unwrap()
+            .parity
+            .keyboard
+            .blocked_key_count(),
+        0
+    );
+
+    let tmp_dir = std::env::temp_dir().join("libreghub-v1-ui-bridge-test");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    ctrl.audio_bridge_export_dir = tmp_dir.clone();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-headset".to_string(),
+        tab: ui::StudioTab::HeadsetSound,
+    });
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SelectMicDspPreset(ui::MicDspPreset::Radio)
+        )
+    });
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::ExportAudioBridgeConfig)
+    });
+    assert!(ctrl
+        .active_device()
+        .unwrap()
+        .parity
+        .mic_dsp
+        .exported_filename
+        .is_some());
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    ctrl.navigate(ui::Route::Automation);
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::ToggleOsdNotification)
+    });
+    assert!(!ctrl.osd_notifications_enabled);
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::AddAutoSwitchRule)
+    });
+    assert!(ctrl.editing_rule.is_some());
+    let rule_id = ctrl.editing_rule.as_ref().unwrap().rule_id.clone();
+    click(
+        &mut ctrl,
+        &|t| matches!(t, app::workbench::HitTarget::SaveAutoSwitchRule(id) if id == &rule_id),
+    );
+    assert!(ctrl.editing_rule.is_none());
+
+    ctrl.open_import_modal();
+    click(&mut ctrl, &|t| {
+        matches!(
+            t,
+            app::workbench::HitTarget::SelectImportCategory(ui::ImportAssetCategory::Macros)
+        )
+    });
+    assert_eq!(
+        ctrl.expanded_import_modal.as_ref().unwrap().active_category,
+        ui::ImportAssetCategory::Macros
+    );
+    click(&mut ctrl, &|t| {
+        matches!(t, app::workbench::HitTarget::ExecuteImport)
+    });
+    assert!(ctrl.expanded_import_modal.is_none());
+}
+
+#[test]
+fn v1_parity_zero_brick_guard_locks_onboard_but_keeps_host_mode_writable() {
+    let mut ctrl = WorkbenchController::new_mock();
+    ctrl.navigate(ui::Route::DeviceStudio {
+        device_id: "g-pro-x-lightspeed".to_string(),
+        tab: ui::StudioTab::MouseSensitivity,
+    });
+    ctrl.lock_active_read_only("format 4 flash read-only");
+    let metrics = HostMetrics {
+        memory_mb: Some(11.4),
+        reduced_motion: true,
+        dpi_scale: 1.0,
+    };
+    let (frame, hits) = app::workbench::renderer::render_main_window(&ctrl, 1280, 800, metrics);
+    assert!(frame
+        .texts
+        .iter()
+        .any(|t| t.text == ui::StudioProfileBarState::ZERO_BRICK_GUARD_BADGE));
+    assert!(frame
+        .texts
+        .iter()
+        .any(|t| t.text == "Flash Locked (Host Active)"));
+    assert!(hits.iter().any(|r| {
+        r.target == app::workbench::HitTarget::SetOperatingMode(ui::OperatingMode::Onboard)
+            && !r.enabled
+    }));
+    assert!(hits.iter().any(|r| {
+        r.target == app::workbench::HitTarget::SetOperatingMode(ui::OperatingMode::Host)
+            && r.enabled
+    }));
+    assert!(hits
+        .iter()
+        .any(|r| r.target == app::workbench::HitTarget::SyncProfileToOnboard && !r.enabled));
+    assert!(hits
+        .iter()
+        .any(|r| r.target == app::workbench::HitTarget::AddDpiStage && r.enabled));
 }

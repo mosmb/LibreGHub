@@ -2,8 +2,8 @@
 
 use core_designsystem::DesignTheme;
 use domain::{
-    ButtonMapping, DpiConfig, GameModeConfig, KeyLedColor, LightingConfig, LightingEffect,
-    PerKeyPreset, SidetoneLevel,
+    ButtonMapping, DpiConfig, GameModeConfig, KeyLedColor, KeyboardLayout, LightingConfig,
+    LightingEffect, PerKeyPreset, SidetoneLevel,
 };
 use win32_shell::{ShellColor, ShellRect, TextAlign};
 
@@ -653,6 +653,46 @@ pub fn draw_tkl_studio_schematic(
     enabled: bool,
     hits: &mut Vec<HitRegion>,
 ) -> ShellRect {
+    draw_tkl_studio_schematic_layout(
+        canvas,
+        bounds,
+        scale,
+        theme,
+        KeyboardLayout::Ansi,
+        lighting,
+        per_key_preset,
+        per_key_painted,
+        per_key_paint_mode,
+        game_mode,
+        mappings,
+        selected_key_index,
+        animation_phase,
+        reduced_motion,
+        enabled,
+        hits,
+    )
+}
+
+/// Renders the interactive Nocturne TKL schematic using the selected physical [`KeyboardLayout`].
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tkl_studio_schematic_layout(
+    canvas: &mut Canvas,
+    bounds: ShellRect,
+    scale: f32,
+    theme: &DesignTheme,
+    layout: KeyboardLayout,
+    lighting: &[LightingConfig],
+    per_key_preset: PerKeyPreset,
+    per_key_painted: &[KeyLedColor],
+    per_key_paint_mode: bool,
+    game_mode: Option<&GameModeConfig>,
+    mappings: &[ButtonMapping],
+    selected_key_index: usize,
+    animation_phase: f32,
+    reduced_motion: bool,
+    enabled: bool,
+    hits: &mut Vec<HitRegion>,
+) -> ShellRect {
     let accent = to_shell_color(theme.colors.accent);
     let amber = to_shell_color(theme.colors.warning);
     let (rgb_color, rgb_alpha) = resolve_lighting_glow(lighting, animation_phase, reduced_motion);
@@ -875,7 +915,21 @@ pub fn draw_tkl_studio_schematic(
                 }
             }
         } else {
-            let display_legend = pretty_key_legend(spec.label);
+            let display_legend = if layout != KeyboardLayout::Ansi {
+                match (layout, hid_usage) {
+                    (
+                        KeyboardLayout::Azerty,
+                        Some(u @ (0x14 | 0x1A | 0x04 | 0x1D | 0x33 | 0x10 | 0x1E..=0x27)),
+                    ) => ui::key_legend_for_layout(layout, u),
+                    (KeyboardLayout::Qwertz, Some(u @ (0x1C | 0x1D))) => {
+                        ui::key_legend_for_layout(layout, u)
+                    }
+                    (_, Some(0xE6)) => "AltGr",
+                    _ => pretty_key_legend(spec.label),
+                }
+            } else {
+                pretty_key_legend(spec.label)
+            };
             let unit_w_txt = measure_ui_text(display_legend, 1.0, false).max(0.45);
             let max_by_w = (kw - 4.0 * scale).max(4.0) / unit_w_txt;
             let max_by_h = (kh - bar_h - 4.0 * scale).max(4.0) * 0.56;

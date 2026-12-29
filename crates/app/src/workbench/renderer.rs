@@ -6,6 +6,7 @@ use win32_shell::{HostMetrics, RenderedFrame, ShellColor, ShellRect, TextAlign};
 
 use crate::workbench::canvas::{to_shell_color, Canvas};
 use crate::workbench::controller::WorkbenchController;
+use crate::workbench::controller_parity::battery_badge_for_device;
 use crate::workbench::home_renderer::render_home;
 use crate::workbench::layout::{
     HitRegion, HitTarget, ScrollBounds, BOTTOM_BAR_HEIGHT, CONTENT_MAX_WIDTH, RAIL_COLLAPSED_WIDTH,
@@ -16,9 +17,10 @@ use crate::workbench::settings_renderer::{render_automation, render_settings};
 use crate::workbench::studio_renderer::render_device_studio;
 pub use crate::workbench::tray_renderer::{desired_tray_height, render_tray_popover};
 use crate::workbench::widgets::{
-    connection_word, draw_icon_bolt, draw_icon_gear, draw_icon_grid, draw_icon_home,
-    draw_icon_search, draw_icon_sidebar, draw_icon_tray, draw_keycap, draw_nocturne_brand_mark,
-    draw_primary_cta, draw_secondary_pill, measure_pill_width, measure_ui_text, short_device_name,
+    connection_word, draw_badge_pill, draw_icon_bolt, draw_icon_gear, draw_icon_grid,
+    draw_icon_home, draw_icon_search, draw_icon_sidebar, draw_icon_tray, draw_keycap,
+    draw_nocturne_brand_mark, draw_primary_cta, draw_secondary_pill, measure_pill_width,
+    measure_ui_text, short_device_name,
 };
 
 /// Renders the complete Nocturne desktop window into a framebuffer + text commands + hit map.
@@ -67,10 +69,35 @@ pub fn render_main_window(
             (4.0 * scale).max(2.8),
             to_shell_color(theme.colors.warning),
         );
+        let badge_lbl = ui::StudioProfileBarState::ZERO_BRICK_GUARD_BADGE;
+        let badge_w = measure_pill_width(badge_lbl, 12.0 * scale, 11.0 * scale, false);
+        let badge_rect = ShellRect::new(
+            w - 22.0 * scale - badge_w,
+            (banner_h - 24.0 * scale) * 0.5,
+            badge_w,
+            24.0 * scale,
+        );
+        draw_badge_pill(
+            &mut canvas,
+            badge_rect,
+            badge_lbl,
+            scale,
+            12.0 * scale,
+            false,
+            to_shell_color(theme.colors.success_bg),
+            to_shell_color(theme.colors.success_border),
+            to_shell_color(theme.colors.success),
+            None,
+        );
         canvas.draw_text_no_ellipsis(
-            ShellRect::new(dot_x + 14.0 * scale, 0.0, w - dot_x - 36.0 * scale, banner_h),
-            "Read-only protection active · This device could not be verified safely, so changes are disabled.",
-            12.5 * scale,
+            ShellRect::new(
+                dot_x + 14.0 * scale,
+                0.0,
+                (badge_rect.x - dot_x - 28.0 * scale).max(120.0 * scale),
+                banner_h,
+            ),
+            ui::StudioProfileBarState::FLASH_READ_ONLY_BANNER_DETAIL,
+            12.0 * scale,
             600,
             false,
             to_shell_color(theme.colors.warning_ink),
@@ -490,28 +517,40 @@ fn render_top_bar(
         to_shell_color(theme.colors.border),
     );
 
-    let (title, subtitle) = match &ctrl.route {
+    let (title, subtitle, studio_badge) = match &ctrl.route {
         Route::Home => (
             "Home".to_string(),
             format!("{} devices", ctrl.devices.len()),
+            None,
         ),
         Route::DeviceStudio { device_id, .. } => {
             if let Some(dev) = ctrl.devices.iter().find(|d| d.summary.id == *device_id) {
                 let conn = connection_word(dev.summary.connection_mode);
-                let sub = match dev.summary.battery_percentage {
-                    Some(pct) => format!("{conn} · {pct}%"),
-                    None => conn.to_string(),
+                let badge = battery_badge_for_device(dev, ctrl);
+                let sub = if badge.wired_usb {
+                    String::new()
+                } else {
+                    conn.to_string()
                 };
-                (short_device_name(&dev.summary.name).to_string(), sub)
+                (
+                    short_device_name(&dev.summary.name).to_string(),
+                    sub,
+                    Some(badge),
+                )
             } else {
-                ("Devices".to_string(), "No device selected".to_string())
+                (
+                    "Devices".to_string(),
+                    "No device selected".to_string(),
+                    None,
+                )
             }
         }
         Route::Automation => (
             "Automation".to_string(),
             ctrl.auto_switch_view_state().status_label,
+            None,
         ),
-        Route::Settings => ("Settings".to_string(), "Local-only".to_string()),
+        Route::Settings => ("Settings".to_string(), "Local-only".to_string(), None),
     };
 
     let pad_x = 24.0 * scale;
@@ -526,20 +565,51 @@ fn render_top_bar(
         to_shell_color(theme.colors.text_primary),
         TextAlign::Left,
     );
-    let sub_x = rect.x + pad_x + title_w + 6.0 * scale;
+    let mut sub_x = rect.x + pad_x + title_w + 6.0 * scale;
     let show_search = !matches!(ctrl.route, Route::Settings);
     let search_reserve = if show_search { 304.0 * scale } else { pad_x };
-    let sub_w = (rect.right() - search_reserve - sub_x).max(40.0 * scale);
-    canvas.draw_text(
-        ShellRect::new(sub_x, rect.y + 4.0 * scale, sub_w, rect.h - 4.0 * scale),
-        subtitle,
-        12.5 * scale,
-        600,
-        true,
-        to_shell_color(theme.colors.text_secondary),
-        TextAlign::Left,
-        false,
-    );
+    if !subtitle.is_empty() {
+        let sub_w = (measure_ui_text(&subtitle, 12.5 * scale, false) + 10.0 * scale)
+            .min((rect.right() - search_reserve - sub_x).max(40.0 * scale));
+        canvas.draw_text(
+            ShellRect::new(sub_x, rect.y + 4.0 * scale, sub_w, rect.h - 4.0 * scale),
+            subtitle,
+            12.5 * scale,
+            600,
+            false,
+            to_shell_color(theme.colors.text_secondary),
+            TextAlign::Left,
+            false,
+        );
+        sub_x += sub_w + 6.0 * scale;
+    }
+    if let Some(badge) = studio_badge {
+        let clean = badge
+            .label
+            .strip_prefix("● ")
+            .unwrap_or(badge.label.as_str());
+        let bw = (measure_ui_text(clean, 12.0 * scale, true) + 32.0 * scale)
+            .min((rect.right() - search_reserve - sub_x).max(60.0 * scale));
+        if sub_x + bw <= rect.right() - search_reserve {
+            draw_badge_pill(
+                canvas,
+                ShellRect::new(
+                    sub_x,
+                    rect.y + (rect.h - 26.0 * scale) * 0.5,
+                    bw,
+                    26.0 * scale,
+                ),
+                clean,
+                scale,
+                12.0 * scale,
+                true,
+                to_shell_color(badge.bg_color),
+                to_shell_color(badge.border_color),
+                to_shell_color(badge.fg_color),
+                Some(to_shell_color(badge.fg_color)),
+            );
+        }
+    }
 
     if show_search {
         let sw = (280.0 * scale).min(rect.w * 0.34);
@@ -635,7 +705,11 @@ fn render_bottom_bar(
         hx += dw + 10.0 * scale;
     }
 
-    let status_text = format!("LOCAL · {} DEVICES | NOCTURNE", ctrl.devices.len());
+    let status_text = format!(
+        "LOCAL · {} DEVICES · {} | NOCTURNE",
+        ctrl.devices.len(),
+        ctrl.active_operating_mode().status_bar_label()
+    );
     let sw = measure_ui_text(&status_text, 12.0 * scale, true) + 6.0 * scale;
     let dot_col = if any_ro {
         to_shell_color(theme.colors.warning)

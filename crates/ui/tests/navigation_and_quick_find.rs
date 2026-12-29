@@ -125,7 +125,14 @@ fn action_categories_match_ordered_picker_pills() {
     let labels: Vec<&str> = ActionCategory::ALL.iter().map(|c| c.label()).collect();
     assert_eq!(
         labels,
-        vec!["Standard", "Mouse", "Media", "Shortcuts", "Macros"]
+        vec![
+            "Standard",
+            "Mouse",
+            "Media",
+            "System",
+            "Shortcuts",
+            "Macros"
+        ]
     );
 }
 
