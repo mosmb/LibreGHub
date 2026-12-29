@@ -3,12 +3,39 @@
 use std::collections::{HashMap, HashSet};
 
 use domain::{
-    ButtonAction, ButtonMapping, DpiConfig, DpiStage, ImportReport, ImportWarning, ImportedProfile,
-    LightingConfig, LightingEffect, OnboardProfile, PollingRate, RgbColor,
+    AcousticDspPreset, AppProfileRule, ButtonAction, ButtonMapping, CustomPerKeyTheme, DpiConfig,
+    DpiStage, FullImportReport, HeadsetEqConfig, HeadsetEqInfo, ImportReport, ImportWarning,
+    ImportedHeadsetEq, ImportedPerKeyLayout, ImportedProfile, KeyLedColor, LightingConfig,
+    LightingEffect, MacroPlaybackMode, MacroStep, OnboardProfile, PollingRate, RgbColor,
+    SoftwareMacro, STANDARD_EQ_FREQUENCIES_HZ,
 };
 
 use crate::ghub_import::device_matcher::match_ghub_device;
 use crate::JsonValue;
+
+/// Maps a parsed G HUB `settings.db` JSON root into a full parity [`FullImportReport`].
+#[must_use]
+pub fn map_ghub_json_full(
+    root: &JsonValue,
+    source_label: String,
+    source_bytes: usize,
+) -> FullImportReport {
+    let report = map_ghub_json(root, source_label, source_bytes);
+    let cards = extract_collection(root, "cards");
+    let raw_profiles = extract_collection(root, "profiles");
+    let macros = extract_ghub_macros(root, &cards);
+    let per_key_layouts = extract_ghub_per_key_layouts(root, &cards, &raw_profiles);
+    let headset_eqs = extract_ghub_headset_eqs(root, &cards, &raw_profiles);
+    let auto_switch_rules = extract_ghub_auto_switch_rules(root, &raw_profiles, &report.profiles);
+
+    FullImportReport {
+        report,
+        macros,
+        per_key_layouts,
+        headset_eqs,
+        auto_switch_rules,
+    }
+}
 
 /// Maps a parsed G HUB `settings.db` JSON root into an [`ImportReport`].
 #[must_use]
@@ -613,4 +640,465 @@ fn value_to_u16(value: &JsonValue) -> Option<u16> {
         }
         _ => None,
     }
+}
+
+fn extract_ghub_macros(root: &JsonValue, cards: &[&JsonValue]) -> Vec<SoftwareMacro> {
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    for item in extract_collection(root, "macros") {
+        if let Some(mac) = parse_ghub_software_macro(item) {
+            if seen_ids.insert(mac.id.clone()) {
+                out.push(mac);
+            }
+        }
+    }
+    for card in cards {
+        let attr = first_str(card, &["attribute", "type", "category"])
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(attr.as_str(), "MACRO" | "MACROS") {
+            let target = card.get("macro").unwrap_or(card);
+            if let Some(mac) = parse_ghub_software_macro(target) {
+                if seen_ids.insert(mac.id.clone()) {
+                    out.push(mac);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_ghub_software_macro(obj: &JsonValue) -> Option<SoftwareMacro> {
+    let id = first_str(obj, &["id", "macroId", "macro_id"])?;
+    let name = first_str(obj, &["name", "displayName"]).unwrap_or(id);
+    let repeat_delay_ms = first_number_u16(obj, &["repeatDelayMs", "repeat_delay_ms", "delayMs"])
+        .unwrap_or(0)
+        .min(SoftwareMacro::MAX_REPEAT_DELAY_MS);
+    let mode_tag = first_str(obj, &["type", "playbackMode", "playback_mode", "mode"])
+        .unwrap_or("NO_REPEAT")
+        .to_ascii_uppercase();
+    let steps = obj
+        .get("steps")
+        .or_else(|| obj.get("actions"))
+        .and_then(JsonValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(parse_ghub_macro_step)
+                .take(SoftwareMacro::MAX_STEPS)
+                .collect()
+        })
+        .unwrap_or_default();
+    let playback_mode = match mode_tag.as_str() {
+        "REPEAT" | "REPEAT_WHILE_HOLDING" => MacroPlaybackMode::RepeatWhileHolding,
+        "TOGGLE" => MacroPlaybackMode::Toggle,
+        "SEQUENCE" => {
+            let seq = obj.get("sequence").unwrap_or(obj);
+            let press = parse_macro_step_list(seq, &["press", "onPress"]);
+            let while_held = parse_macro_step_list(seq, &["while_held", "whileHeld", "hold"]);
+            let release = parse_macro_step_list(seq, &["release", "onRelease"]);
+            MacroPlaybackMode::Sequence {
+                press,
+                while_held,
+                release,
+            }
+        }
+        _ => MacroPlaybackMode::NoRepeat,
+    };
+    let final_steps = if matches!(playback_mode, MacroPlaybackMode::Sequence { .. }) {
+        Vec::new()
+    } else {
+        steps
+    };
+    SoftwareMacro::new(
+        truncate_utf8(id, SoftwareMacro::MAX_ID_LEN),
+        truncate_utf8(name, SoftwareMacro::MAX_NAME_LEN),
+        playback_mode,
+        final_steps,
+        repeat_delay_ms,
+    )
+    .ok()
+}
+
+fn parse_macro_step_list(obj: &JsonValue, keys: &[&str]) -> Vec<MacroStep> {
+    keys.iter()
+        .find_map(|key| obj.get(key).and_then(JsonValue::as_array))
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(parse_ghub_macro_step)
+                .take(SoftwareMacro::MAX_STEPS)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_ghub_macro_step(item: &JsonValue) -> Option<MacroStep> {
+    let op = first_str(item, &["op", "type", "action", "event"])?.to_ascii_uppercase();
+    match op.as_str() {
+        "KEY_DOWN" | "KEYDOWN" => first_number_u16(item, &["code", "usage", "hidCode"])
+            .and_then(|v| u8::try_from(v).ok())
+            .map(MacroStep::KeyDown),
+        "KEY_UP" | "KEYUP" => first_number_u16(item, &["code", "usage", "hidCode"])
+            .and_then(|v| u8::try_from(v).ok())
+            .map(MacroStep::KeyUp),
+        "DELAY" | "DELAY_MS" | "WAIT" => {
+            first_number_u16(item, &["ms", "duration", "delayMs"]).map(MacroStep::DelayMs)
+        }
+        "MOUSE_DOWN" | "MOUSEDOWN" => first_number_u16(item, &["button", "index"])
+            .and_then(|v| u8::try_from(v).ok())
+            .map(MacroStep::MouseDown),
+        "MOUSE_UP" | "MOUSEUP" => first_number_u16(item, &["button", "index"])
+            .and_then(|v| u8::try_from(v).ok())
+            .map(MacroStep::MouseUp),
+        "CONSUMER_DOWN" => first_number_u16(item, &["usage", "code"]).map(MacroStep::ConsumerDown),
+        "CONSUMER_UP" => first_number_u16(item, &["usage", "code"]).map(MacroStep::ConsumerUp),
+        _ => None,
+    }
+}
+
+fn extract_ghub_per_key_layouts(
+    root: &JsonValue,
+    cards: &[&JsonValue],
+    raw_profiles: &[&JsonValue],
+) -> Vec<ImportedPerKeyLayout> {
+    let mut out = Vec::new();
+    for src in extract_collection(root, "keyLighting")
+        .into_iter()
+        .chain(extract_collection(root, "perKeyLighting"))
+        .chain(cards.iter().copied())
+        .chain(raw_profiles.iter().copied())
+    {
+        let key_obj = src
+            .get("keyLighting")
+            .or_else(|| src.get("perKeyLighting"))
+            .or_else(|| src.get("lighting").filter(|v| v.get("keys").is_some()))
+            .or_else(|| {
+                let attr = first_str(src, &["attribute", "type", "category"])
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                if matches!(attr.as_str(), "KEY_LIGHTING" | "PER_KEY_LIGHTING")
+                    || src.get("keys").is_some()
+                {
+                    Some(src)
+                } else {
+                    None
+                }
+            });
+        let Some(key_obj) = key_obj else {
+            continue;
+        };
+        let Some(raw_keys) = key_obj.get("keys").and_then(JsonValue::as_array) else {
+            continue;
+        };
+        let mut entries = Vec::new();
+        for entry in raw_keys.iter().take(CustomPerKeyTheme::MAX_KEYS) {
+            let key_code = first_number_u16(entry, &["keyCode", "key_code", "code", "hid"])
+                .and_then(|v| u8::try_from(v).ok());
+            let color = parse_rgb_color(entry.get("color").or(Some(entry)));
+            if let (Some(key_code), Some(color)) = (key_code, color) {
+                if key_code > 0 {
+                    entries.push(KeyLedColor { key_code, color });
+                }
+            }
+        }
+        if entries.is_empty() {
+            continue;
+        }
+        let name = first_str(key_obj, &["name", "themeName"])
+            .or_else(|| first_str(src, &["name", "id"]))
+            .unwrap_or("Imported Theme");
+        let device_id = first_str(
+            src,
+            &["deviceModel", "deviceSignature", "model", "deviceId"],
+        )
+        .map(|m| match_ghub_device(Some(m), None).device_id);
+        if let Ok(theme) = CustomPerKeyTheme::new(
+            truncate_utf8(name, CustomPerKeyTheme::MAX_NAME_LEN),
+            entries,
+        ) {
+            out.push(ImportedPerKeyLayout { device_id, theme });
+        }
+    }
+    out
+}
+
+fn extract_ghub_headset_eqs(
+    root: &JsonValue,
+    cards: &[&JsonValue],
+    raw_profiles: &[&JsonValue],
+) -> Vec<ImportedHeadsetEq> {
+    let mut out = Vec::new();
+    for src in extract_collection(root, "equalizer")
+        .into_iter()
+        .chain(extract_collection(root, "acoustic"))
+        .chain(cards.iter().copied())
+        .chain(raw_profiles.iter().copied())
+    {
+        let attr = first_str(src, &["attribute", "type", "category"])
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let eq_obj = src
+            .get("equalizer")
+            .or_else(|| src.get("equalizerSettings"))
+            .or_else(|| {
+                if matches!(attr.as_str(), "EQUALIZER" | "EQ") || src.get("gains").is_some() {
+                    Some(src)
+                } else {
+                    None
+                }
+            });
+        let acoustic_obj = src
+            .get("acoustic")
+            .or_else(|| src.get("acousticSettings"))
+            .or_else(|| {
+                if matches!(attr.as_str(), "ACOUSTIC" | "MIC_DSP") || src.get("micGainDb").is_some()
+                {
+                    Some(src)
+                } else {
+                    None
+                }
+            });
+
+        let eq = eq_obj.and_then(parse_ghub_eq_config);
+        let name = first_str(src, &["name", "presetName", "id"]).unwrap_or("Imported EQ");
+        let acoustic_dsp = acoustic_obj.and_then(|obj| parse_ghub_acoustic_dsp(obj, name));
+        if eq.is_none() && acoustic_dsp.is_none() {
+            continue;
+        }
+        let device_id = first_str(
+            src,
+            &["deviceModel", "deviceSignature", "model", "deviceId"],
+        )
+        .map(|m| match_ghub_device(Some(m), Some("HEADSET")).device_id);
+        out.push(ImportedHeadsetEq {
+            device_id,
+            name: truncate_utf8(name, 64),
+            eq,
+            acoustic_dsp,
+        });
+    }
+    out
+}
+
+fn parse_ghub_eq_config(obj: &JsonValue) -> Option<HeadsetEqConfig> {
+    let raw_gains = obj
+        .get("gains")
+        .or_else(|| obj.get("gains_db"))
+        .or_else(|| obj.get("bands"))
+        .and_then(JsonValue::as_array)?;
+    if raw_gains.is_empty() || raw_gains.len() > usize::from(HeadsetEqInfo::MAX_BANDS) {
+        return None;
+    }
+    let gains: Vec<i8> = raw_gains
+        .iter()
+        .filter_map(|v| {
+            v.as_i64().and_then(|n| i8::try_from(n).ok()).or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.round().clamp(-12.0, 12.0) as i8)
+            })
+        })
+        .collect();
+    if gains.len() != raw_gains.len() {
+        return None;
+    }
+    let freqs: Vec<u16> = obj
+        .get("frequencies")
+        .or_else(|| obj.get("frequencies_hz"))
+        .and_then(JsonValue::as_array)
+        .map(|items| items.iter().filter_map(value_to_u16).collect())
+        .filter(|list: &Vec<u16>| list.len() == gains.len())
+        .unwrap_or_else(|| {
+            if gains.len() == STANDARD_EQ_FREQUENCIES_HZ.len() {
+                STANDARD_EQ_FREQUENCIES_HZ.to_vec()
+            } else {
+                (0..gains.len())
+                    .map(|idx| 60u16.saturating_mul(1u16 << (idx.min(8))))
+                    .collect()
+            }
+        });
+    let info = HeadsetEqInfo::new(gains.len() as u8, -12, 12, freqs).ok()?;
+    let clamped: Vec<i8> = gains.into_iter().map(|g| info.clamp_gain(g)).collect();
+    HeadsetEqConfig::new(info, clamped).ok()
+}
+
+fn parse_ghub_acoustic_dsp(obj: &JsonValue, fallback_name: &str) -> Option<AcousticDspPreset> {
+    let name = first_str(obj, &["name", "presetName"]).unwrap_or(fallback_name);
+    let mic_gain_db = first_i8(obj, &["micGainDb", "mic_gain_db"])
+        .unwrap_or(0)
+        .clamp(
+            AcousticDspPreset::MIN_MIC_GAIN_DB,
+            AcousticDspPreset::MAX_MIC_GAIN_DB,
+        );
+    let high_pass_hz = first_number_u16(obj, &["highPassHz", "high_pass_hz"])
+        .unwrap_or(0)
+        .min(AcousticDspPreset::MAX_HIGH_PASS_HZ);
+    let noise_gate_db = first_i8(obj, &["noiseGateDb", "noise_gate_db"])
+        .unwrap_or(0)
+        .clamp(
+            AcousticDspPreset::MIN_NOISE_GATE_DB,
+            AcousticDspPreset::MAX_NOISE_GATE_DB,
+        );
+    let compressor_ratio = first_number_u16(obj, &["compressorRatio", "compressor_ratio"])
+        .unwrap_or(1)
+        .clamp(
+            u16::from(AcousticDspPreset::MIN_COMPRESSOR_RATIO),
+            u16::from(AcousticDspPreset::MAX_COMPRESSOR_RATIO),
+        ) as u8;
+    let de_esser_level = first_number_u16(obj, &["deEsserLevel", "de_esser_level"])
+        .unwrap_or(0)
+        .min(u16::from(AcousticDspPreset::MAX_DE_ESSER_LEVEL)) as u8;
+    let mut eq_bands_db = [0i8; 10];
+    if let Some(arr) = obj
+        .get("eqBandsDb")
+        .or_else(|| obj.get("eq_bands_db"))
+        .and_then(JsonValue::as_array)
+    {
+        for (idx, val) in arr.iter().take(10).enumerate() {
+            if let Some(gain) = val.as_i64().and_then(|n| i8::try_from(n).ok()) {
+                eq_bands_db[idx] =
+                    gain.clamp(AcousticDspPreset::MIN_EQ_DB, AcousticDspPreset::MAX_EQ_DB);
+            }
+        }
+    }
+    AcousticDspPreset::new(
+        truncate_utf8(name, AcousticDspPreset::MAX_NAME_LEN),
+        mic_gain_db,
+        high_pass_hz,
+        noise_gate_db,
+        compressor_ratio,
+        de_esser_level,
+        eq_bands_db,
+    )
+    .ok()
+}
+
+fn extract_ghub_auto_switch_rules(
+    root: &JsonValue,
+    raw_profiles: &[&JsonValue],
+    imported_profiles: &[ImportedProfile],
+) -> Vec<AppProfileRule> {
+    let apps = match root.get("applications") {
+        Some(obj @ JsonValue::Object(_)) => obj
+            .get("applications")
+            .and_then(JsonValue::as_array)
+            .map(|a| a.iter().collect::<Vec<_>>())
+            .unwrap_or_default(),
+        Some(JsonValue::Array(items)) => items.iter().collect(),
+        _ => Vec::new(),
+    };
+    let mut app_by_id: HashMap<&str, (&str, &str)> = HashMap::new();
+    for app in apps {
+        let Some(id) = first_str(app, &["applicationId", "id"]) else {
+            continue;
+        };
+        let Some(exe) = first_str(app, &["applicationPath", "processName", "executable"]) else {
+            continue;
+        };
+        let display = first_str(app, &["name", "displayName"]).unwrap_or(exe);
+        app_by_id.insert(id, (exe, display));
+    }
+
+    let mut rules = Vec::new();
+    let mut seen_rule_ids = HashSet::new();
+    for (idx, raw_profile) in raw_profiles.iter().enumerate() {
+        let Some(app_id) = first_str(raw_profile, &["applicationId", "application_id"]) else {
+            continue;
+        };
+        let Some(&(exe, display)) = app_by_id.get(app_id) else {
+            continue;
+        };
+        let Some(imported) = imported_profiles.get(idx) else {
+            continue;
+        };
+        let raw_rule_id = first_str(raw_profile, &["id", "profileId"]).unwrap_or(app_id);
+        let rule_id = sanitize_rule_id(raw_rule_id);
+        if rule_id.is_empty() || !seen_rule_ids.insert(rule_id.clone()) {
+            continue;
+        }
+        let target_slot = if imported.profile.slot <= AppProfileRule::MAX_TARGET_SLOT {
+            Some(imported.profile.slot)
+        } else {
+            None
+        };
+        let target_dpi = imported.profile.dpi.as_ref().and_then(|d| d.current());
+        let target_polling_rate = imported.profile.polling_rate;
+        let target_lighting = imported.profile.lighting.first().copied();
+        if let Ok(mut rule) = AppProfileRule::new(
+            rule_id.clone(),
+            exe,
+            sanitize_display_name(display),
+            imported.device_id.clone(),
+            target_slot,
+            target_dpi,
+            target_polling_rate,
+            target_lighting,
+            true,
+        ) {
+            let _ = rule.target_software_profile_id.get_or_insert(rule_id);
+            rules.push(rule);
+        } else if let Ok(base) = AppProfileRule::new(
+            rule_id.clone(),
+            exe,
+            sanitize_display_name(display),
+            imported.device_id.clone(),
+            Some(0),
+            None,
+            None,
+            None,
+            true,
+        ) {
+            let mut adjusted = base;
+            adjusted.target_slot = None;
+            adjusted.target_software_profile_id = Some(rule_id);
+            if adjusted.validate().is_ok() {
+                rules.push(adjusted);
+            }
+        }
+    }
+    rules
+}
+
+fn first_i8(obj: &JsonValue, keys: &[&str]) -> Option<i8> {
+    keys.iter()
+        .find_map(|key| obj.get(key).and_then(JsonValue::as_i64))
+        .and_then(|n| i8::try_from(n).ok())
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.chars().filter(|c| !c.is_control()).collect();
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_rule_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    cleaned.trim_matches('.').replace("..", "-")
+}
+
+fn sanitize_display_name(raw: &str) -> String {
+    truncate_utf8(raw, 64)
 }

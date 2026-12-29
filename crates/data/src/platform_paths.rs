@@ -81,6 +81,18 @@ pub fn default_preferences_path() -> PathBuf {
     default_libreghub_data_dir().join("preferences.json")
 }
 
+/// Returns the default path for unlimited local software profiles (`software_profiles.json`).
+#[must_use]
+pub fn default_software_profiles_path() -> PathBuf {
+    default_libreghub_data_dir().join("software_profiles.json")
+}
+
+/// Returns the default directory for exported OS audio DSP bridge configurations.
+#[must_use]
+pub fn default_audio_bridge_dir() -> PathBuf {
+    default_libreghub_data_dir().join("audio-bridge")
+}
+
 fn non_empty(value: Option<&OsStr>) -> Option<&OsStr> {
     value.filter(|v| !v.is_empty())
 }
