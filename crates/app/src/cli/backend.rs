@@ -21,7 +21,12 @@ use domain::{
 };
 use hid_windows::{redact_sensitive_text, sanitize_device_label, NativeHidTransport};
 use hidpp::{
-    codec::{dpi, onboard_profiles, onboard_profiles::OnboardMode},
+    codec::{
+        dpi,
+        equalizer::{EqGainPersistence, EqualizerDiagnostics},
+        onboard_profiles,
+        onboard_profiles::OnboardMode,
+    },
     DeviceSession, FeatureId, HidTransport, MockTransport,
 };
 
@@ -118,11 +123,25 @@ pub trait CliBackend {
         frame: &PerKeyLightingFrame,
     ) -> Result<(), DomainError>;
 
-    /// Reads hardware headset equalizer info and band gains (`0x8310`).
+    /// Reads hardware headset equalizer info and active band gains (`0x8310`).
     fn read_equalizer(&mut self, index: usize) -> Result<HeadsetEqConfig, DomainError>;
 
-    /// Writes validated hardware headset equalizer band gains (`0x8310`).
+    /// Reads hardware headset equalizer capabilities, frequencies, RAM, and EEPROM gains (`0x8310`).
+    fn read_equalizer_diagnostics(
+        &mut self,
+        index: usize,
+    ) -> Result<EqualizerDiagnostics, DomainError>;
+
+    /// Writes validated hardware headset equalizer band gains (`0x8310`) with adaptive `0x01` persistence.
     fn set_equalizer(&mut self, index: usize, config: &HeadsetEqConfig) -> Result<(), DomainError>;
+
+    /// Writes validated hardware headset equalizer band gains with an explicit persistence mode and no fallback.
+    fn set_equalizer_with_persistence(
+        &mut self,
+        index: usize,
+        config: &HeadsetEqConfig,
+        persistence: EqGainPersistence,
+    ) -> Result<(), DomainError>;
 
     /// Sets headset auto-power-off inactivity timeout (`0x1F20` v2+).
     fn set_auto_power_off(
@@ -698,12 +717,37 @@ impl<T: HidTransport> CliBackend for SessionCliBackend<T> {
             .map_err(sanitize_domain_error)
     }
 
+    fn read_equalizer_diagnostics(
+        &mut self,
+        index: usize,
+    ) -> Result<EqualizerDiagnostics, DomainError> {
+        let entry = self.entry_mut(index)?;
+        entry
+            .session
+            .read_equalizer_diagnostics()
+            .map_err(sanitize_domain_error)
+    }
+
     fn set_equalizer(&mut self, index: usize, config: &HeadsetEqConfig) -> Result<(), DomainError> {
         let entry = self.entry_mut(index)?;
         Self::ensure_writable(entry)?;
         entry
             .session
             .set_equalizer(config)
+            .map_err(sanitize_domain_error)
+    }
+
+    fn set_equalizer_with_persistence(
+        &mut self,
+        index: usize,
+        config: &HeadsetEqConfig,
+        persistence: EqGainPersistence,
+    ) -> Result<(), DomainError> {
+        let entry = self.entry_mut(index)?;
+        Self::ensure_writable(entry)?;
+        entry
+            .session
+            .set_equalizer_with_persistence(config, persistence)
             .map_err(sanitize_domain_error)
     }
 

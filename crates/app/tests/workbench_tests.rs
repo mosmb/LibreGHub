@@ -1609,11 +1609,24 @@ fn lot_b_headset_eq_and_auto_power_off_controls_and_ro_guard() {
         .expect("band 0 vertical EQ slider track");
 
     let _ = controller.render_main(1280, 800, metrics);
+    controller.clear_mock_recorded_requests("g-pro-x-headset");
     let _ = controller.handle_event(ShellEvent::PointerDown {
         window: WindowKind::Main,
         x: fps_pill.x + fps_pill.w * 0.5,
         y: fps_pill.y + fps_pill.h * 0.5,
     });
+    let preset_prefixes: Vec<u8> = controller
+        .mock_recorded_requests("g-pro-x-headset")
+        .unwrap()
+        .iter()
+        .filter(|r| r.function_id() == 0x03 && r.payload().len() >= 6)
+        .map(|r| r.payload()[0])
+        .collect();
+    assert_eq!(
+        preset_prefixes,
+        vec![0x01],
+        "EQ preset click must persist with 0x01 (RAM+EEPROM)"
+    );
     assert_eq!(
         controller.active_device().unwrap().panel.headset_eq_preset,
         Some(domain::HeadsetEqPreset::FpsFootsteps)
@@ -1627,16 +1640,46 @@ fn lot_b_headset_eq_and_auto_power_off_controls_and_ro_guard() {
         .as_ref()
         .unwrap()
         .gains_db[0];
+    controller.clear_mock_recorded_requests("g-pro-x-headset");
     let _ = controller.handle_event(ShellEvent::PointerDown {
+        window: WindowKind::Main,
+        x: band0_slider.x,
+        y: band0_slider.y + band0_slider.h * 0.2,
+    });
+    let _ = controller.handle_event(ShellEvent::PointerMove {
         window: WindowKind::Main,
         x: band0_slider.x,
         y: band0_slider.y + band0_slider.h * 0.1,
     });
+    let drag_prefixes: Vec<u8> = controller
+        .mock_recorded_requests("g-pro-x-headset")
+        .unwrap()
+        .iter()
+        .filter(|r| r.function_id() == 0x03 && r.payload().len() >= 6)
+        .map(|r| r.payload()[0])
+        .collect();
+    assert!(
+        !drag_prefixes.is_empty() && drag_prefixes.iter().all(|&p| p == 0x00),
+        "EQ slider drag must emit only 0x00 (RAM) writes, got {drag_prefixes:?}"
+    );
+    controller.clear_mock_recorded_requests("g-pro-x-headset");
     let _ = controller.handle_event(ShellEvent::PointerUp {
         window: WindowKind::Main,
         x: band0_slider.x,
         y: band0_slider.y + band0_slider.h * 0.1,
     });
+    let release_prefixes: Vec<u8> = controller
+        .mock_recorded_requests("g-pro-x-headset")
+        .unwrap()
+        .iter()
+        .filter(|r| r.function_id() == 0x03 && r.payload().len() >= 6)
+        .map(|r| r.payload()[0])
+        .collect();
+    assert_eq!(
+        release_prefixes,
+        vec![0x01],
+        "EQ slider release must persist with 0x01 (RAM+EEPROM)"
+    );
     let gain_after = controller
         .active_device()
         .unwrap()

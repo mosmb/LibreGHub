@@ -7,6 +7,7 @@ use domain::{
     SidetoneLevel, SmartShiftConfig, SmartShiftMode, WaveDirection, GAME_MODE_CAPS_LOCK,
     GAME_MODE_INSERT, GAME_MODE_NUM_LOCK, GAME_MODE_SCROLL_LOCK, GAME_MODE_WINDOWS,
 };
+use hidpp::codec::equalizer::EqGainPersistence;
 
 /// Exit code for successful command execution.
 pub const EXIT_OK: u8 = 0;
@@ -243,6 +244,8 @@ pub enum CliCommand {
         preset: Option<HeadsetEqPreset>,
         /// Optional explicit signed dB gains ordered from lowest to highest frequency.
         gains_db: Option<Vec<i8>>,
+        /// Target persistence mode (`ram`, `both`, or `eeprom`).
+        persistence: EqGainPersistence,
     },
     /// Set headset auto-power-off inactivity timeout (`0x1F20` v2+).
     SetAutoOff {
@@ -340,11 +343,13 @@ COMMANDS:
                                         Disable Game Mode keys (win,menu,caps,insert,scroll,num,tab,0xE3)
   set-fn-inversion <on|off> [--host n]  Toggle F1-F12 vs media inversion (0x40A0..0x40A3)
   get-fn-inversion [--host n]           Read F1-F12 vs media inversion state (0x40A0..0x40A3)
-  get-eq                                Read hardware headset EQ bands and gains (0x8310)
-  set-eq (--preset <p> | <b0,b1,...>)   Set hardware headset EQ (0x8310):
+  get-eq                                Read hardware headset EQ capabilities, RAM, and EEPROM gains (0x8310)
+  set-eq (--preset <p> | <b0,b1,...>) [--persistence <ram|both|eeprom>]
+                                        Set hardware headset EQ (0x8310):
                                         Presets: flat, bass, fps, voice
                                         Gains:   comma-separated signed dB (e.g. -2,0,2,4,2)
                                                  or --gains <b0,b1,...>
+                                        Mode:    both (default, adaptive 0x01), ram (0x00), eeprom (0x02)
   set-auto-off <0..=255|never>          Set headset auto-power-off timeout (0x1F20 v2+)
   backups                               List stored onboard profile backups
   restore-backup [--slot <1..=5>]       Restore latest validated onboard backup safely
@@ -408,6 +413,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
     let mut zone: Option<u8> = None;
     let mut preset_raw: Option<&str> = None;
     let mut gains_raw: Option<&str> = None;
+    let mut persistence_raw: Option<&str> = None;
     let mut slot_flag: Option<u8> = None;
     let mut base: Option<RgbColor> = None;
     let mut accent: Option<RgbColor> = None;
@@ -494,6 +500,11 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                 return Err(err("--gains may only be specified once".to_string()));
             }
             gains_raw = Some(val);
+        } else if let Some(val) = take_flag_value(&raw, &mut idx, "--persistence").map_err(err)? {
+            if persistence_raw.is_some() {
+                return Err(err("--persistence may only be specified once".to_string()));
+            }
+            persistence_raw = Some(val);
         } else if let Some(val) = take_flag_value(&raw, &mut idx, "--slot").map_err(err)? {
             if slot_flag.is_some() {
                 return Err(err("--slot may only be specified once".to_string()));
@@ -644,6 +655,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
         ("--zone", zone.is_some(), &["set-rgb"]),
         ("--preset", preset_raw.is_some(), &["set-keys", "set-eq"]),
         ("--gains", gains_raw.is_some(), &["set-eq"]),
+        ("--persistence", persistence_raw.is_some(), &["set-eq"]),
         ("--slot", slot_flag.is_some(), &["restore-backup"]),
         ("--base", base.is_some(), &["set-keys"]),
         ("--accent", accent.is_some(), &["set-keys"]),
@@ -1180,11 +1192,18 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                         .to_string(),
                 ));
             }
+            let persistence = match persistence_raw {
+                Some(raw_mode) => {
+                    EqGainPersistence::parse(raw_mode).map_err(|e| err(e.to_string()))?
+                }
+                None => EqGainPersistence::VolatileAndNonVolatile,
+            };
             if let Some(raw_p) = preset_raw {
                 let preset = HeadsetEqPreset::parse(raw_p).map_err(|e| err(e.to_string()))?;
                 CliCommand::SetEq {
                     preset: Some(preset),
                     gains_db: None,
+                    persistence,
                 }
             } else {
                 let raw_list = match (gains_raw, rest) {
@@ -1192,7 +1211,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                     (None, [single]) => *single,
                     _ => {
                         return Err(err(
-                            "usage: set-eq (--preset flat|bass|fps|voice | --gains <b0,b1,...> | <b0,b1,...>)"
+                            "usage: set-eq (--preset flat|bass|fps|voice | --gains <b0,b1,...> | <b0,b1,...>) [--persistence ram|both|eeprom]"
                                 .to_string(),
                         ));
                     }
@@ -1201,6 +1220,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliParseError
                 CliCommand::SetEq {
                     preset: None,
                     gains_db: Some(gains_db),
+                    persistence,
                 }
             }
         }

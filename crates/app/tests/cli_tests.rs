@@ -813,27 +813,33 @@ fn parses_and_executes_lot_b_eq_and_auto_off_commands() {
         CliCommand::SetEq {
             preset: None,
             gains_db: Some(vec![-2, 0, 2, 4, 2]),
+            persistence: hidpp::codec::equalizer::EqGainPersistence::VolatileAndNonVolatile,
         }
     );
 
-    let eq_flag = parse_args(&["set-eq", "--gains", "-3,-1,1,4,3"]).unwrap();
+    let eq_flag =
+        parse_args(&["set-eq", "--gains", "-3,-1,1,4,3", "--persistence", "ram"]).unwrap();
     assert_eq!(
         eq_flag.command,
         CliCommand::SetEq {
             preset: None,
             gains_db: Some(vec![-3, -1, 1, 4, 3]),
+            persistence: hidpp::codec::equalizer::EqGainPersistence::Volatile,
         }
     );
 
-    let eq_preset = parse_args(&["set-eq", "--preset", "fps"]).unwrap();
+    let eq_preset = parse_args(&["set-eq", "--preset", "fps", "--persistence=eeprom"]).unwrap();
     assert_eq!(
         eq_preset.command,
         CliCommand::SetEq {
             preset: Some(domain::HeadsetEqPreset::FpsFootsteps),
             gains_db: None,
+            persistence: hidpp::codec::equalizer::EqGainPersistence::NonVolatileOnly,
         }
     );
 
+    assert!(parse_args(&["set-eq", "--preset", "fps", "--persistence", "bogus"]).is_err());
+    assert!(parse_args(&["get-eq", "--persistence", "ram"]).is_err());
     assert!(parse_args(&["set-eq", "--preset", "fps", "0,0,0,0,0"]).is_err());
     assert!(parse_args(&["set-eq", "--base", "#FFFFFF", "0,0,0,0,0"]).is_err());
     assert!(parse_args(&["set-auto-off", "300"]).is_err());
@@ -845,6 +851,72 @@ fn parses_and_executes_lot_b_eq_and_auto_off_commands() {
     assert_eq!(
         get_json.get("band_count").and_then(JsonValue::as_i64),
         Some(5)
+    );
+    assert_eq!(
+        get_json
+            .get("capabilities")
+            .and_then(|c| c.get("stored_as_gains"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(get_json
+        .get("ram_gains_db")
+        .and_then(JsonValue::as_array)
+        .is_some());
+    assert!(get_json
+        .get("eeprom_gains_db")
+        .and_then(JsonValue::as_array)
+        .is_some());
+
+    let mut eq_backend = MockCliBackend::new_mock();
+    let ram_out = execute_cli(
+        &parse_args(&["set-eq", "1,2,3,4,5", "--persistence", "ram", "--json"]).unwrap(),
+        &mut eq_backend,
+    );
+    assert_eq!(ram_out.exit_code, EXIT_OK);
+    let after_ram = execute_cli(&parse_args(&["get-eq", "--json"]).unwrap(), &mut eq_backend);
+    let after_ram_json = parse_ok_json(&after_ram.stdout);
+    assert_eq!(
+        after_ram_json
+            .get("ram_gains_db")
+            .and_then(JsonValue::as_array)
+            .map(|arr| arr.iter().filter_map(JsonValue::as_i64).collect::<Vec<_>>()),
+        Some(vec![1, 2, 3, 4, 5])
+    );
+    assert_eq!(
+        after_ram_json
+            .get("eeprom_gains_db")
+            .and_then(JsonValue::as_array)
+            .map(|arr| arr.iter().filter_map(JsonValue::as_i64).collect::<Vec<_>>()),
+        Some(vec![0, 0, 0, 0, 0])
+    );
+    let ee_out = execute_cli(
+        &parse_args(&[
+            "set-eq",
+            "-1,-2,-3,-4,-5",
+            "--persistence",
+            "eeprom",
+            "--json",
+        ])
+        .unwrap(),
+        &mut eq_backend,
+    );
+    assert_eq!(ee_out.exit_code, EXIT_OK);
+    let after_ee = execute_cli(&parse_args(&["get-eq", "--json"]).unwrap(), &mut eq_backend);
+    let after_ee_json = parse_ok_json(&after_ee.stdout);
+    assert_eq!(
+        after_ee_json
+            .get("ram_gains_db")
+            .and_then(JsonValue::as_array)
+            .map(|arr| arr.iter().filter_map(JsonValue::as_i64).collect::<Vec<_>>()),
+        Some(vec![1, 2, 3, 4, 5])
+    );
+    assert_eq!(
+        after_ee_json
+            .get("eeprom_gains_db")
+            .and_then(JsonValue::as_array)
+            .map(|arr| arr.iter().filter_map(JsonValue::as_i64).collect::<Vec<_>>()),
+        Some(vec![-1, -2, -3, -4, -5])
     );
 
     let set_out = run_cli_args(&["--mock", "set-eq", "-2,0,2,4,2", "--json"]);
