@@ -14,6 +14,7 @@ use domain::{
     ZoneLightingConfig,
 };
 use hid_windows::redact_sensitive_text;
+use hidpp::codec::equalizer::EqGainPersistence;
 
 use crate::cli::args::{
     help_text, version_text, CliCommand, CliOptions, LodLevel, DEFAULT_PER_KEY_ACCENT,
@@ -187,9 +188,11 @@ pub fn execute_cli<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliO
         }
         CliCommand::GetFnInversion { host } => run_get_fn_inversion(options, backend, *host),
         CliCommand::GetEq => run_get_eq(options, backend),
-        CliCommand::SetEq { preset, gains_db } => {
-            run_set_eq(options, backend, *preset, gains_db.as_deref())
-        }
+        CliCommand::SetEq {
+            preset,
+            gains_db,
+            persistence,
+        } => run_set_eq(options, backend, *preset, gains_db.as_deref(), *persistence),
         CliCommand::SetAutoOff { timeout } => run_set_auto_off(options, backend, *timeout),
         CliCommand::Backups => run_backups(options, backend),
         CliCommand::RestoreBackup { slot } => run_restore_backup(options, backend, *slot),
@@ -1200,65 +1203,105 @@ fn run_get_eq<B: CliBackend>(options: &CliOptions, backend: &mut B) -> CliOutput
         Ok(i) => i,
         Err(msg) => return CliOutput::error(EXIT_RUNTIME, options.json, &msg),
     };
-    let eq = match backend.read_equalizer(idx) {
-        Ok(cfg) => cfg,
+    let diag = match backend.read_equalizer_diagnostics(idx) {
+        Ok(d) => d,
         Err(err) => return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string()),
     };
     let dev = &backend.list_devices()[idx];
+    let active_gains = diag.active_gains_db().unwrap_or(&[]);
     if options.json {
-        let bands_json = eq
-            .bands()
-            .into_iter()
-            .map(|b| {
+        let bands_json = diag
+            .frequencies_hz
+            .iter()
+            .zip(active_gains.iter())
+            .map(|(&frequency_hz, &gain_db)| {
                 JsonValue::Object(vec![
                     (
                         "frequency_hz".into(),
-                        JsonValue::Int(i64::from(b.frequency_hz)),
+                        JsonValue::Int(i64::from(frequency_hz)),
                     ),
-                    ("gain_db".into(), JsonValue::Int(i64::from(b.gain_db))),
+                    ("gain_db".into(), JsonValue::Int(i64::from(gain_db))),
                 ])
             })
             .collect();
-        let freqs_json = eq
-            .info
+        let freqs_json = diag
             .frequencies_hz
             .iter()
             .map(|&f| JsonValue::Int(i64::from(f)))
             .collect();
-        let gains_json = eq
-            .gains_db
+        let opt_gains = |g: &Option<Vec<i8>>| match g {
+            Some(list) => {
+                JsonValue::Array(list.iter().map(|&v| JsonValue::Int(i64::from(v))).collect())
+            }
+            None => JsonValue::Null,
+        };
+        let gains_json = active_gains
             .iter()
             .map(|&g| JsonValue::Int(i64::from(g)))
             .collect();
+        let caps_json = JsonValue::Object(vec![
+            (
+                "raw".into(),
+                JsonValue::String(format!("0x{:02X}", diag.header.capabilities.raw)),
+            ),
+            (
+                "stored_as_gains".into(),
+                JsonValue::Bool(diag.header.capabilities.stored_as_gains),
+            ),
+            (
+                "stored_as_coefficients".into(),
+                JsonValue::Bool(diag.header.capabilities.stored_as_coefficients),
+            ),
+        ]);
         let root = JsonValue::Object(vec![
             ("ok".into(), JsonValue::Bool(true)),
             ("command".into(), JsonValue::String("get-eq".into())),
             ("device".into(), JsonValue::String(dev.id.clone())),
             (
                 "band_count".into(),
-                JsonValue::Int(i64::from(eq.info.band_count)),
+                JsonValue::Int(i64::from(diag.header.band_count)),
             ),
-            ("db_min".into(), JsonValue::Int(i64::from(eq.info.db_min))),
-            ("db_max".into(), JsonValue::Int(i64::from(eq.info.db_max))),
+            (
+                "db_min".into(),
+                JsonValue::Int(i64::from(diag.header.db_min)),
+            ),
+            (
+                "db_max".into(),
+                JsonValue::Int(i64::from(diag.header.db_max)),
+            ),
+            ("capabilities".into(), caps_json),
             ("frequencies_hz".into(), JsonValue::Array(freqs_json)),
+            ("ram_gains_db".into(), opt_gains(&diag.ram_gains_db)),
+            ("eeprom_gains_db".into(), opt_gains(&diag.eeprom_gains_db)),
             ("gains_db".into(), JsonValue::Array(gains_json)),
             ("bands".into(), JsonValue::Array(bands_json)),
         ]);
         return CliOutput::ok_stdout(serialize_json(&root));
     }
-    let pairs: Vec<String> = eq
-        .bands()
-        .into_iter()
-        .map(|b| format!("{}Hz={:+}dB", b.frequency_hz, b.gain_db))
-        .collect();
+    let fmt_gains = |gains: Option<&[i8]>| -> String {
+        match gains {
+            Some(list) => diag
+                .frequencies_hz
+                .iter()
+                .zip(list.iter())
+                .map(|(f, g)| format!("{f}Hz={g:+}dB"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            None => "unsupported".to_string(),
+        }
+    };
     CliOutput::ok_stdout(format!(
-        "{} ({}): EQ {} bands [{}..={} dB] {}\n",
+        "{} ({}): EQ {} bands [{}..={} dB] caps=0x{:02X} (stored_as_gains={}, stored_as_coefficients={})\n  ram:    {}\n  eeprom: {}\n",
         dev.name,
         dev.id,
-        eq.info.band_count,
-        eq.info.db_min,
-        eq.info.db_max,
-        pairs.join(", ")
+        diag.header.band_count,
+        diag.header.db_min,
+        diag.header.db_max,
+        diag.header.capabilities.raw,
+        diag.header.capabilities.stored_as_gains,
+        diag.header.capabilities.stored_as_coefficients,
+        fmt_gains(diag.ram_gains_db.as_deref()),
+        fmt_gains(diag.eeprom_gains_db.as_deref()),
     ))
 }
 
@@ -1267,6 +1310,7 @@ fn run_set_eq<B: CliBackend>(
     backend: &mut B,
     preset: Option<HeadsetEqPreset>,
     gains_db: Option<&[i8]>,
+    persistence: EqGainPersistence,
 ) -> CliOutput {
     let idx = match resolve_target_device(
         backend.list_devices(),
@@ -1306,7 +1350,11 @@ fn run_set_eq<B: CliBackend>(
         Ok(cfg) => cfg,
         Err(err) => return CliOutput::error(EXIT_USAGE, options.json, &err.to_string()),
     };
-    if let Err(err) = backend.set_equalizer(idx, &updated) {
+    let write_res = match persistence {
+        EqGainPersistence::VolatileAndNonVolatile => backend.set_equalizer(idx, &updated),
+        explicit => backend.set_equalizer_with_persistence(idx, &updated, explicit),
+    };
+    if let Err(err) = write_res {
         return CliOutput::error(EXIT_RUNTIME, options.json, &err.to_string());
     }
     let dev = &backend.list_devices()[idx];
@@ -1324,6 +1372,10 @@ fn run_set_eq<B: CliBackend>(
                 "preset".into(),
                 preset.map_or(JsonValue::Null, |p| JsonValue::String(p.as_str().into())),
             ),
+            (
+                "persistence".into(),
+                JsonValue::String(persistence.as_str().into()),
+            ),
             ("gains_db".into(), JsonValue::Array(gains_json)),
         ]);
         return CliOutput::ok_stdout(serialize_json(&root));
@@ -1336,8 +1388,10 @@ fn run_set_eq<B: CliBackend>(
         .join(",");
     let preset_suffix = preset.map_or_else(String::new, |p| format!("preset={}, ", p.as_str()));
     CliOutput::ok_stdout(format!(
-        "{} ({}): EQ set ({preset_suffix}gains=[{gains_label}] dB)\n",
-        dev.name, dev.id
+        "{} ({}): EQ set ({preset_suffix}persistence={}, gains=[{gains_label}] dB)\n",
+        dev.name,
+        dev.id,
+        persistence.as_str()
     ))
 }
 

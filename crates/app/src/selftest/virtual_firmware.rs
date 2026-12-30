@@ -148,10 +148,18 @@ pub struct VirtualEqSpec {
     pub db_min: i8,
     /// Maximum allowed gain in dB (`>= 0`).
     pub db_max: i8,
+    /// Raw capability flags byte reported in `fn 0x00` `p[2]`.
+    pub capabilities: u8,
     /// Center frequencies in Hertz ordered from low to high.
     pub frequencies_hz: Vec<u16>,
-    /// Active per-band gains in dB.
-    pub gains_db: Vec<i8>,
+    /// Active volatile RAM per-band gains in dB (`fn 0x02` param `0x01`).
+    pub ram_gains_db: Vec<i8>,
+    /// Saved non-volatile EEPROM per-band gains in dB (`fn 0x02` param `0x00`).
+    pub eeprom_gains_db: Vec<i8>,
+    /// `fn 0x02` location bytes rejected with HID++ error `0x02`.
+    pub rejected_locations: Vec<u8>,
+    /// `fn 0x03` persistence bytes rejected with HID++ error `0x02`.
+    pub rejected_persistences: Vec<u8>,
 }
 
 /// Complete virtual firmware state for one physical or paired wireless peripheral.
@@ -1339,7 +1347,7 @@ fn handle_equalizer_8310(
             Ok(vec![
                 count as u8,
                 db_range,
-                0x00,
+                eq.capabilities,
                 eq.db_min as u8,
                 eq.db_max as u8,
             ])
@@ -1357,10 +1365,31 @@ fn handle_equalizer_8310(
             }
             Ok(out)
         }
-        0x02 => Ok(eq.gains_db.iter().map(|&g| g as u8).collect()),
+        0x02 => {
+            let location = params.first().copied().unwrap_or(0);
+            if eq.rejected_locations.contains(&location) {
+                return Err(0x02);
+            }
+            match location {
+                0x00 => Ok(eq.eeprom_gains_db.iter().map(|&g| g as u8).collect()),
+                0x01 => Ok(eq.ram_gains_db.iter().map(|&g| g as u8).collect()),
+                _ => {
+                    *malformed = true;
+                    Err(0x02)
+                }
+            }
+        }
         0x03 => {
-            if params.len() < 1 + count || params[0] != 0x02 {
+            if params.len() < 1 + count {
                 *malformed = true;
+                return Err(0x02);
+            }
+            let persistence = params[0];
+            if !matches!(persistence, 0x00..=0x02) {
+                *malformed = true;
+                return Err(0x02);
+            }
+            if eq.rejected_persistences.contains(&persistence) {
                 return Err(0x02);
             }
             let mut next = Vec::with_capacity(count);
@@ -1372,7 +1401,19 @@ fn handle_equalizer_8310(
                 }
                 next.push(g);
             }
-            eq.gains_db = next;
+            match persistence {
+                0x00 => {
+                    eq.ram_gains_db = next;
+                }
+                0x01 => {
+                    eq.ram_gains_db = next.clone();
+                    eq.eeprom_gains_db = next;
+                }
+                0x02 => {
+                    eq.eeprom_gains_db = next;
+                }
+                _ => unreachable!(),
+            }
             *wrote = true;
             Ok(params[..1 + count].to_vec())
         }

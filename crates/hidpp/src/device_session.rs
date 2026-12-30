@@ -12,6 +12,9 @@ use crate::codec::device_info::DeviceHardwareIdentity;
 use crate::codec::device_name::HidppDeviceType;
 use crate::codec::disable_keys::GameModeCapabilities;
 use crate::codec::dpi::{ExtendedDpiCapabilities, ExtendedDpiState};
+use crate::codec::equalizer::{
+    is_eq_param_rejection, EqGainLocation, EqGainPersistence, EqInfoHeader, EqualizerDiagnostics,
+};
 use crate::codec::gkey::MkeyBank;
 use crate::codec::lighting::{LightingEffectInfo, LightingZoneInfo};
 use crate::codec::mode_status::ModeStatus;
@@ -1486,10 +1489,132 @@ impl<T: HidTransport> DeviceSession<T> {
         Ok(())
     }
 
-    /// Reads hardware headset equalizer info, center frequencies, and gains via `0x8310`.
+    /// Reads hardware headset equalizer info, capabilities, frequencies, and both RAM/EEPROM gains.
+    pub fn read_equalizer_diagnostics(&mut self) -> Result<EqualizerDiagnostics, DomainError> {
+        let idx = self.require_feature_index(FeatureId::EQUALIZER)?;
+        let dev_idx = self.transport.device_index();
+        let (header, info) = self.read_equalizer_header_and_info(dev_idx, idx)?;
+
+        let mut ram_err = None;
+        let ram_gains_db = match self.read_eq_levels_at(dev_idx, idx, &info, EqGainLocation::Ram) {
+            Ok(gains) => Some(gains),
+            Err(err) if is_eq_param_rejection(&err) => {
+                ram_err = Some(err);
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        let mut eeprom_err = None;
+        let eeprom_gains_db =
+            match self.read_eq_levels_at(dev_idx, idx, &info, EqGainLocation::Eeprom) {
+                Ok(gains) => Some(gains),
+                Err(err) if is_eq_param_rejection(&err) => {
+                    eeprom_err = Some(err);
+                    None
+                }
+                Err(err) => return Err(err),
+            };
+
+        if ram_gains_db.is_none() && eeprom_gains_db.is_none() {
+            return Err(ram_err.or(eeprom_err).unwrap_or_else(|| {
+                DomainError::UnsupportedFeature("0x8310 getEqLevels rejected RAM and EEPROM".into())
+            }));
+        }
+
+        Ok(EqualizerDiagnostics {
+            header,
+            frequencies_hz: info.frequencies_hz,
+            ram_gains_db,
+            eeprom_gains_db,
+        })
+    }
+
+    /// Reads active hardware headset equalizer gains (`RAM` first, falling back to `EEPROM`).
     pub fn read_equalizer(&mut self) -> Result<HeadsetEqConfig, DomainError> {
         let idx = self.require_feature_index(FeatureId::EQUALIZER)?;
         let dev_idx = self.transport.device_index();
+        let (_, info) = self.read_equalizer_header_and_info(dev_idx, idx)?;
+        let gains_db = match self.read_eq_levels_at(dev_idx, idx, &info, EqGainLocation::Ram) {
+            Ok(gains) => gains,
+            Err(ref err) if is_eq_param_rejection(err) => {
+                self.read_eq_levels_at(dev_idx, idx, &info, EqGainLocation::Eeprom)?
+            }
+            Err(err) => return Err(err),
+        };
+        HeadsetEqConfig::new(info, gains_db)
+    }
+
+    /// Writes validated equalizer band gains with an explicit [`EqGainPersistence`] and no fallback.
+    pub fn set_equalizer_with_persistence(
+        &mut self,
+        config: &HeadsetEqConfig,
+        persistence: EqGainPersistence,
+    ) -> Result<(), DomainError> {
+        let idx = self.require_writable_feature_index(FeatureId::EQUALIZER)?;
+        let dev_idx = self.transport.device_index();
+        self.validate_eq_config_against_device(dev_idx, idx, config)?;
+        self.write_eq_levels_at(dev_idx, idx, config, persistence)
+    }
+
+    /// Writes live equalizer band gains to volatile RAM only (`0x00`), never falling back to EEPROM.
+    pub fn set_equalizer_live(&mut self, config: &HeadsetEqConfig) -> Result<(), DomainError> {
+        self.set_equalizer_with_persistence(config, EqGainPersistence::Volatile)
+    }
+
+    /// Writes validated hardware equalizer band gains via `0x8310` fn `0x03`.
+    ///
+    /// Attempts `VolatileAndNonVolatile` (`0x01`) first. If the firmware rejects `0x01` with a
+    /// parameter/unsupported error, falls back to attempting `Volatile` (`0x00`) and
+    /// `NonVolatileOnly` (`0x02`), succeeding if either write succeeds.
+    pub fn set_equalizer(&mut self, config: &HeadsetEqConfig) -> Result<(), DomainError> {
+        let idx = self.require_writable_feature_index(FeatureId::EQUALIZER)?;
+        let dev_idx = self.transport.device_index();
+        self.validate_eq_config_against_device(dev_idx, idx, config)?;
+
+        match self.write_eq_levels_at(
+            dev_idx,
+            idx,
+            config,
+            EqGainPersistence::VolatileAndNonVolatile,
+        ) {
+            Ok(()) => Ok(()),
+            Err(ref err) if is_eq_param_rejection(err) => {
+                let ram_res =
+                    self.write_eq_levels_at(dev_idx, idx, config, EqGainPersistence::Volatile);
+                if let Err(ref rerr) = ram_res {
+                    if !is_eq_param_rejection(rerr) {
+                        return ram_res;
+                    }
+                }
+                let eeprom_res = self.write_eq_levels_at(
+                    dev_idx,
+                    idx,
+                    config,
+                    EqGainPersistence::NonVolatileOnly,
+                );
+                if let Err(ref eerr) = eeprom_res {
+                    if !is_eq_param_rejection(eerr) {
+                        return eeprom_res;
+                    }
+                }
+                if ram_res.is_ok() || eeprom_res.is_ok() {
+                    Ok(())
+                } else {
+                    Err(ram_res
+                        .err()
+                        .or_else(|| eeprom_res.err())
+                        .unwrap_or_else(|| err.clone()))
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn read_equalizer_header_and_info(
+        &mut self,
+        dev_idx: u8,
+        idx: u8,
+    ) -> Result<(EqInfoHeader, HeadsetEqInfo), DomainError> {
         let info_resp = self.exchange_checked(&equalizer::encode_get_eq_info(dev_idx, idx)?)?;
         let header = equalizer::decode_eq_info(&info_resp)?;
 
@@ -1522,18 +1647,27 @@ impl<T: HidTransport> DeviceSession<T> {
             header.db_max,
             frequencies_hz,
         )?;
-        let levels_resp = self.exchange_checked(&equalizer::encode_get_eq_levels(dev_idx, idx)?)?;
-        let gains_db = equalizer::decode_eq_levels(&levels_resp, &info)?;
-        HeadsetEqConfig::new(info, gains_db)
+        Ok((header, info))
     }
 
-    /// Writes validated hardware equalizer band gains via `0x8310` fn `0x03`.
-    ///
-    /// Verifies band count and per-band dB bounds against the device descriptor before
-    /// emitting any write frame.
-    pub fn set_equalizer(&mut self, config: &HeadsetEqConfig) -> Result<(), DomainError> {
-        let idx = self.require_writable_feature_index(FeatureId::EQUALIZER)?;
-        let dev_idx = self.transport.device_index();
+    fn read_eq_levels_at(
+        &mut self,
+        dev_idx: u8,
+        idx: u8,
+        info: &HeadsetEqInfo,
+        location: EqGainLocation,
+    ) -> Result<Vec<i8>, DomainError> {
+        let resp =
+            self.exchange_checked(&equalizer::encode_get_eq_levels_at(dev_idx, idx, location)?)?;
+        equalizer::decode_eq_levels(&resp, info)
+    }
+
+    fn validate_eq_config_against_device(
+        &mut self,
+        dev_idx: u8,
+        idx: u8,
+        config: &HeadsetEqConfig,
+    ) -> Result<(), DomainError> {
         let info_resp = self.exchange_checked(&equalizer::encode_get_eq_info(dev_idx, idx)?)?;
         let header = equalizer::decode_eq_info(&info_resp)?;
         if config.info.band_count != header.band_count
@@ -1553,7 +1687,18 @@ impl<T: HidTransport> DeviceSession<T> {
                 )));
             }
         }
-        let req = equalizer::encode_set_eq_levels(dev_idx, idx, config)?;
+        Ok(())
+    }
+
+    fn write_eq_levels_at(
+        &mut self,
+        dev_idx: u8,
+        idx: u8,
+        config: &HeadsetEqConfig,
+        persistence: EqGainPersistence,
+    ) -> Result<(), DomainError> {
+        let req =
+            equalizer::encode_set_eq_levels_with_persistence(dev_idx, idx, config, persistence)?;
         let resp = self.exchange_checked(&req)?;
         resp.check_error()?;
         Ok(())

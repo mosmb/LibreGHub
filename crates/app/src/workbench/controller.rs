@@ -161,6 +161,14 @@ impl DeviceBackend {
         }
     }
 
+    fn set_equalizer_live(&mut self, config: &HeadsetEqConfig) -> Result<(), DomainError> {
+        match self {
+            Self::Mock(s) => s.set_equalizer_live(config),
+            Self::Live(s) => s.set_equalizer_live(config),
+            Self::Virtual(s) => s.set_equalizer_live(config),
+        }
+    }
+
     fn set_equalizer(&mut self, config: &HeadsetEqConfig) -> Result<(), DomainError> {
         match self {
             Self::Mock(s) => s.set_equalizer(config),
@@ -2876,6 +2884,7 @@ impl WorkbenchController {
                                     if !dev.panel.is_read_only {
                                         dev.panel.safety_banner = None;
                                     }
+                                    dev.panel.sync_committed_snapshot();
                                 }
                                 Err(err) => {
                                     dev.panel.safety_banner = Some(SafetyBanner {
@@ -3430,12 +3439,14 @@ impl WorkbenchController {
                         && dev.backend.has_feature(FeatureId::EQUALIZER)
                     {
                         if let Some(eq) = dev.panel.headset_eq.clone() {
-                            match dev.backend.set_equalizer(&eq) {
+                            match dev.backend.set_equalizer_live(&eq) {
                                 Ok(()) => {
                                     if !dev.panel.is_read_only {
                                         dev.panel.safety_banner = None;
                                     }
                                 }
+                                Err(err)
+                                    if hidpp::codec::equalizer::is_eq_param_rejection(&err) => {}
                                 Err(err) => {
                                     dev.panel.safety_banner = Some(SafetyBanner {
                                         severity: BannerSeverity::Error,
@@ -3655,7 +3666,33 @@ impl ShellCallbacks for WorkbenchController {
                 }
             }
             ShellEvent::PointerUp { .. } => {
-                self.active_drag = None;
+                let ended_drag = self.active_drag.take();
+                if matches!(ended_drag, Some(ActiveDrag::HeadsetEqBand { .. })) {
+                    let theme = self.theme;
+                    if let Some(dev) = self.active_device_mut() {
+                        if dev.backend.has_feature(FeatureId::EQUALIZER) {
+                            if let Some(eq) = dev.panel.headset_eq.clone() {
+                                match dev.backend.set_equalizer(&eq) {
+                                    Ok(()) => {
+                                        if !dev.panel.is_read_only {
+                                            dev.panel.safety_banner = None;
+                                        }
+                                        dev.panel.sync_committed_snapshot();
+                                    }
+                                    Err(err) => {
+                                        dev.panel.safety_banner = Some(SafetyBanner {
+                                            severity: BannerSeverity::Error,
+                                            title: "Headset EQ update failed".to_string(),
+                                            detail: err.to_string(),
+                                            accent_color: theme.colors.danger,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return ShellAction::Redraw;
+                }
                 ShellAction::None
             }
             ShellEvent::Wheel {

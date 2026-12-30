@@ -11,7 +11,7 @@ use domain::{
 use crate::codec::auto_power_off::MIN_AUTO_POWER_OFF_VERSION;
 use crate::codec::device_info::{TRANSPORT_BLE, TRANSPORT_EQUAD, TRANSPORT_USB};
 use crate::codec::device_name::HidppDeviceType;
-use crate::codec::equalizer::EQ_WRITE_PREFIX;
+use crate::codec::equalizer::{EqCapabilities, EqGainLocation, EqGainPersistence};
 use crate::codec::gkey::MkeyBank;
 use crate::codec::lighting::{
     LightingEffectInfo, LightingZoneInfo, EFFECT_ID_BREATHING, EFFECT_ID_CYCLE, EFFECT_ID_FIXED,
@@ -112,8 +112,16 @@ pub struct MockDeviceState {
     pub per_key_commits: usize,
     /// Headset sidetone level (`0..=100`).
     pub sidetone: Option<SidetoneLevel>,
-    /// Headset hardware equalizer state (`0x8310`).
+    /// Headset hardware equalizer saved EEPROM state (`0x8310`).
     pub headset_eq: Option<HeadsetEqConfig>,
+    /// Headset hardware equalizer active volatile RAM gains (`0x8310`).
+    pub headset_eq_ram: Option<Vec<i8>>,
+    /// Raw capability flags byte reported in `0x8310` fn `0x00` `p[2]`.
+    pub headset_eq_capabilities: u8,
+    /// `0x8310` fn `0x02` locations rejected with HID++ error `0x02`.
+    pub headset_eq_rejected_locations: Vec<EqGainLocation>,
+    /// `0x8310` fn `0x03` persistence modes rejected with HID++ error `0x02`.
+    pub headset_eq_rejected_persistences: Vec<EqGainPersistence>,
     /// Headset auto-power-off timeout (`0x1F20` v2+).
     pub auto_power_off: Option<AutoPowerOffTimeout>,
     /// Supported `0x4521` Game Mode disable mask.
@@ -322,6 +330,10 @@ impl MockTransport {
             per_key_commits: 0,
             sidetone: None,
             headset_eq: None,
+            headset_eq_ram: None,
+            headset_eq_capabilities: 0x00,
+            headset_eq_rejected_locations: Vec::new(),
+            headset_eq_rejected_persistences: Vec::new(),
             auto_power_off: None,
             disable_keys_mask_caps: 0x1F,
             disable_keys_mask: 0,
@@ -442,6 +454,10 @@ impl MockTransport {
             per_key_commits: 0,
             sidetone: None,
             headset_eq: None,
+            headset_eq_ram: None,
+            headset_eq_capabilities: 0x00,
+            headset_eq_rejected_locations: Vec::new(),
+            headset_eq_rejected_persistences: Vec::new(),
             auto_power_off: None,
             disable_keys_mask_caps: 0x1F,
             disable_keys_mask: 0,
@@ -519,6 +535,10 @@ impl MockTransport {
             per_key_commits: 0,
             sidetone: SidetoneLevel::new(40).ok(),
             headset_eq: Some(HeadsetEqConfig::flat(eq_info)),
+            headset_eq_ram: Some(vec![0; 5]),
+            headset_eq_capabilities: EqCapabilities::STORED_AS_GAINS,
+            headset_eq_rejected_locations: Vec::new(),
+            headset_eq_rejected_persistences: Vec::new(),
             auto_power_off: Some(AutoPowerOffTimeout::new(15)),
             disable_keys_mask_caps: 0,
             disable_keys_mask: 0,
@@ -1390,12 +1410,27 @@ impl MockTransport {
     }
 
     fn handle_equalizer(&mut self, req: &HidppPacket) -> Result<HidppPacket, DomainError> {
-        let Some(eq) = self.state.headset_eq.as_mut() else {
+        let Some(eq_len) = self
+            .state
+            .headset_eq
+            .as_ref()
+            .map(|eq| usize::from(eq.info.band_count))
+        else {
             return self.error_packet(req, 0x09);
         };
+        if self.state.headset_eq_ram.as_ref().map(Vec::len) != Some(eq_len) {
+            let seeded = self
+                .state
+                .headset_eq
+                .as_ref()
+                .map(|eq| eq.gains_db.clone())
+                .unwrap_or_default();
+            self.state.headset_eq_ram = Some(seeded);
+        }
         let p = req.payload();
         match req.function_id() {
             0x00 => {
+                let eq = self.state.headset_eq.as_ref().expect("checked above");
                 let db_range = eq.info.db_max.max(eq.info.db_min.saturating_neg()) as u8;
                 HidppPacket::new(
                     ReportId::Long,
@@ -1406,13 +1441,14 @@ impl MockTransport {
                     &[
                         eq.info.band_count,
                         db_range,
-                        0x00,
+                        self.state.headset_eq_capabilities,
                         eq.info.db_min as u8,
                         eq.info.db_max as u8,
                     ],
                 )
             }
             0x01 => {
+                let eq = self.state.headset_eq.as_ref().expect("checked above");
                 let start = usize::from(p[0]);
                 if start >= eq.info.frequencies_hz.len() {
                     return self.error_packet(req, 0x02);
@@ -1434,7 +1470,28 @@ impl MockTransport {
                 )
             }
             0x02 => {
-                let payload: Vec<u8> = eq.gains_db.iter().map(|&g| g as u8).collect();
+                let Some(location) = EqGainLocation::from_byte(p[0]) else {
+                    return self.error_packet(req, 0x02);
+                };
+                if self.state.headset_eq_rejected_locations.contains(&location) {
+                    return self.error_packet(req, 0x02);
+                }
+                let gains = match location {
+                    EqGainLocation::Eeprom => {
+                        &self
+                            .state
+                            .headset_eq
+                            .as_ref()
+                            .expect("checked above")
+                            .gains_db
+                    }
+                    EqGainLocation::Ram => self
+                        .state
+                        .headset_eq_ram
+                        .as_ref()
+                        .expect("initialized above"),
+                };
+                let payload: Vec<u8> = gains.iter().map(|&g| g as u8).collect();
                 HidppPacket::new(
                     ReportId::Long,
                     self.state.device_index,
@@ -1445,9 +1502,17 @@ impl MockTransport {
                 )
             }
             0x03 => {
-                if p[0] != EQ_WRITE_PREFIX {
+                let Some(persistence) = EqGainPersistence::from_byte(p[0]) else {
+                    return self.error_packet(req, 0x02);
+                };
+                if self
+                    .state
+                    .headset_eq_rejected_persistences
+                    .contains(&persistence)
+                {
                     return self.error_packet(req, 0x02);
                 }
+                let eq = self.state.headset_eq.as_mut().expect("checked above");
                 let count = usize::from(eq.info.band_count);
                 let mut new_gains = Vec::with_capacity(count);
                 for &raw in &p[1..1 + count] {
@@ -1457,7 +1522,18 @@ impl MockTransport {
                     }
                     new_gains.push(gain);
                 }
-                eq.gains_db = new_gains;
+                match persistence {
+                    EqGainPersistence::Volatile => {
+                        self.state.headset_eq_ram = Some(new_gains);
+                    }
+                    EqGainPersistence::VolatileAndNonVolatile => {
+                        self.state.headset_eq_ram = Some(new_gains.clone());
+                        eq.gains_db = new_gains;
+                    }
+                    EqGainPersistence::NonVolatileOnly => {
+                        eq.gains_db = new_gains;
+                    }
+                }
                 Ok(req.clone())
             }
             _ => self.error_packet(req, 0x07),

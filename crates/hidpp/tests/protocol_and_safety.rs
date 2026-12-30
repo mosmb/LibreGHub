@@ -934,7 +934,6 @@ fn headset_eq_8310_multi_page_and_safety_guards() {
     assert_eq!(read_10.info.frequencies_hz[7..], [4000, 8000, 16000]);
     assert_eq!(read_10.gains_db, vec![-3, -2, -1, 0, 1, 2, 3, 4, 5, 6]);
 
-    // Read-only session emits 0 TX on set_equalizer.
     let mut ro_mock = MockTransport::g_pro_x_headset();
     ro_mock.state_mut().info.read_only_reason = Some("locked".into());
     let mut ro = DeviceSession::new(ro_mock);
@@ -944,7 +943,147 @@ fn headset_eq_8310_multi_page_and_safety_guards() {
         ro.set_equalizer(&eq),
         Err(DomainError::ReadOnlyMode { .. })
     ));
+    assert!(matches!(
+        ro.set_equalizer_live(&eq),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
+    assert!(matches!(
+        ro.set_equalizer_with_persistence(
+            &eq,
+            hidpp::codec::equalizer::EqGainPersistence::NonVolatileOnly
+        ),
+        Err(DomainError::ReadOnlyMode { .. })
+    ));
     assert!(ro.transport().recorded_requests().is_empty());
+}
+
+#[test]
+fn headset_eq_8310_ram_eeprom_semantics_and_firmware_fallbacks() {
+    use hidpp::codec::equalizer::{EqCapabilities, EqGainLocation, EqGainPersistence};
+
+    let mut mock = MockTransport::g_pro_x_headset();
+    let info = mock.state().headset_eq.as_ref().unwrap().info.clone();
+    mock.state_mut().headset_eq =
+        Some(HeadsetEqConfig::new(info.clone(), vec![-4, -2, 0, 2, 4]).unwrap());
+    mock.state_mut().headset_eq_ram = Some(vec![1, 2, 3, 4, 5]);
+    mock.state_mut().headset_eq_capabilities =
+        EqCapabilities::STORED_AS_GAINS | EqCapabilities::STORED_AS_COEFFICIENTS;
+
+    let mut session = DeviceSession::new(mock);
+    session.discover().unwrap();
+    let diag = session.read_equalizer_diagnostics().unwrap();
+    assert_eq!(diag.header.capabilities.raw, 0x03);
+    assert!(diag.header.capabilities.stored_as_gains);
+    assert!(diag.header.capabilities.stored_as_coefficients);
+    assert_eq!(diag.ram_gains_db, Some(vec![1, 2, 3, 4, 5]));
+    assert_eq!(diag.eeprom_gains_db, Some(vec![-4, -2, 0, 2, 4]));
+    assert_eq!(
+        session.read_equalizer().unwrap().gains_db,
+        vec![1, 2, 3, 4, 5]
+    );
+
+    let ram_cfg = HeadsetEqConfig::new(info.clone(), vec![6, 5, 4, 3, 2]).unwrap();
+    session.set_equalizer_live(&ram_cfg).unwrap();
+    let diag = session.read_equalizer_diagnostics().unwrap();
+    assert_eq!(diag.ram_gains_db, Some(vec![6, 5, 4, 3, 2]));
+    assert_eq!(diag.eeprom_gains_db, Some(vec![-4, -2, 0, 2, 4]));
+
+    let eeprom_cfg = HeadsetEqConfig::new(info.clone(), vec![-6, -5, -4, -3, -2]).unwrap();
+    session
+        .set_equalizer_with_persistence(&eeprom_cfg, EqGainPersistence::NonVolatileOnly)
+        .unwrap();
+    let diag = session.read_equalizer_diagnostics().unwrap();
+    assert_eq!(diag.ram_gains_db, Some(vec![6, 5, 4, 3, 2]));
+    assert_eq!(diag.eeprom_gains_db, Some(vec![-6, -5, -4, -3, -2]));
+
+    let both_cfg = HeadsetEqConfig::new(info.clone(), vec![-1, 0, 1, 2, 3]).unwrap();
+    session.set_equalizer(&both_cfg).unwrap();
+    let diag = session.read_equalizer_diagnostics().unwrap();
+    assert_eq!(diag.ram_gains_db, Some(vec![-1, 0, 1, 2, 3]));
+    assert_eq!(diag.eeprom_gains_db, Some(vec![-1, 0, 1, 2, 3]));
+
+    let mut no_ram_read = MockTransport::g_pro_x_headset();
+    no_ram_read.state_mut().headset_eq_rejected_locations = vec![EqGainLocation::Ram];
+    no_ram_read.state_mut().headset_eq =
+        Some(HeadsetEqConfig::new(info.clone(), vec![-2, -1, 0, 1, 2]).unwrap());
+    let mut s_no_ram = DeviceSession::new(no_ram_read);
+    s_no_ram.discover().unwrap();
+    let diag = s_no_ram.read_equalizer_diagnostics().unwrap();
+    assert_eq!(diag.ram_gains_db, None);
+    assert_eq!(diag.eeprom_gains_db, Some(vec![-2, -1, 0, 1, 2]));
+    assert_eq!(
+        s_no_ram.read_equalizer().unwrap().gains_db,
+        vec![-2, -1, 0, 1, 2]
+    );
+
+    let mut no_ee_read = MockTransport::g_pro_x_headset();
+    no_ee_read.state_mut().headset_eq_rejected_locations = vec![EqGainLocation::Eeprom];
+    no_ee_read.state_mut().headset_eq_ram = Some(vec![3, 2, 1, 0, -1]);
+    let mut s_no_ee = DeviceSession::new(no_ee_read);
+    s_no_ee.discover().unwrap();
+    let diag = s_no_ee.read_equalizer_diagnostics().unwrap();
+    assert_eq!(diag.ram_gains_db, Some(vec![3, 2, 1, 0, -1]));
+    assert_eq!(diag.eeprom_gains_db, None);
+
+    let mut reject_both = MockTransport::g_pro_x_headset();
+    reject_both.state_mut().headset_eq_rejected_persistences =
+        vec![EqGainPersistence::VolatileAndNonVolatile];
+    let mut s_fb = DeviceSession::new(reject_both);
+    s_fb.discover().unwrap();
+    let target = HeadsetEqConfig::new(info.clone(), vec![2, 1, 0, -1, -2]).unwrap();
+    s_fb.transport_mut().clear_recorded_requests();
+    s_fb.set_equalizer(&target).unwrap();
+    let eq_idx = s_fb.features().index_of(FeatureId::EQUALIZER).unwrap();
+    let write_prefixes: Vec<u8> = s_fb
+        .transport()
+        .recorded_requests()
+        .iter()
+        .filter(|r| r.feature_index() == eq_idx && r.function_id() == 0x03)
+        .map(|r| r.payload()[0])
+        .collect();
+    assert_eq!(write_prefixes, vec![0x01, 0x00, 0x02]);
+    let diag = s_fb.read_equalizer_diagnostics().unwrap();
+    assert_eq!(diag.ram_gains_db, Some(vec![2, 1, 0, -1, -2]));
+    assert_eq!(diag.eeprom_gains_db, Some(vec![2, 1, 0, -1, -2]));
+
+    let mut reject_ram_w = MockTransport::g_pro_x_headset();
+    reject_ram_w.state_mut().headset_eq_rejected_persistences = vec![EqGainPersistence::Volatile];
+    let mut s_no_live = DeviceSession::new(reject_ram_w);
+    s_no_live.discover().unwrap();
+    let eq_idx = s_no_live.features().index_of(FeatureId::EQUALIZER).unwrap();
+    s_no_live.transport_mut().clear_recorded_requests();
+    assert!(matches!(
+        s_no_live.set_equalizer_live(&target),
+        Err(DomainError::Protocol { code: 0x02, .. })
+    ));
+    let live_prefixes: Vec<u8> = s_no_live
+        .transport()
+        .recorded_requests()
+        .iter()
+        .filter(|r| r.feature_index() == eq_idx && r.function_id() == 0x03)
+        .map(|r| r.payload()[0])
+        .collect();
+    assert_eq!(live_prefixes, vec![0x00]);
+    assert_eq!(
+        s_no_live
+            .read_equalizer_diagnostics()
+            .unwrap()
+            .eeprom_gains_db,
+        Some(vec![0, 0, 0, 0, 0])
+    );
+
+    let mut reject_all = MockTransport::g_pro_x_headset();
+    reject_all.state_mut().headset_eq_rejected_persistences = vec![
+        EqGainPersistence::Volatile,
+        EqGainPersistence::VolatileAndNonVolatile,
+        EqGainPersistence::NonVolatileOnly,
+    ];
+    let mut s_fail = DeviceSession::new(reject_all);
+    s_fail.discover().unwrap();
+    assert!(matches!(
+        s_fail.set_equalizer(&target),
+        Err(DomainError::Protocol { code: 0x02, .. })
+    ));
 }
 
 #[test]

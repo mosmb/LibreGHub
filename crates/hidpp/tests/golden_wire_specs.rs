@@ -1162,13 +1162,22 @@ fn equalizer_8310_golden_wire_layouts_and_bounds_validation() {
     assert_eq!(info_req.function_id(), 0x00);
     assert_eq!(info_req.to_bytes().len(), 20);
 
-    // Zero raw_min/raw_max falls back to -db_range / +db_range.
     let sym_info =
-        HidppPacket::new(ReportId::Long, dev, feat, 0x00, 0x0A, &[5, 12, 0, 0, 0]).unwrap();
+        HidppPacket::new(ReportId::Long, dev, feat, 0x00, 0x0A, &[5, 12, 0x01, 0, 0]).unwrap();
     let parsed_sym = equalizer::decode_eq_info(&sym_info).unwrap();
     assert_eq!(parsed_sym.band_count, 5);
     assert_eq!(parsed_sym.db_min, -12);
     assert_eq!(parsed_sym.db_max, 12);
+    assert_eq!(parsed_sym.capabilities.raw, 0x01);
+    assert!(parsed_sym.capabilities.stored_as_gains);
+    assert!(!parsed_sym.capabilities.stored_as_coefficients);
+
+    let coeff_info =
+        HidppPacket::new(ReportId::Long, dev, feat, 0x00, 0x0A, &[5, 12, 0x03, 0, 0]).unwrap();
+    let parsed_coeff = equalizer::decode_eq_info(&coeff_info).unwrap();
+    assert_eq!(parsed_coeff.capabilities.raw, 0x03);
+    assert!(parsed_coeff.capabilities.stored_as_gains);
+    assert!(parsed_coeff.capabilities.stored_as_coefficients);
 
     // Positive raw_min in 1..=24 is safely negated when db_range > 0.
     let pos_min =
@@ -1236,11 +1245,17 @@ fn equalizer_8310_golden_wire_layouts_and_bounds_validation() {
         vec![4000, 8000, 16000]
     );
 
-    // fn 0x02 & fn 0x03: negative signed i8 gains and 0x02 write prefix.
     let eq_info = HeadsetEqInfo::new(5, -12, 12, vec![64, 250, 1000, 4000, 16000]).unwrap();
     let levels_req = equalizer::encode_get_eq_levels(dev, feat).unwrap();
     assert_eq!(levels_req.function_id(), 0x02);
-    assert_eq!(levels_req.payload()[0], 0x00);
+    assert_eq!(
+        levels_req.payload()[0],
+        equalizer::EqGainLocation::Ram.as_byte()
+    );
+    let eeprom_req =
+        equalizer::encode_get_eq_levels_at(dev, feat, equalizer::EqGainLocation::Eeprom).unwrap();
+    assert_eq!(eeprom_req.function_id(), 0x02);
+    assert_eq!(eeprom_req.payload()[0], 0x00);
 
     let levels_resp = HidppPacket::new(
         ReportId::Long,
@@ -1275,8 +1290,24 @@ fn equalizer_8310_golden_wire_layouts_and_bounds_validation() {
     assert_eq!(set_req.function_id(), 0x03);
     assert_eq!(
         &set_req.payload()[..6],
-        &[0x02, (-3i8) as u8, 0, 2, 5, (-12i8) as u8]
+        &[0x01, (-3i8) as u8, 0, 2, 5, (-12i8) as u8]
     );
+    let set_ram = equalizer::encode_set_eq_levels_with_persistence(
+        dev,
+        feat,
+        &cfg,
+        equalizer::EqGainPersistence::Volatile,
+    )
+    .unwrap();
+    assert_eq!(set_ram.payload()[0], 0x00);
+    let set_eeprom = equalizer::encode_set_eq_levels_with_persistence(
+        dev,
+        feat,
+        &cfg,
+        equalizer::EqGainPersistence::NonVolatileOnly,
+    )
+    .unwrap();
+    assert_eq!(set_eeprom.payload()[0], 0x02);
 
     // Preset clamping respects tighter device bounds.
     let tight = HeadsetEqInfo::new(5, -3, 3, vec![64, 250, 1000, 4000, 16000]).unwrap();

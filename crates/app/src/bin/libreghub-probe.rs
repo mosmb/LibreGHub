@@ -13,10 +13,13 @@ use app::bug_report::{
 };
 use app::selftest::{run_wire_self_test, SelfTestReport};
 use data::{serialize_json, JsonValue};
-use domain::{HeadsetEqConfig, PollingRate, SidetoneLevel};
+use domain::{PollingRate, SidetoneLevel};
 use hid_windows::{redact_sensitive_text, sanitize_device_label, NativeHidTransport};
 use hidpp::{
-    codec::{auto_power_off::MIN_AUTO_POWER_OFF_VERSION, disable_keys::GameModeCapabilities},
+    codec::{
+        auto_power_off::MIN_AUTO_POWER_OFF_VERSION, disable_keys::GameModeCapabilities,
+        equalizer::EqCapabilities,
+    },
     DeviceSession, FeatureId, FeatureSafetyPolicy, HidTransport, MockTransport,
 };
 
@@ -53,7 +56,10 @@ struct ProbeHeadsetEq {
     band_count: u8,
     db_min: i8,
     db_max: i8,
+    capabilities: EqCapabilities,
     frequencies_hz: Vec<u16>,
+    ram_gains_db: Option<Vec<i8>>,
+    eeprom_gains_db: Option<Vec<i8>>,
     gains_db: Vec<i8>,
 }
 
@@ -597,14 +603,17 @@ fn probe_session_in_place<T: HidTransport>(
             };
             let headset_eq = if has_eq {
                 session
-                    .read_equalizer()
+                    .read_equalizer_diagnostics()
                     .ok()
-                    .map(|eq: HeadsetEqConfig| ProbeHeadsetEq {
-                        band_count: eq.info.band_count,
-                        db_min: eq.info.db_min,
-                        db_max: eq.info.db_max,
-                        frequencies_hz: eq.info.frequencies_hz,
-                        gains_db: eq.gains_db,
+                    .map(|diag| ProbeHeadsetEq {
+                        band_count: diag.header.band_count,
+                        db_min: diag.header.db_min,
+                        db_max: diag.header.db_max,
+                        capabilities: diag.header.capabilities,
+                        gains_db: diag.active_gains_db().unwrap_or(&[]).to_vec(),
+                        frequencies_hz: diag.frequencies_hz,
+                        ram_gains_db: diag.ram_gains_db,
+                        eeprom_gains_db: diag.eeprom_gains_db,
                     })
             } else {
                 None
@@ -817,18 +826,33 @@ fn format_text_report(report: &ProbeReport) -> String {
             out.push_str(&format!("  sidetone:  {pct}%\n"));
         }
         if let Some(eq) = &dev.headset_eq {
-            let pairs: Vec<String> = eq
-                .frequencies_hz
-                .iter()
-                .zip(eq.gains_db.iter())
-                .map(|(f, g)| format!("{f}Hz={g:+}dB"))
-                .collect();
+            let fmt_gains = |gains: Option<&[i8]>| -> String {
+                match gains {
+                    Some(list) => list
+                        .iter()
+                        .zip(eq.frequencies_hz.iter())
+                        .map(|(g, f)| format!("{f}Hz={g:+}dB"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    None => "unsupported".to_string(),
+                }
+            };
             out.push_str(&format!(
-                "  eq:        {} bands [{}..={} dB] {}\n",
+                "  eq:        {} bands [{}..={} dB] caps=0x{:02X} (stored_as_gains={}, stored_as_coefficients={})\n",
                 eq.band_count,
                 eq.db_min,
                 eq.db_max,
-                pairs.join(", ")
+                eq.capabilities.raw,
+                eq.capabilities.stored_as_gains,
+                eq.capabilities.stored_as_coefficients,
+            ));
+            out.push_str(&format!(
+                "             ram:    {}\n",
+                fmt_gains(eq.ram_gains_db.as_deref())
+            ));
+            out.push_str(&format!(
+                "             eeprom: {}\n",
+                fmt_gains(eq.eeprom_gains_db.as_deref())
             ));
         }
         if let Some(mins) = dev.auto_power_off_minutes {
@@ -1060,11 +1084,31 @@ fn format_json_report(report: &ProbeReport) -> String {
                             .iter()
                             .map(|&f| JsonValue::Int(i64::from(f)))
                             .collect();
+                        let opt_gains = |g: &Option<Vec<i8>>| match g {
+                            Some(list) => JsonValue::Array(
+                                list.iter().map(|&v| JsonValue::Int(i64::from(v))).collect(),
+                            ),
+                            None => JsonValue::Null,
+                        };
                         let gains = eq
                             .gains_db
                             .iter()
                             .map(|&g| JsonValue::Int(i64::from(g)))
                             .collect();
+                        let caps = JsonValue::Object(vec![
+                            (
+                                "raw".into(),
+                                JsonValue::String(format!("0x{:02X}", eq.capabilities.raw)),
+                            ),
+                            (
+                                "stored_as_gains".into(),
+                                JsonValue::Bool(eq.capabilities.stored_as_gains),
+                            ),
+                            (
+                                "stored_as_coefficients".into(),
+                                JsonValue::Bool(eq.capabilities.stored_as_coefficients),
+                            ),
+                        ]);
                         JsonValue::Object(vec![
                             (
                                 "band_count".into(),
@@ -1072,7 +1116,10 @@ fn format_json_report(report: &ProbeReport) -> String {
                             ),
                             ("db_min".into(), JsonValue::Int(i64::from(eq.db_min))),
                             ("db_max".into(), JsonValue::Int(i64::from(eq.db_max))),
+                            ("capabilities".into(), caps),
                             ("frequencies_hz".into(), JsonValue::Array(freqs)),
+                            ("ram_gains_db".into(), opt_gains(&eq.ram_gains_db)),
+                            ("eeprom_gains_db".into(), opt_gains(&eq.eeprom_gains_db)),
                             ("gains_db".into(), JsonValue::Array(gains)),
                         ])
                     }),
@@ -1284,6 +1331,27 @@ mod tests {
             hs.get("headset_eq")
                 .and_then(|v| v.get("band_count"))
                 .and_then(JsonValue::as_i64),
+            Some(5)
+        );
+        assert_eq!(
+            hs.get("headset_eq")
+                .and_then(|v| v.get("capabilities"))
+                .and_then(|c| c.get("stored_as_gains"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            hs.get("headset_eq")
+                .and_then(|v| v.get("ram_gains_db"))
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
+            Some(5)
+        );
+        assert_eq!(
+            hs.get("headset_eq")
+                .and_then(|v| v.get("eeprom_gains_db"))
+                .and_then(JsonValue::as_array)
+                .map(<[JsonValue]>::len),
             Some(5)
         );
         assert_eq!(

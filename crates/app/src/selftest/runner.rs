@@ -1808,8 +1808,12 @@ fn scenario_lot_b_headset_eq_auto_off_hero2_and_backup_restore(
     gprox.equalizer = Some(VirtualEqSpec {
         db_min: -12,
         db_max: 12,
+        capabilities: 0x01,
         frequencies_hz: vec![64, 250, 1000, 4000, 16000],
-        gains_db: vec![0, 0, 0, 0, 0],
+        ram_gains_db: vec![1, 1, 0, -1, -1],
+        eeprom_gains_db: vec![0, 0, 0, 0, 0],
+        rejected_locations: Vec::new(),
+        rejected_persistences: Vec::new(),
     });
     gprox.auto_power_off_minutes = Some(15);
 
@@ -1820,17 +1824,50 @@ fn scenario_lot_b_headset_eq_auto_off_hero2_and_backup_restore(
             .map_err(|e| e.to_string())?,
     );
     hs_session.discover().map_err(|e| e.to_string())?;
+    let diag0 = hs_session
+        .read_equalizer_diagnostics()
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        diag0.header.capabilities.stored_as_gains
+            && !diag0.header.capabilities.stored_as_coefficients,
+        "expected 0x8310 capabilities 0x01",
+    )?;
+    ctx.check(
+        diag0.ram_gains_db == Some(vec![1, 1, 0, -1, -1])
+            && diag0.eeprom_gains_db == Some(vec![0, 0, 0, 0, 0]),
+        "expected distinct initial RAM vs EEPROM 0x8310 gains",
+    )?;
     let eq = hs_session.read_equalizer().map_err(|e| e.to_string())?;
     ctx.check(eq.info.band_count == 5, "expected 5-band 0x8310 EQ")?;
+    ctx.check(
+        eq.gains_db == vec![1, 1, 0, -1, -1],
+        "read_equalizer must prefer active RAM (0x01) over EEPROM (0x00)",
+    )?;
+    let mut live_eq = eq.clone();
+    live_eq.gains_db = vec![3, 2, 1, 0, -1];
+    hs_session
+        .set_equalizer_live(&live_eq)
+        .map_err(|e| e.to_string())?;
+    let diag_live = hs_session
+        .read_equalizer_diagnostics()
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        diag_live.ram_gains_db == Some(vec![3, 2, 1, 0, -1])
+            && diag_live.eeprom_gains_db == Some(vec![0, 0, 0, 0, 0]),
+        "0x00 volatile write must update RAM only",
+    )?;
     let mut updated_eq = eq.clone();
     updated_eq.gains_db = vec![-2, 0, 2, 4, 2];
     hs_session
         .set_equalizer(&updated_eq)
         .map_err(|e| e.to_string())?;
-    let eq_after = hs_session.read_equalizer().map_err(|e| e.to_string())?;
+    let diag_after = hs_session
+        .read_equalizer_diagnostics()
+        .map_err(|e| e.to_string())?;
     ctx.check(
-        eq_after.gains_db == vec![-2, 0, 2, 4, 2],
-        "0x8310 signed gain round-trip mismatch",
+        diag_after.ram_gains_db == Some(vec![-2, 0, 2, 4, 2])
+            && diag_after.eeprom_gains_db == Some(vec![-2, 0, 2, 4, 2]),
+        "0x01 volatile+non-volatile write must update both RAM and EEPROM",
     )?;
     ctx.check(
         hs_session
@@ -1878,8 +1915,12 @@ fn scenario_lot_b_headset_eq_auto_off_hero2_and_backup_restore(
     g733.equalizer = Some(VirtualEqSpec {
         db_min: -12,
         db_max: 12,
+        capabilities: 0x01,
         frequencies_hz: vec![32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
-        gains_db: vec![0; 10],
+        ram_gains_db: vec![0; 10],
+        eeprom_gains_db: vec![0; 10],
+        rejected_locations: vec![0x01],
+        rejected_persistences: vec![0x01],
     });
     g733.auto_power_off_minutes = Some(15);
 
@@ -1893,7 +1934,20 @@ fn scenario_lot_b_headset_eq_auto_off_hero2_and_backup_restore(
     let eq10 = g733_session.read_equalizer().map_err(|e| e.to_string())?;
     ctx.check(
         eq10.info.band_count == 10 && eq10.info.frequencies_hz[9] == 16000,
-        "expected multi-page 10-band 0x8310 EQ on G733",
+        "expected multi-page 10-band 0x8310 EQ on G733 (with 0x01 read fallback to EEPROM)",
+    )?;
+    let mut eq10_updated = eq10.clone();
+    eq10_updated.gains_db = vec![-1, 0, 1, 2, 1, 0, -1, 0, 2, 3];
+    g733_session
+        .set_equalizer(&eq10_updated)
+        .map_err(|e| e.to_string())?;
+    let diag10 = g733_session
+        .read_equalizer_diagnostics()
+        .map_err(|e| e.to_string())?;
+    ctx.check(
+        diag10.ram_gains_db.is_none()
+            && diag10.eeprom_gains_db == Some(vec![-1, 0, 1, 2, 1, 0, -1, 0, 2, 3]),
+        "0x8310 write fallback must succeed via 0x00/0x02 when firmware rejects 0x01",
     )?;
     let writes_before = g733_session.transport().responder().total_write_commands;
     let v1_err = g733_session.set_auto_power_off(AutoPowerOffTimeout::new(5));

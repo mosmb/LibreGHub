@@ -6,7 +6,7 @@ use std::path::{Component, Path};
 use data::{serialize_json, write_file_atomic, JsonValue};
 use domain::{
     redact_report_text, BugReport, BugReportCapabilities, BugReportDevice, BugReportFeature,
-    BugReportOnboardDescription, DomainError, HeadsetEqConfig, PollingRate, SidetoneLevel,
+    BugReportOnboardDescription, DomainError, PollingRate, SidetoneLevel,
 };
 use hid_windows::{sanitize_device_label, NativeHidTransport};
 use hidpp::{
@@ -369,10 +369,33 @@ pub fn collect_bug_report_from_session<T: HidTransport>(
             };
 
             let eq = if has_eq {
-                session.read_equalizer().ok().map(|cfg: HeadsetEqConfig| {
+                session.read_equalizer_diagnostics().ok().map(|diag| {
+                    let freqs = diag
+                        .frequencies_hz
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let fmt_gains = |g: Option<&[i8]>| match g {
+                        Some(list) => format!(
+                            "[{}]",
+                            list.iter()
+                                .map(i8::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        ),
+                        None => "unsupported".to_string(),
+                    };
                     format!(
-                        "{} bands [{}..={} dB]",
-                        cfg.info.band_count, cfg.info.db_min, cfg.info.db_max
+                        "{} bands [{}..={} dB] caps=0x{:02X} (stored_as_gains={}, stored_as_coefficients={}) freqs=[{freqs}]Hz ram={} eeprom={}",
+                        diag.header.band_count,
+                        diag.header.db_min,
+                        diag.header.db_max,
+                        diag.header.capabilities.raw,
+                        diag.header.capabilities.stored_as_gains,
+                        diag.header.capabilities.stored_as_coefficients,
+                        fmt_gains(diag.ram_gains_db.as_deref()),
+                        fmt_gains(diag.eeprom_gains_db.as_deref()),
                     )
                 })
             } else {
